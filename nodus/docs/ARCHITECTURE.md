@@ -6704,7 +6704,7 @@ row carry the value AFTER the update. **In grace** for epoch (H, H+E] iff `H < g
 (`nodus_storage_in_grace`) — the oracle's reading 4: any n > 0 puts the epoch that starts at H in grace.
 In grace the member is not probed (bit 0, not counted against it), has weight 0 (earns nothing on ANY of
 its segments, old ones included — the accepted cost), and its fail_streak is unchanged at that epoch's
-settlement. **The one eligibility rule** (`nodus_storage_member_eligible`, through
+settlement (the OLD rule; from a row of setting 28 a member in grace is asked and paid, "Storage-offline rule" below). **The one eligibility rule** (`nodus_storage_member_eligible`, through
 `nodus_witness_storage_eligible_segments` — the settlement weights, the reporter's probe list and the
 probed node's answer): segment k is eligible for member m of set(H) in (H, H+E] iff m is not in grace and
 (m ∈ holders(k, set(H)) with published ≤ H — "every assigned segment counts" — or m ∈ holders(k, set(H−E))
@@ -6731,6 +6731,102 @@ gives no grace, one published at H−E does; no set(H−E) → 0), because secti
 publication (k = 9 is due at 9·P + 2E blocks); `test_roots_v2` (grace_until bound, the 181-byte
 preimage restated); `test_storage_reg` (record 2693; EXIT copies grace_until, a revival resets it);
 `test_storage_probe` (in grace → NO_BLOCKS, past grace → eligible); `test_storage_cli` ("gu").
+
+**Storage-offline rule — chain setting 28 `STORAGE_FAIL_LIMIT` (plan `docs/plans/approved/2026-12-25-storage-offline.md`;
+decisions `docs/plans/decisions/2026-12-25-storage-offline-rule.md` with "Added 2026-12-28",
+`2026-12-25-storage-offline-limit-24.md`, `2026-12-25-kurultay-62-storage-offline-summary.md`; build conditions
+`docs/plans/2026-12-25-storage-offline-build-conditions.md`; the node-operator view is `STORAGE_NODE.md` 7.1, the vote is
+`DEPLOY_RUNBOOK.md` §2.2 "Setting 28").** It changes four sentences of the storage decision (K2, K5, K5a, K9 above) **only from
+the first height at which a row of setting 28 with a value L in 3..72 is in effect; until then, and on a chain that never gets
+such a row, every sentence above this paragraph is the code's behaviour, byte for byte.** No vote has been cast; no height is set.
+- **The rule is a pure function of one committed fact.** `nodus_witness_storage_rule_at(w, X, &rule)`
+  (`nodus_witness_v2_storage.c`) reads the latest row of param 28 with `effective_block <= X` through
+  `nodus_chain_config_get_u64` (0 found / 1 none / -1 fault; a fault is a node fault, never a default) and hands it to
+  `nodus_storage_rule_of(have_row, value, &rule)` (`nodus_storage_pure.c`, shared with the light program): no row, or a
+  value outside 3..72 → `{fail_limit 3, paid_in_grace 0}`, the OLD rule; a value in range → `{fail_limit L, paid_in_grace 1}`,
+  including L = 3 (a row of 3 is the NEW rule). `nodus_storage_rule_t` has exactly these two fields; the return line is not a
+  field (the counter waits at L + 11). Generations up to 5 and the generation-6 transition (replay) always use the old rule
+  (`nodus_witness_storage_epoch_rule` gates on param 24; the transition passes `DNA_V2_STORAGE_FAIL_LIMIT`). L is never
+  compiled in.
+- **Which height governs what (plan §1.2).** Everything about epoch (H, H+E] — who is asked, over which files, the verdict, the
+  weight, the counter step — reads the rule AT H (`st_settle`, the eligible list, the reporter). Who holds files at boundary B
+  reads the rule AT B (`nodus_witness_storage_boundary_apply` passes `rule_b.fail_limit` to
+  `nodus_witness_storage_freeze_gen6_rule`; `st_assign_boundary` takes members with a frozen `fail_streak` below it into the
+  eligible list; the selector `dna_v2_segment_holders_hrw(a_key, node_fps, fail_streaks, n, fail_limit, copies, out_idx,
+  n_out)` takes the limit as an explicit argument ≥ 1, like `copies`). So for two boundaries after a change of L an epoch is
+  still settled by the old L while placement uses the new one. `nodus_witness_storage_freeze_gen6` is the same call with the
+  old limit.
+- **Settlement (`st_settle`), the table of the build conditions §2.** `hold` = P × held_union(m, H), kept before any
+  grace gate. The step is `nodus_storage_fail_streak_step(rule, old, hold, in_grace, verdict)` (one implementation, which
+  `nodus_storage_fail_streak_next` now calls with the old rule): old rule = K5 + K5a as before with the grace and
+  NO_EVIDENCE gates folded in; new rule at L, with `STEP(old)` = old + 1 up to L + 10, else L + 11: hold ∧ OK → 0 (in grace
+  or not); hold ∧ NOT OK → STEP, except in grace with old = 0 → 0; hold ∧ NO_EVIDENCE → old; no hold, old ≥ L: OK
+  (presence) → old + 1 while old ≤ L + 10, else 0; NOT OK → STEP; NO_EVIDENCE → old; no hold, old < L → old. A skipped member
+  therefore waits at L + 11 and only an OK epoch there resets it; the epoch that brings it to L + 11 does not itself reset it.
+  W is summed AFTER the verdicts under the new rule (a member in grace is in W only when its verdict is OK,
+  `nodus_storage_weight_counts`; the F1 check `P_rep · 2 > P_total` stays in front of everything that pays or counts); the old
+  rule sums it before, a member in grace having weight 0 for the whole epoch.
+- **The question list.** `nodus_storage_member_eligible(rule, H, grace_until, in_cur, in_prev)` and
+  `nodus_witness_storage_eligible_segments` remove a member in grace from the list only when the rule does not pay in grace
+  (`nodus_storage_grace_gate`); under the new rule a member in grace is asked over its hold list. The asking and the answering
+  side compute the sampled block from the length of the same list, so both switch by the rule at H.
+- **Files question and presence question (`nodus_witness_storage_reporter.{h,c}`, `nodus_witness_storage_probe.{h,c}`).**
+  When it opens epoch H the reporter reads the rule at H once (`nodus_witness_storage_epoch_rule`); **if that read fails, this
+  validator signs no report for that epoch** (the epoch stays closed, as with an unreadable set; it does not go on with the old
+  rule). It then marks each question `NODUS_STPROBE_Q_FILES` (the member has a hold list, B > 0) or `NODUS_STPROBE_Q_PRESENCE`
+  (`nodus_storage_presence_question`: the rule at H is the new one, the member's FROZEN counter in set(H) is ≥ L and its hold
+  list for H is empty). Same request bytes, no new message, field or code, no sample taken (`nodus_stprobe_samples` fails for an
+  empty list on purpose). `nodus_stprobe_answer_bit(kind, …)` judges the answer: a files question only by
+  `nodus_stprobe_answer_ok` (code 0, three valid samples); a presence question only by code 9 "nothing to answer for" to this
+  request, in time, from the registered key; code 0 never gives bit 1 for it and code 9 never gives bit 1 for a files question.
+  The bit goes through `report_bits`, so the closed-port rule applies to it unchanged. The "B == 0 → no probe, bit 0" lines of
+  the two headers name this exception. The kind is the reporter's own memory.
+- **State sync (`nodus_witness_ss_storage_rebuild.c`).** The holders at the three window boundaries X0 = S − 2E, X1 = S − E,
+  X2 = S are computed with the limit at Xi, stored like `R[i]` (`r->L[i]`), and the held-basis state uses the limit at S, so a
+  restored node equals a replaying node.
+- **"Defined" at the judged block's height.** Generation 8 defines ids up to 27 (`dnac_cfg_gen_highest_id` stays 27;
+  `dnac_cfg_gov_class(28)` keeps answering chain rule; `nodus_cc_id_defined` keeps its two arguments). The program KNOWS id 28
+  (`DNAC_CFG_STORAGE_FAIL_LIMIT`, `DNAC_CFG_PARAM_MAX_ID` = 28, range macros `DNAC_CFG_MIN_/MAX_STORAGE_FAIL_LIMIT` 3 and 72).
+  Setting 28 counts as defined only through one extra fact, `nodus_chain_config_storage_limit_defined(w, height, &d)`: a row
+  with a value in 3..72 has `effective_block <= height`, `height` being the height of the block that is judged, never height + 1
+  (the same read as the rule's, so "defined" and "the new rule is in force" cannot differ). It is read in `exec_one_env` at
+  `blk->global_height` into `ctx.storage_limit_defined` (only from generation 8), in phase 6d'' at the tally block's height, and in
+  `nodus_witness_v2_gov_rejudge` at the same tally height; `nodus_cc_id_defined_at(id, generation, fact)` and
+  `nodus_cc_gov_class_at(id, fact)` answer for the proposal rules (value judged 3..72, no single use), the count class
+  (settings: yes > no + veto, instead of the static chain rule) and the re-judge. Only the GOV_PROPOSE path fills the fact; the
+  committee-approved CHAIN_CONFIG path leaves it 0 and refuses 28 at every height. The wait stays SAFETY, 17 280 blocks
+  (`nodus_chain_config_grace_for_param`), so it does not change when 28 becomes defined; the old and the new program
+  therefore judge a first vote alike (undefined id, id-agnostic rule, single use, value not judged). `dnac/src/transaction/verify.c`
+  mirrors the value range for the client.
+- **Status key `fl`.** `dnac_storage_status` carries one optional extra key, `fl` (u8, 3..72): the limit in effect at `es`, present
+  only when `es != 0`, generation 6 is in force at `es` and the new rule is in effect there; absent = the old rule. It is outside
+  both required key masks, so an older node never sends it and an older client skips it as an unknown key; the decoder takes it at
+  most once, refuses a value outside 3..72 and refuses `fl` with `es = 0`; `dnac_storage_by_owner` requires the same `fl` in every
+  entry. The reply grows by one key (8 or 15, plus 1; `ST_BY_OWNER_ENTRY_MAX` 1280). `nodus-cli status` and `storage status`
+  print it (`fail limit …`, the skipped note, the grace note; no "IN GRACE" note for a skipped node without files).
+- **The light program (`nodus_storage_assign.{h,c}`, `nodus_light_storage*.c`, `nodus_span_fill.{h,c}`, `nodus_storage_view.{h,c}`).**
+  `nodus_sa_ctx_t` holds `rule_h` and `rule_prev` (the rule at H and at H − E, from the verified chain-config rows through
+  `nodus_storage_rule_of`); `nodus_sa_member_ks` takes members below the limit at each boundary, `nodus_sa_probe_ks` applies the
+  grace gate of the rule at H; `own_state` says SKIPPED when the counter reaches `rule_h.fail_limit`; the deletion decision
+  (`nodus_retain_in_t.own_fail_limit`, handed in by the caller, 3..72 else BAD_INPUT: nothing is deleted) keeps every file of a
+  skipped node. **A setting the program does not know in effect at the boundary** (an id above `DNAC_CFG_PARAM_MAX_ID` outside
+  the economic band, `effective_block <= H`) is the refusal `NODUS_SA_UNKNOWN_SETTING` (class ROLE) and the state
+  "Update required" (`NLS_ST_UPDATE_REQUIRED`); a row that takes effect later refuses nothing yet. It mirrors the full node's
+  `nodus_chain_config_param_unknown` and applies to every later setting, not only to 28. `nlcmd_state_t` carries `fail_limit` and
+  `rule_new` (`nlcmd_rule_new_of`: a row in range, a row of 3 included; `nlcmd_limit_of`), written to `storage.status` as
+  `fail_limit=` and `rule_new=` (absent in an older file = the old sentences); `nlcmd_grace_fails(H, E, fail_streak,
+  grace_until, rule_new)` computes the counter at the end of a grace with the new rule's branch (0 stays 0, above 0 goes on);
+  the window's times use `nsv_sure_keep_s(block_ms, limit)` and `nsv_closed_cost(…, limit, rule_new, …)` (new rule: `away_s` =
+  12 epochs, the time without files for a node that missed the epoch of the move too; no sum with the number of files). The free disk space the window asks for is
+  `NSV_NEED_FREE_GB` = 150 (`nodus_storage_view.h`, with its derivation), equal to `NEED_FREE_GB` of `website/install-light.sh`
+  (compared by `nodus/tests/scripts/test_install_light.sh`); it applies with the program, not only under the rule.
+- **Tests.** `test_storage_offline` (pure: rule from a row, the old rule against a frozen copy of today's step, the new table
+  at L = 3, 4, 24, 72, the weight and list gates, the selector with the limit), `test_storage_offline_db` (settlement and
+  placement through `nodus_witness_storage_boundary_apply` on a real database, a chain born at generation 8), `test_storage_hrw`,
+  `test_storage_hrw_runtime`, `test_storage_assign`, `test_ss_storage_rebuild`, `test_storage_reporter_h2`, `test_storage_probe`,
+  `test_gov_vote`, `test_gov_phases`, `test_storage_by_owner`, `test_storage_cli`, `test_span_fill`, `test_light_storage_*`,
+  `test_storage_view`. The harness binary for "a binary that knows the next fork's id" is `nodus-server-id29`
+  (`DNAC_TEST_KNOWS_ID_29`), no longer `-id28`.
 
 **Tests (written, not run by the builder).** `test_storage_b2` — the archive KAT byte for byte (json-c),
 publication / backfill / faults over synthetic `v2_blocks`, the STORAGE_REPORT hook matrix, twin engine
@@ -6866,7 +6962,7 @@ Request `"a": {"fp": tstr128 lowercase hex}`. Read-only over committed tables: t
 row, storage_set(H) with H = tip − tip mod E (the set governing (H, H+E]), and the node's eligible
 segments in that epoch (`nodus_witness_storage_eligible_segments`). Response `"r"`: `ch` tip, `es` H
 (0 = none yet), `found`; iff found `st` (1 ACTIVE / 2 EXITING / 3 RELEASED), `bond`, `fs` fail_streak,
-`gu` grace_until (K9; epoch (H, H+E] is in grace while H < gu — `ns` is then 0), `rh`, `xh`, `payee`
+`gu` grace_until (K9; epoch (H, H+E] is in grace while H < gu — `ns` is then 0 under the old rule only; under setting 28's rule a member in grace has its hold list in `ns`), optional `fl` (the limit of setting 28 in effect at `es`), `rh`, `xh`, `payee`
 (hex128); `set`, `sc` member count, `mem`, `ns` eligible-segment count, `segs` the first min(ns, 64) k
 ascending. Bounded: at most 15 keys and 64 list entries (one 4 KB reply buffer). The CLI's `status`
 prints grace_until and, while `es < gu`, that the node is in grace (not probed, earns nothing, how many
@@ -11288,7 +11384,7 @@ policy row `member_check` → `nodus_witness_p2p.c` `rr_member_check` → `nodus
 per member, epoch and record number; a newer record cancels the running epoch's evidence) → `pay_close` when the epoch closes → `nodus_stpay_bit`. One log line per member whose probe was good and whose bit is 0 names the
 reason (`W_STPROBE` "storage member … probe OK but bit 0 in epoch H=…: …"; while it is only measured "probe OK, bit 1 (the dial is only measured) in epoch H=…: …"). No root, transaction, report byte or settlement rule changes: the chain judges the bits as before (`nodus_storage_member_verdict`: 3Y > 2I), so
 one third of the reporting power that cannot dial stops the pay of every member for that epoch. What follows from three failed epochs (files moved at H + 4E, placed again at H + 16E, one epoch of grace per old file) are
-the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
+the chain's existing rules while no row of setting 28 is in effect (with one: files move at H + (L + 1)E, placed again at H + (L + 13)E at the earliest if it also missed the epoch in which they moved and the one before, else one or two epochs after the move, a node in grace asked and paid). Scenario: `test_light_storage.sh` steps 16 and 17.
 
 **On the full node (witness side).**
 - **Probes from H+2.** `NODUS_STPROBE_FIRST_PROBE_OFFSET` 2; `nodus_stprobe_probe_due(H, slot, tip)` = `slot <= tip && tip >= H + 2` (`nodus_witness_storage_probe.h`), used by the reporter. The seat set of
@@ -11398,7 +11494,7 @@ user texts by result code, and the text front end, the only place with `printf` 
   height 0 would put it into the asker's block pool, where a node that is behind would take itself for caught up) and answers a block request with "no block". The 7 newest periods stay on disk (`NODUS_SPAN_RETAIN_PERIODS`); the validator set of the last height of a period is taken from the light store or asked for with one light block request and
   accepted only if its hash equals `validators_hash` in header(k·P).
 - **Deletion** has one place (`nls_next_delete`, `nlsh_delete_step`): after a refresh that verified completely in this run, while no verified header of a newer epoch than the context's exists (compared again before each file),
-  a file k is deleted only if k is published, is not in the hold list, is outside the 7 newest periods, is not being read or built, and this node's own row in the verified set(H) is not skipped (fail_streak below 3).
+  a file k is deleted only if k is published, is not in the hold list, is outside the 7 newest periods, is not being read or built, and this node's own row in the verified set(H) is not skipped (fail_streak below the limit of the storage rule at that boundary: 3, or the value of setting 28 once a row is in effect).
   A skipped node, a released node and a node in a failure state keep their files. The state ACTIVE alone may delete (`nlsh_decide`). When no complete file may go, the half-written file of a segment that is no
   longer assigned is deleted too (`delete_partials` in `nlsh_delete_step`), except in the 7 newest periods. A period built from fresh blocks is compared with the chain's root as soon as the verified context
   shows it published, and recorded in `storage.db` when the roots are equal (`nlsb_record`), assigned or not; it is served only while it is assigned, otherwise it is a spare copy. One with another root is not
@@ -11989,7 +12085,7 @@ implemented); the compositions are this project's, SELF-CONSISTENT with the inde
 SELF-CONSISTENT — they rest on the plan's rule "only ruleset_version bumped"). The client pins table (`nodus_v2_spend.c`), the
 ruleset switch list in the handlers and `nodus-light` follow generation 6 (commit `41ed2f152`).
 
-**The vote: param 24 `RULESET_GEN_TRIE`** (`dnac.h:975-1006`, id 24; `DNAC_CFG_PARAM_MAX_ID` was `DNAC_CFG_STORAGE_COPIES` at HF-9; now `DNAC_CFG_RULESET_GEN_GOV` = 25). Scalar rule
+**The vote: param 24 `RULESET_GEN_TRIE`** (`dnac.h:975-1006`, id 24; `DNAC_CFG_PARAM_MAX_ID` was `DNAC_CFG_STORAGE_COPIES` at HF-9; now `DNAC_CFG_STORAGE_FAIL_LIMIT` = 28, "Storage-offline rule" below). Scalar rule
 (`nodus_witness_chain_config.c:891`): EXACTLY `DNAC_CFG_RULESET_GEN_TRIE_D` = **D6 = `0x1f12a7f0b824ae45`** (decimal 2239036617079959109,
 `dnac.h:1615`, owner K8). D6 = the first 8 bytes big-endian, top bit cleared, of the HF-6 ROLEGEN constructor `dna_rolegen_vote_digest`:
 SHA3-512(TAG16 `"NDS.ROLEGEN.v1"` ‖ u32 BE 6 ‖ u32 BE 5 ‖ generation-6 SYSTEM ruleset_hash[64] (v12) ‖ generation-6 CORE ruleset_hash[64] (v11) ‖
@@ -12040,8 +12136,8 @@ corrupt state → -1). `nodus-cli chain-config propose` names both (`RULESET_GEN
 `score(k, m) = SHA3-512("NDS.STHRW.v1" zero-padded to 16 ‖ A(k)[64] ‖ node_fp[64])` (144-byte preimage; A(k) = the existing `NDS.STASGN.v1` segment
 identity; `dna_v2_segment_score`); order = descending score as 64-byte big-endian integers (memcmp), equal scores → the higher `node_fp`
 (`dna_v2_hrw_rank_cmp`, the one comparator for full recomputation and retained updates); `dna_v2_segment_holders_hrw(a_key, node_fps, fail_streaks, n,
-copies, out_idx, n_out)` takes R as an explicit argument (1..`DNA_V2_STORAGE_HOLDERS_CAP` 16), requires the member list strictly ascending (one O(n) check),
-selects min(R, eligible) members (eligible = `fail_streak < DNA_V2_STORAGE_FAIL_LIMIT`). The historical `dna_v2_segment_holders`, `DNA_V2_STORAGE_HOLDERS` 3,
+fail_limit, copies, out_idx, n_out)` takes the limit and R as explicit arguments (1..`DNA_V2_STORAGE_HOLDERS_CAP` 16), requires the member list strictly ascending (one O(n) check),
+selects min(R, eligible) members (eligible = `fail_streak < fail_limit`; `DNA_V2_STORAGE_FAIL_LIMIT` 3 is the old rule's). The historical `dna_v2_segment_holders`, `DNA_V2_STORAGE_HOLDERS` 3,
 `DNA_V2_STORAGE_SET_MAX` 256 and `DNA_V2_STORAGE_BITMAP_MAX` 32 keep governing every generation ≤ 5 path. New capacity constants size buffers only
 (`DNA_V2_STORAGE_SET_CAP` 1024, `DNA_V2_STORAGE_BITMAP_CAP` 128, `DNA_V2_STORAGE_HOLDERS_CAP` 16); the generation-6 RULE values are named apart
 (`DNA_V2_STORAGE_SET_LIMIT_GEN6` 1024, `DNA_V2_STORAGE_BITMAP_LIMIT_GEN6` 128) and passed explicitly — `nodus_witness_storage_limits_at(epoch_start)` returns
@@ -12054,7 +12150,7 @@ to_h IS NULL` and `v2_storage_assign_by_node ON (node_fp, k)` — holders(k, H) 
 `v2_storage_held(node_fp, held)`; `v2_storage_member_epoch(epoch_start, node_fp, held_union, n_new)` (pruned with the set members);
 `v2_storage_xfer_diff(node_fp, ended_x, new_x)` (the one-use transition table; its rows are cleared at B1, the table stays) (DDL
 `nodus_witness_v2_schema.c:2775-2830`). Boundary procedure from B1 (`nodus_witness_storage_freeze_gen6`, step 5 of the boundary): freeze set(B) from
-`WHERE status = ACTIVE ORDER BY node_fp` through `v2_storage_nodes_by_status` (member cap 1024); eligible(B) = members with frozen `fail_streak < 3`; R(B) from
+`WHERE status = ACTIVE ORDER BY node_fp` through `v2_storage_nodes_by_status` (member cap 1024); eligible(B) = members with frozen `fail_streak <` the limit of the rule at B (3; from a row of setting 28 its value); R(B) from
 param 25. With no departure, arrival or R change against the basis (no EVENT), only the segments published at B are assigned (O(cap) each);
 `held_union = held`, `n_new = 0`. An EVENT (a departure from or an arrival in the eligible list, or an R change; operator exception D11) visits every
 published segment once: new holders by the join rule (arrivals' fresh scores against the stored R rows, same comparator) when no holder departed and R is
@@ -12153,7 +12249,7 @@ only `ruleset_version` moved (SYSTEM 12 → 13, CORE 11 → 12: `nodus_ruleset_p
 13, `NODUS_PIN_G7_CORE_RULESET_VERSION` 12); neither the rule lists, the type lists nor the policy lists changed — the
 version bump is itself the rule (every generation-6 envelope carries the old ruleset hash and is refused from A),
 and generation 7, like 3-6, exists only in an EVM-enabled build (`NODUS_RT_GEN_MAX`). `NODUS_PIN_GEN_COUNT` is 7 for
-clients. Param 26 is `DNAC_CFG_RULESET_GEN_SLASH` = 26, `DNAC_CFG_PARAM_MAX_ID` at HF-10, now GOV (`dnac.h`, mirrored `CC_PARAM_RULESET_GEN_SLASH`
+clients. Param 26 is `DNAC_CFG_RULESET_GEN_SLASH` = 26, `DNAC_CFG_PARAM_MAX_ID` at HF-10, now `DNAC_CFG_STORAGE_FAIL_LIMIT` = 28 (`dnac.h`, mirrored `CC_PARAM_RULESET_GEN_SLASH`
 in `nodus_witness_chain_config.c`, pinned by static asserts). Its value is exactly **D7**, `DNAC_CFG_RULESET_GEN_SLASH_D`:
 the first 8 bytes big-endian, top bit cleared, of the ROLEGEN constructor `dna_rolegen_vote_digest(7, 6, SYSTEM-gen-7
 hash, CORE-gen-7 hash, spec version 1, Foundation owner, 6 constants)` — a 272-byte preimage (the HF-6 / HF-7 / HF-9
@@ -12706,7 +12802,7 @@ Height 0 or none = the newest logged row. Output is one `key=value` per line: `s
 and, when found, `height`, `leg1` … `leg8`, `core`, `stor`, `sys`, `glob` (128 lowercase hex characters each). Exit 0 = the node answered (found or not); 1 = no answer
 (an older node does not know the method). `nodus/tools/hf9_shadow_diff.sh` drives it across the nodes.
 
-`chain-config propose` also names the two HF-9 parameters, `RULESET_GEN_TRIE` (exactly D6) and `STORAGE_COPIES` ([4, 16]); `chain-config propose` run without `--value` prints the
+`chain-config propose` also names the two HF-9 parameters, `RULESET_GEN_TRIE` (exactly D6) and `STORAGE_COPIES` ([4, 16]) (and lists `STORAGE_FAIL_LIMIT` [3, 72], which it only describes: generation 8 does not define id 28, so that vote goes through `governance propose`); `chain-config propose` run without `--value` prints the
 usage text with the accepted literal.
 
 ### Planned witness subcommands

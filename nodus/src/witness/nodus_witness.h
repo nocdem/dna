@@ -356,11 +356,18 @@ typedef struct {
  *                      archive-reward-bytes.md item 4): consecutive
  *                      settled epochs NOT OK while the member had >= 1
  *                      eligible block; 0 on OK; >= 3 skips the member
- *                      for placement (u32 range)
+ *                      for placement (u32 range); >= L from the first
+ *                      height at which a row of chain setting 28 is in
+ *                      effect, and the counter then waits at L + 11 (the
+ *                      largest stored value) until an epoch in which the
+ *                      member was seen (nodus_witness_v2_storage.h "THE
+ *                      RULE OF SETTING 28")
  *   grace_until        K9 (decision docs/plans/decisions/2026-10-05-
  *                      storage-reward-is-for-archive.md): an epoch whose
  *                      start H is < grace_until is not probed and not
- *                      paid for this node; raised at a storage boundary
+ *                      paid for this node (under the rule of setting 28 it
+ *                      is probed and paid when its verdict is OK);
+ *                      raised at a storage boundary
  *                      H to max(grace_until, H + n·E) when the node
  *                      gains n > 0 segments (0..INT64_MAX: a u64 above
  *                      it is a fault, the stored-INTEGER rule)
@@ -439,9 +446,12 @@ typedef struct {
  *   epoch_start, node_fp  the key (node_fp = SHA3-512(node_pk))
  *   fail_streak           the member's registry fail_streak AS FROZEN at
  *                         epoch_start — the input of holders(k, H)
- *                         (bytes item 3 "fail_streak < 3") for the grace
- *                         and handoff rule two boundaries later (design
- *                         rev 4 §2). NOT hashed by S(H) (bytes item 2 is
+ *                         (bytes item 3 "fail_streak < 3"; "< L" from the
+ *                         first height at which a row of chain setting 28
+ *                         STORAGE_FAIL_LIMIT is in effect, L its value)
+ *                         for the grace and handoff rule two boundaries
+ *                         later (design rev 4 §2). NOT hashed by S(H)
+ *                         (bytes item 2 is
  *                         node_fp only): it is a deterministic copy of
  *                         the registry leaf v2 committed at H (the
  *                         v2_balance_copy class).
@@ -450,7 +460,9 @@ typedef struct {
  *                         value the registry leaf commits at that
  *                         boundary) — the epoch (H, H+E] is in grace for
  *                         this member iff H < grace_until (nodus_witness_
- *                         v2_storage.h "ELIGIBILITY"). Same copy class
+ *                         v2_storage.h "ELIGIBILITY"; under the rule of
+ *                         setting 28 such a member is asked and paid like
+ *                         any other). Same copy class
  *                         as fail_streak, not hashed by S(H). */
 #define NODUS_V2_STMEMB_DDL_BODY                                          \
     "v2_storage_set_members(epoch_start INTEGER NOT NULL CHECK(typeof("   \

@@ -904,11 +904,12 @@ int dna_v2_hrw_rank_cmp(const uint8_t score_a[DNA_V2_ROOT_LEN],
 int dna_v2_segment_holders_hrw(const uint8_t a_key[DNA_V2_ROOT_LEN],
                                const uint8_t (*node_fps)[DNA_V2_ROOT_LEN],
                                const uint32_t *fail_streaks, size_t n,
-                               size_t copies,
+                               uint32_t fail_limit, size_t copies,
                                size_t out_idx[DNA_V2_STORAGE_HOLDERS_CAP],
                                size_t *n_out) {
     if (n_out) *n_out = 0;
     if (!a_key || !out_idx || !n_out) return -1;
+    if (fail_limit < 1u) return -1;       /* limit 0 would skip everybody */
     if (n > 0 && (!node_fps || !fail_streaks)) return -1;
     if (copies < 1 || copies > DNA_V2_STORAGE_HOLDERS_CAP) return -1;
     if (n > DNA_V2_STORAGE_SET_CAP) return -1;
@@ -923,7 +924,7 @@ int dna_v2_segment_holders_hrw(const uint8_t a_key[DNA_V2_ROOT_LEN],
     size_t best_i[DNA_V2_STORAGE_HOLDERS_CAP];
     size_t nb = 0;
     for (size_t i = 0; i < n; i++) {
-        if (fail_streaks[i] >= DNA_V2_STORAGE_FAIL_LIMIT) continue;
+        if (fail_streaks[i] >= fail_limit) continue;
         uint8_t s[DNA_V2_ROOT_LEN];
         if (dna_v2_segment_score(a_key, node_fps[i], s) != 0) return -1;
         /* insertion position among the nb kept (rank order) */

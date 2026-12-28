@@ -820,6 +820,37 @@ static int t_texts(void)
               strstr(nlcmd_text(NLCMD_NOT_REACHABLE)->next, fw) != NULL,
               "a closed port: the firewall of this system is named");
     }
+    {   /* the skipped sentence: today's words before the storage-offline rule,
+         * the new words from it (a row of 3 is the new rule too) */
+        nlcmd_state_t x;
+        char          old_s[400], new_s[400], new3[400];
+
+        memset(&x, 0, sizeof(x));
+        x.valid = 1;
+        x.state = NLS_ST_SKIPPED;
+        nlcmd_state_sentence(&x, old_s, sizeof(old_s));
+        CHECK(strcmp(old_s,
+                     "Skipped: this node failed the network's checks several "
+                     "times in a row, so it gets no files and no pay for now. "
+                     "The usual reason is a closed port or a computer that was "
+                     "off. Keep the port open and wait; your files stay.") == 0,
+              "the old rule: today's skipped sentence, word for word");
+        x.fail_limit = 24;
+        x.rule_new = 1;
+        nlcmd_state_sentence(&x, new_s, sizeof(new_s));
+        CHECK(strstr(new_s, "Keep the port open and the computer on; it gets "
+                            "its place back by itself. Your files stay.") != NULL &&
+              strstr(new_s, "and wait") == NULL,
+              "the new rule: its place comes back by itself");
+        x.fail_limit = 3;
+        nlcmd_state_sentence(&x, new3, sizeof(new3));
+        CHECK(strcmp(new3, new_s) == 0,
+              "a row of 3 is the new rule: the same words as at 24");
+        x.fail_limit = 24;
+        x.rule_new = 0;
+        nlcmd_state_sentence(&x, new3, sizeof(new3));
+        CHECK(strcmp(new3, old_s) == 0, "a limit without the flag is the old rule");
+    }
     CHECK(nlcmd_exit_code(NLCMD_REACHABLE) == 0 &&
           nlcmd_exit_code(NLCMD_NOT_REACHABLE) == 3 &&
           nlcmd_exit_code(NLCMD_NOT_ENOUGH_ANSWERS) == 4,
@@ -1056,6 +1087,8 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.closed_since_unix = s.written_unix - 500;
     s.grace_until = 1500;
     s.grace_fails = 2;
+    s.fail_limit = 24;                          /* the storage-offline rule, L = 24 */
+    s.rule_new = 1;
     s.files_last = 54;
     s.open_unix = s.written_unix - 520;
     return s;
@@ -1138,6 +1171,27 @@ static int t_status(void)
     CHECK(r.block_ms == 64600 && r.newest_block == 120 &&
           r.newest_block_unix == s.newest_block_unix,
           "the pace and the newest block heard of go through the file");
+    CHECK(r.fail_limit == 24 && r.rule_new == 1 &&
+          nlcmd_limit_of(&r) == 24 && nlcmd_rule_new_of(&r) == 1,
+          "the limit of the storage rule and the new-rule flag go through the file");
+    CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
+          r.fail_limit == 0 && r.rule_new == 0 &&
+          nlcmd_limit_of(&r) == NODUS_STORAGE_RULE_OLD_LIMIT &&
+          nlcmd_rule_new_of(&r) == 0,
+          "a file of an older program carries no rule: the old rule, limit 3");
+    CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n"
+                             "fail_limit=3\nrule_new=1\n", &r) == 0 &&
+          nlcmd_rule_new_of(&r) == 1 && nlcmd_limit_of(&r) == 3,
+          "a row of 3 IS the new rule: the flag, not the number, decides");
+    CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n"
+                             "fail_limit=2\nrule_new=1\n", &r) == 0 &&
+          nlcmd_rule_new_of(&r) == 0 &&
+          nlcmd_limit_of(&r) == NODUS_STORAGE_RULE_OLD_LIMIT,
+          "a limit outside 3..72 is no new rule");
+    CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n"
+                             "fail_limit=24\nrule_new=0\n", &r) == 0 &&
+          nlcmd_rule_new_of(&r) == 0,
+          "no flag, no new rule");
     CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
           r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0 &&
           r.grace_fails == 0 &&
@@ -1163,9 +1217,45 @@ static int t_status(void)
 
         for (size_t i = 0; i < sizeof(gf) / sizeof(gf[0]); i++) {
             snprintf(g_ctx, sizeof(g_ctx), "grace_fails %zu", i);
-            CHECK(nlcmd_grace_fails(gf[i].H, gf[i].E, gf[i].fs, gf[i].g) == gf[i].want,
+            CHECK(nlcmd_grace_fails(gf[i].H, gf[i].E, gf[i].fs, gf[i].g, 0) == gf[i].want,
                   "failed epochs from before the grace");
         }
+        snprintf(g_ctx, sizeof(g_ctx), "status");
+    }
+
+    /* the NEW rule (build conditions §2: in grace a counter of 0 stays 0, a
+     * counter above 0 goes on): the counter at the end of the grace if every
+     * epoch the row has not settled failed. Same grace [7200, 7920), E = 720.
+     * The expectations are written from the derivation in the header of
+     * nlcmd_grace_fails (epochs that START at or before H - 2E are in the row;
+     * the ones starting in [H - E, g) are not and are assumed failed, only for
+     * a counter above 0). */
+    {
+        static const struct { uint64_t H, E; uint32_t fs; uint64_t g; uint32_t want;
+                              const char *what; } gn[] = {
+            { 7200, 720, 0, 7920, 0, "in grace, counter 0: stays 0 (the old rule says 1)" },
+            { 7200, 720, 2, 7920, 4, "in grace, counter 2: 7200 and 6480 may still fail" },
+            { 7920, 720, 0, 7920, 0, "just over the end of the grace, counter 0" },
+            { 7920, 720, 2, 7920, 3, "the last grace epoch (7200) is not in the row yet" },
+            { 8640, 720, 3, 7920, 3, "every grace epoch is in the row: the counter itself" },
+            { 9360, 720, 4, 7920, 3, "7920 settled and failed: taken off again" },
+            { 10080, 720, 5, 7920, 3, "two epochs after the grace" },
+            { 9360, 720, 0, 7920, 0, "counter 0" },
+            { 9360, 720, 1, 7920, 0, "only the epoch after the grace failed: 0 at its end" },
+            { 9360, 720, 3, 0, 0, "no grace" },
+            { 9360, 0, 3, 7920, 0, "no epoch length" },
+        };
+
+        for (size_t i = 0; i < sizeof(gn) / sizeof(gn[0]); i++) {
+            snprintf(g_ctx, sizeof(g_ctx), "grace_fails new rule %zu: %s", i, gn[i].what);
+            CHECK(nlcmd_grace_fails(gn[i].H, gn[i].E, gn[i].fs, gn[i].g, 1) == gn[i].want,
+                  "the counter at the end of the grace, new rule");
+        }
+        /* the old branch is the old function: the same row, rule 0 and 1, differ */
+        snprintf(g_ctx, sizeof(g_ctx), "grace_fails old vs new");
+        CHECK(nlcmd_grace_fails(7200, 720, 0, 7920, 0) == 1 &&
+              nlcmd_grace_fails(7200, 720, 0, 7920, 1) == 0,
+              "a counter of 0 in grace: 1 under the old rule, 0 under the new");
         snprintf(g_ctx, sizeof(g_ctx), "status");
     }
 

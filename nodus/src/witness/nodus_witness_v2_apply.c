@@ -1397,6 +1397,30 @@ static int env_gov_activation(nodus_witness_t *w, uint8_t gov_voted,
     return 0;
 }
 
+/* Storage-offline rule (plan docs/plans/approved/2026-12-25-storage-
+ * offline.md §5.6): is setting 28 DEFINED at `height`, the height of the
+ * block that is judged (never height + 1)? nodus_chain_config_storage_limit_
+ * defined's contract; an unreadable row is a node FAULT, never "undefined"
+ * and never "defined". Read only from generation 8 (`generation`, the
+ * block-START generation): below it the vote mechanism does not exist and
+ * nodus_cc_id_defined_at ignores the fact, so no extra read is paid there.
+ * @return 0 (*defined = 0/1) / -2. */
+static int env_storage_limit_defined(nodus_witness_t *w, uint32_t generation,
+                                     uint64_t height, uint8_t *defined,
+                                     char *reason, size_t reason_size)
+{
+    *defined = 0;
+    if (generation < NODUS_RT_GEN_GOV) return 0;
+    if (nodus_chain_config_storage_limit_defined(w, height, defined) != 0) {
+        *defined = 0;
+        V2AP_ENV_FAULT("%s", "storage-offline: the STORAGE_FAIL_LIMIT "
+                       "history is unreadable on this node - refusing to "
+                       "judge a vote on setting 28 against a guess");
+        return -2;
+    }
+    return 0;
+}
+
 /* HF-4 (design docs/plans/2026-10-02-onchain-names-design.md rev 4 §2
  * Price): the four NAME_REGISTER price tiers at `height` — chain_config
  * params 10..13 (NAME_PRICE_3P..6P), each the committed row active at
@@ -2960,6 +2984,16 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
         const dom_ctx_t *sd = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
         if (sd && sd->rt) rule_gen = sd->rt->generation;
     }
+    /* Storage-offline rule (plan §5.6): setting 28 defined at THIS block's
+     * height — blk->global_height, the height every other fact above reads
+     * at and ctx.global_height below carries. The block apply, the replay
+     * of a block and the CheckTx dry run (tip + 1) all come through here, so
+     * one function gives one height per judged block. Read once per item. */
+    uint8_t st_limit_defined = 0;
+    if (env_storage_limit_defined(w, rule_gen, blk->global_height,
+                                  &st_limit_defined, reason,
+                                  reason_size) != 0)
+        return -2;
     for (uint16_t l = 0; l < v->leg_count; l++) {
         dom_ctx_t *d = dom_for(doms, n_dom, v->leg[l].domain_id);
         if (!d || !d->rt || !rt_can_execute(d->rt)) { /* admission-scan
@@ -3010,6 +3044,7 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
         ctx.ruleset_gen_trie_voted = gen_trie_voted;
         ctx.ruleset_gen_slash_voted = gen_slash_voted;
         ctx.ruleset_gen_gov_voted = gen_gov_voted;
+        ctx.storage_limit_defined = st_limit_defined;
         ctx.gov_activation_height = gov_activation;
         ctx.delegate_name_required = dlg_name;
         memcpy(ctx.name_price, name_price, sizeof(ctx.name_price));
@@ -6501,6 +6536,12 @@ static int phase_gov_unknown_stop(nodus_witness_t *w, nodus_v2_block_t *blk,
  *   - nodus_gov_tally_decide: participation >= 1/3, no-with-veto <= 1/3,
  *     the class threshold (chain-rule 3*yes >= 2*(yes+no), settings yes >
  *     no); every sum is checked, an overflow passes nothing;
+ *   - storage-offline rule (plan §5.6): param 28 is counted by the class of
+ *     "defined" once a row of 28 with a value in [3, 72] is in effect at T
+ *     (effective_block <= T, the height of THIS block): settings (yes >
+ *     no), re-judged like a defined id (value in range, no single use);
+ *     before that it is an id the generation does not define, exactly as
+ *     every build judges it;
  *   - a PASS is re-judged at T: the grace floor effective >= T + 1 +
  *     grace(param) and the upper bound effective <= T + B; for an id the
  *     generation does not define, single use against the history INCLUDING
@@ -6574,6 +6615,12 @@ int nodus_witness_v2_gov_rejudge(nodus_witness_t *w, uint8_t param_id,
             return -2;
     }
     f.judging_generation = generation;
+    /* storage-offline rule (plan §5.6): setting 28 defined at the tally
+     * block's height — the one height the count and the re-judge use */
+    if (env_storage_limit_defined(w, generation, tally_height,
+                                  &f.storage_limit_defined, reason,
+                                  reason_size) != 0)
+        return -2;
     /* signed_at / valid_before are not stored with the proposal: they were
      * bounded at admission, so neutral values keep only the id's own value
      * range and the int64 bounds in play */
@@ -6634,6 +6681,18 @@ static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
                                           * nothing (the HF-2 rule)       */
     }
 
+    /* Storage-offline rule (plan §5.6): is setting 28 defined at THIS
+     * block's height h (the tally block, never h + 1)? One fact for every
+     * proposal counted here: the class of a vote on 28, the re-judge and
+     * the single-use branch below all use it. A row a proposal of this very
+     * phase writes has effective >= h + 1 + grace, so it cannot change the
+     * answer at h. */
+    uint8_t st_limit_defined = 0;
+    if (env_storage_limit_defined(w, block_start_gen, h, &st_limit_defined,
+                                  blk->out_reason,
+                                  sizeof blk->out_reason) != 0)
+        goto out;
+
     for (size_t pi = 0; pi < np; pi++) {
         const nodus_rt_gov_prop_t *p = &props[pi];
         const uint32_t pid32 = ((uint32_t)p->pkey[0] << 24) |
@@ -6680,7 +6739,14 @@ static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
         free(votes);
 
         uint8_t status = (uint8_t)DNAC_GOV_STATUS_REJECTED;
-        const dnac_gov_class_t cls = dnac_cfg_gov_class(param_id);
+        /* the class at THIS height: the static table, except param 28 once
+         * it is defined at h (settings: yes > no) */
+        const dnac_gov_class_t cls =
+            (dnac_gov_class_t)nodus_cc_gov_class_at(param_id,
+                                                    st_limit_defined);
+        const int id_defined =
+            nodus_cc_id_defined_at(param_id, block_start_gen,
+                                   st_limit_defined);
         if (!overflow && cls != DNAC_GOV_CLASS_REFUSED &&
             nodus_gov_tally_decide(cls == DNAC_GOV_CLASS_CHAIN_RULE,
                                    &cn) == 1) {
@@ -6688,7 +6754,7 @@ static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
             if (nodus_gov_effective_rules(param_id, block_start_gen, h,
                                           effective) != 0)
                 failed = 1;
-            if (!failed && nodus_cc_id_defined(param_id, block_start_gen)) {
+            if (!failed && id_defined) {
                 /* a DEFINED id: the admission rules again over the facts
                  * at T (single use included — rows written earlier in
                  * this same phase count) */
@@ -6702,7 +6768,7 @@ static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
                 }
                 if (jr != 0) failed = 1;
             }
-            if (!failed && !nodus_cc_id_defined(param_id, block_start_gen)) {
+            if (!failed && !id_defined) {
                 uint64_t rows = 0;
                 if (nodus_chain_config_id_rows(w, param_id, &rows) != 0) {
                     V2AP_FAULT("phase 6d'': the history of parameter id %u "

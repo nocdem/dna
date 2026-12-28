@@ -470,6 +470,27 @@ bool nodus_stprobe_answer_ok(const nodus_stprobe_ans_view_t *a,
     return true;
 }
 
+bool nodus_stprobe_answer_bit(nodus_stprobe_kind_t kind,
+                              const nodus_stprobe_ans_view_t *a,
+                              const uint8_t expect_rq[64],
+                              const uint8_t (*x)[64], uint64_t B,
+                              const uint64_t *h,
+                              const uint8_t (*hash_h)[64],
+                              const uint8_t (*hash_h1)[64],
+                              int64_t now_mono_ms, int64_t deadline_mono_ms) {
+    if (kind == NODUS_STPROBE_Q_FILES)
+        return nodus_stprobe_answer_ok(a, expect_rq, x, B, h, hash_h, hash_h1,
+                                       now_mono_ms, deadline_mono_ms);
+    if (kind != NODUS_STPROBE_Q_PRESENCE) return false;
+    /* presence: the one answer that counts is "nothing to answer for" to
+     * THIS request, in time. Code 0 (samples) never gives the bit here; a
+     * member that holds files is a files question and gets no presence. */
+    if (!a || !expect_rq) return false;
+    if (now_mono_ms > deadline_mono_ms) return false;       /* late       */
+    if (memcmp(a->rq, expect_rq, 64) != 0) return false;
+    return a->code == (uint8_t)NODUS_STPROBE_REF_NO_BLOCKS;
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * The report
  * ════════════════════════════════════════════════════════════════════ */

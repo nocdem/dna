@@ -806,7 +806,11 @@ static int t_kat(void) {
                     KCHECK(0);
                 }
                 g_checks++;
-                KCHECK(nodus_storage_member_eligible(H, got, 1, 0) ==
+                /* the recorded vectors are the OLD rule's (call shape only:
+                 * the eligibility rule takes the storage rule at H) */
+                nodus_storage_rule_t old_rule;
+                KCHECK(nodus_storage_rule_of(0, 0, &old_rule) == 0);
+                KCHECK(nodus_storage_member_eligible(&old_rule, H, got, 1, 0) ==
                        (json_object_get_boolean(pb) ? 1 : 0));
                 KCHECK(nodus_storage_in_grace(H, got) ==
                        (json_object_get_boolean(pb) ? 0 : 1));

@@ -27,6 +27,13 @@
  *                   reporter's chain (good answer), is NOT OK when late
  *                   or answering another request, and is NOT_HELD when a
  *                   sampled part or the header of h+1 is missing.
+ *  presence_bit     (storage-offline rule, package 4) the bit of one answer
+ *                   by the kind of the question: PRESENCE is 1 for code 9
+ *                   in time to this request and for no other code, FILES
+ *                   is 0 for every refusal code INCLUDING 9 (a member that
+ *                   holds files and answers "nothing to answer for" gets
+ *                   bit 0); a PRESENCE question never takes code 0
+ *                   (answer_build holds that case, with real samples).
  *  verify_chain     every link of the bytes doc §6 chain refuses on its
  *                   own: header that does not decode, wrong header (hash),
  *                   header of the wrong height, header whose
@@ -502,6 +509,26 @@ static int t_answer_build(void) {
                                        (const uint8_t (*)[64])hh1, 0, 50),
               "a refusal: NOT OK");
     }
+    {
+        /* Package 4 (storage-offline): the bit of one answer by the kind of
+         * the question (nodus_stprobe_answer_bit), over the real good
+         * answer `a` built above. A FILES question is exactly answer_ok; a
+         * PRESENCE question never takes code 0. */
+        CHECK(nodus_stprobe_answer_bit(NODUS_STPROBE_Q_FILES, &a, rq,
+                                       (const uint8_t (*)[64])x, B, h,
+                                       (const uint8_t (*)[64])hh,
+                                       (const uint8_t (*)[64])hh1, 50, 50),
+              "FILES + the good code-0 answer in time: bit 1");
+        CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_FILES, &a, rq,
+                                        (const uint8_t (*)[64])x, B, h,
+                                        (const uint8_t (*)[64])hh,
+                                        (const uint8_t (*)[64])hh1, 51, 50),
+              "FILES + the good answer, late: bit 0");
+        CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &a, rq,
+                                        NULL, 0, NULL, NULL, NULL, 0, 50),
+              "PRESENCE + a code-0 answer with valid samples: bit 0 (code 0 "
+              "never gives a presence bit)");
+    }
 
     /* NOT_HELD: a part missing, the meta of h+1 missing */
     {
@@ -552,6 +579,81 @@ typedef struct {
     uint8_t *part;  size_t part_len;
     uint8_t *proof; size_t proof_len;
 } vbuf_t;
+
+/* Package 4 (storage-offline rule): the bit of ONE answer by the kind of the
+ * question, over every code a refusal can carry. Pure: no fixture.
+ *   - PRESENCE: bit 1 for code 9 (NODUS_STPROBE_REF_NO_BLOCKS) to THIS
+ *     request, at or before the deadline, and for no other code (1..8,
+ *     10..13 and the unknown 14 and 255 included); a late answer, an answer
+ *     to another request, NULL arguments and an unknown kind are bit 0.
+ *   - FILES: bit 0 for EVERY refusal code, code 9 included — THE negative
+ *     test of the build conditions §3 (C5): a member that holds files and
+ *     answers "nothing to answer for" gets bit 0. The dummy arrays are
+ *     non-NULL on purpose: the 0 must come from the code, not from a NULL
+ *     argument. The good code-0 answer of a FILES question is proven in
+ *     answer_build (it needs the fixture block store).
+ * How it can pass falsely: it calls the very function the reporter's
+ * take_answer calls (nodus_stprobe_answer_bit); a reporter that stopped
+ * calling it, or passed the wrong kind, is not seen here — the kind is set
+ * where the epoch opens (nodus_storage_presence_question, test_storage_
+ * offline part G) and read in take_answer. */
+static int t_presence_bit(void) {
+    uint8_t rq[64], other[64];
+    uint8_t x[3][64], hh[3][64], hh1[3][64];
+    uint64_t h[3] = { 11, 22, 33 };
+    fill(rq, 64, 0x5A);
+    memcpy(other, rq, 64);
+    other[63] ^= 1;
+    fill(&x[0][0], sizeof(x), 0x01);
+    fill(&hh[0][0], sizeof(hh), 0x02);
+    fill(&hh1[0][0], sizeof(hh1), 0x03);
+    const uint64_t B = P_LEN;
+
+    static const uint8_t codes[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                                     13, 14, 255 };
+    for (size_t i = 0; i < sizeof(codes); i++) {
+        uint8_t ref[NODUS_STPROBE_REFUSAL_LEN];
+        nodus_stprobe_ans_view_t a;
+        const int want_presence = codes[i] == NODUS_STPROBE_REF_NO_BLOCKS;
+        CHECK(nodus_stprobe_ans_refusal(rq, codes[i], ref) == 0 &&
+              nodus_stprobe_ans_decode(ref, sizeof(ref), &a) == 0,
+              "a refusal of this code");
+        CHECK(nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &a, rq,
+                                       NULL, 0, NULL, NULL, NULL, 10, 50) ==
+              (want_presence != 0),
+              "PRESENCE: bit 1 for code 9 only");
+        CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_FILES, &a, rq,
+                                        (const uint8_t (*)[64])x, B, h,
+                                        (const uint8_t (*)[64])hh,
+                                        (const uint8_t (*)[64])hh1, 10, 50),
+              "FILES: bit 0 for every refusal code, code 9 included (a "
+              "member that holds files and answers 9 gets bit 0)");
+    }
+
+    uint8_t ref[NODUS_STPROBE_REFUSAL_LEN];
+    nodus_stprobe_ans_view_t nine;
+    CHECK(nodus_stprobe_ans_refusal(rq, NODUS_STPROBE_REF_NO_BLOCKS, ref) == 0 &&
+          nodus_stprobe_ans_decode(ref, sizeof(ref), &nine) == 0,
+          "the code-9 answer");
+    CHECK(nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &nine, rq, NULL,
+                                   0, NULL, NULL, NULL, 50, 50),
+          "PRESENCE: code 9 exactly at the deadline is in time");
+    CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &nine, rq, NULL,
+                                    0, NULL, NULL, NULL, 51, 50),
+          "PRESENCE: code 9 one tick late is bit 0");
+    CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &nine, other,
+                                    NULL, 0, NULL, NULL, NULL, 10, 50),
+          "PRESENCE: code 9 answering another request is bit 0");
+    CHECK(!nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, NULL, rq, NULL,
+                                    0, NULL, NULL, NULL, 10, 50) &&
+          !nodus_stprobe_answer_bit(NODUS_STPROBE_Q_PRESENCE, &nine, NULL,
+                                    NULL, 0, NULL, NULL, NULL, 10, 50),
+          "PRESENCE: NULL answer / NULL request id is bit 0");
+    CHECK(!nodus_stprobe_answer_bit((nodus_stprobe_kind_t)7, &nine, rq, NULL,
+                                    0, NULL, NULL, NULL, 10, 50),
+          "an unknown kind is bit 0");
+    return 0;
+}
 
 static int load_part(fx_t *f, uint64_t h, int idx, vbuf_t *v) {
     cmt_part_t *part = calloc(1, sizeof(*part));
@@ -1085,6 +1187,7 @@ int main(void) {
         { "request_checks",  t_request_checks },
         { "answer_wire",     t_answer_wire },
         { "answer_build",    t_answer_build },
+        { "presence_bit",    t_presence_bit },
         { "verify_chain",    t_verify_chain },
         { "report_build",    t_report_build },
         { "epoch_math",      t_epoch_math },

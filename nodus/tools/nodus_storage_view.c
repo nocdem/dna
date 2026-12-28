@@ -162,28 +162,49 @@ void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
     }
 }
 
+/* A time that is promised as a MINIMUM or as sure to be left (new storage
+ * rule): never rounded up. Up to two days as nsv_duration_text's
+ * NSV_ROUND_DOWN; beyond that whole days rounded down ("about 12 days"), where
+ * "about 305 hours 15 minutes" would be unreadable (a quiet chain: one epoch is
+ * about 13 hours). The old rule keeps nsv_duration_text as it was. */
+static void earliest_text(int64_t s, char *out, size_t cap)
+{
+    if (s >= 48 * 3600) {
+        long long d = (long long)(s / 86400);
+
+        snprintf(out, cap, "about %lld days", d);
+        return;
+    }
+    nsv_duration_text(s, NSV_ROUND_DOWN, out, cap);
+}
+
 int64_t nsv_epoch_s(uint32_t block_ms)
 {
     return (int64_t)DNAC_EPOCH_LENGTH * (int64_t)block_ms / 1000;
 }
 
-int64_t nsv_sure_keep_s(uint32_t block_ms)
+int64_t nsv_sure_keep_s(uint32_t block_ms, uint32_t limit)
 {
-    return nsv_epoch_s(block_ms) * NSV_SURE_KEEP_EPOCHS_X2 / 2;
+    return nsv_epoch_s(block_ms) * NSV_SURE_KEEP_EPOCHS_X2(limit) / 2;
 }
 
 void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
-                     uint32_t block_ms, nsv_closed_cost_t *out)
+                     uint32_t block_ms, uint32_t limit, int rule_new,
+                     nsv_closed_cost_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->closed_for_s = now > closed_since ? now - closed_since : 0;
     out->known = block_ms != 0;
     if (!out->known) return;              /* no time without the chain's pace */
-    out->keep_left_s = out->closed_for_s < nsv_sure_keep_s(block_ms)
-                           ? nsv_sure_keep_s(block_ms) - out->closed_for_s : 0;
-    out->back_to_pay_s = files == 0 ? 0 :
-        ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS + (int64_t)files) *
-        nsv_epoch_s(block_ms);
+    out->keep_left_s = out->closed_for_s < nsv_sure_keep_s(block_ms, limit)
+                           ? nsv_sure_keep_s(block_ms, limit) - out->closed_for_s
+                           : 0;
+    if (rule_new)                  /* no files from L + 1 to L + 13: see the header */
+        out->away_s = NSV_SKIP_EPOCHS * nsv_epoch_s(block_ms);
+    else                /* today's: one epoch of grace for every older file */
+        out->back_to_pay_s = files == 0 ? 0 :
+            (NSV_FILES_MOVE_EPOCHS(limit) + NSV_SKIP_EPOCHS + (int64_t)files) *
+            nsv_epoch_s(block_ms);
 }
 
 int nsv_recheck_wait_s(const nsv_facts_t *f)
@@ -477,7 +498,13 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
         w->sub = "It failed the network's checks several times in a row, so "
                  "it gets no files and no pay for now. The usual reason is a "
                  "closed port or a computer that was off. Your files stay.";
-        w->next = "Keep the port open and the computer on, and wait.";
+        /* the storage-offline rule (setting 28): the node is placed again by
+         * itself once the network has seen it again (plan 4.1); the hours come
+         * from the closed-port screen */
+        w->next = nlcmd_rule_new_of(s)
+            ? "Keep the port open and the computer on; it gets its place back "
+              "by itself."
+            : "Keep the port open and the computer on, and wait.";
     } else {
         switch ((nls_state_t)s->state) {
         case NLS_ST_STARTING:
@@ -587,21 +614,24 @@ static void welcome_view(const nsv_facts_t *f, nsv_view_t *v)
     SETF(v->sub, "Before you start, check that you have these four things.");
     add_need(v, NSV_BOND_TEXT, "The bond. You get it back when you stop.", 0);
     SETF(val, "%u GB free", NSV_NEED_FREE_GB);
+    /* the line under the number says how fast the files grow (storage-offline
+     * plan section 6: one new file per 24 epochs, 0.5 to 0.8 GB a day) */
     if (!f->free_known) {
-        char t[160];
+        char t[240];
 
-        SETF(t, "The free space on drive %s could not be read.", f->drive);
+        SETF(t, "The free space on drive %s could not be read. %s", f->drive,
+             NSV_GROWTH_TEXT);
         add_need(v, val, t, 2);
     } else if (enough) {
-        char t[160];
+        char t[240];
 
-        SETF(t, "You have %u GB on drive %s.", gb, f->drive);
+        SETF(t, "You have %u GB on drive %s. %s", gb, f->drive, NSV_GROWTH_TEXT);
         add_need(v, val, t, 0);
     } else {
-        char t[200];
+        char t[240];
 
-        SETF(t, "You have only %u GB on drive %s. The files will not fit.", gb,
-             f->drive);
+        SETF(t, "You have only %u GB on drive %s. The files will not fit. %s",
+             gb, f->drive, NSV_GROWTH_TEXT);
         add_need(v, val, t, 2);
     }
     add_need(v, "Your router", "You must be able to change its settings once.", 0);
@@ -1009,17 +1039,32 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         int     grace_t = grace_wait_text(s, f->now, NSV_ROUND_DOWN, grace,
                                           sizeof(grace));
         char    period[64];
+        /* the storage rule in effect at the node's boundary: the limit of
+         * chain setting 28 and whether the new rule is on (a row of 3 is the
+         * new rule too); the old rule keeps today's sentences */
+        const uint32_t limit = nlcmd_limit_of(s);
+        const int      rule_new = nlcmd_rule_new_of(s);
 
+        /* grace_fails is the counter the chain has when the grace ends (old
+         * rule: from before it; new rule: a counter of 0 stays 0 in grace, a
+         * counter above 0 goes on - nlcmd_grace_fails), so the run that is
+         * counted began that many epochs before the end of the grace */
         if (!in_grace && s->grace_until != 0 && s->last_block >= s->grace_until &&
             s->block_ms != 0) {
             int64_t end = grace_end_unix(s, f->now);
             if (end > from)
                 from = end - (int64_t)s->grace_fails * nsv_epoch_s(s->block_ms);
         }
-        nsv_closed_cost(from, f->now, files, s->block_ms, &c);
+        nsv_closed_cost(from, f->now, files, s->block_ms, limit, rule_new, &c);
         clock_text(cs, f->tz_offset_s, since, sizeof(since));
         nsv_duration_text(f->now - cs, 0, ago, sizeof(ago));
-        nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
+        /* new rule: the time without files, rounded down: said as "can take ...
+         * or more" (a node that answers for its old files in the epoch they
+         * move, or the one before, has its place back after 1 or 2 epochs) */
+        if (rule_new)
+            earliest_text(c.away_s, wait_t, sizeof(wait_t));
+        else
+            nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
         nsv_duration_text(nsv_epoch_s(s->block_ms), 1, period, sizeof(period));
         lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
         SETF(v->title, "%s", w.title);
@@ -1037,7 +1082,12 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
                      "next period. Open the port before that: nothing is "
                      "paid while it is closed.");
         } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
-            if (files != 0 && c.known)
+            if (rule_new && c.known) {     /* 12 epochs at most once it is open */
+                nsv_duration_text(c.away_s, 1, wait_t, sizeof(wait_t));
+                SETF(tail, "Your files went to other nodes. Open the port as soon "
+                     "as you can: then your node gets its place back within %s.",
+                     wait_t);
+            } else if (!rule_new && files != 0 && c.known)
                 SETF(tail, "Your files went to other nodes. Open the port as soon "
                      "as you can: then you wait up to %s for the next pay.",
                      wait_t);
@@ -1047,7 +1097,16 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         } else if (files == 0) {
             SETF(tail, "Open the port as soon as you can: nothing is paid while "
                  "it is closed.");
-        } else if (in_grace && grace_t) {
+        } else if (rule_new && in_grace) {
+            /* the new rule asks a node in grace like any other: nothing is paid
+             * while the port is closed. Whether the chain counts these epochs
+             * depends on its counter (0 stays 0 in grace, above 0 goes on), and
+             * the row here may not hold the epoch before the grace yet, so the
+             * sentence says only what is true in both cases */
+            SETF(tail, "Open the port as soon as you can: nothing is paid while "
+                 "it is closed, and your files go to other nodes if it stays "
+                 "closed.");
+        } else if (!rule_new && in_grace && grace_t) {
             SETF(tail, "The waiting time before the first pay for your files ends "
                  "in %s. Open the port before that, or you are not paid and your "
                  "files go to other nodes later.", grace);
@@ -1059,9 +1118,21 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(tail, "Open the port again as soon as you can, or your files go "
                  "to other nodes and pay starts again only after a waiting time.");
         } else if (c.keep_left_s > 0) {
-            nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
-            SETF(tail, "Open the port again within %s, or your files go to "
-                 "other nodes and you wait %s for the next pay.", keep, wait_t);
+            if (rule_new)
+                earliest_text(c.keep_left_s, keep, sizeof(keep));
+            else
+                nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
+            if (rule_new)
+                SETF(tail, "Open the port again within %s, or your files go to "
+                     "other nodes and it can take %s or more until you are "
+                     "paid again.", keep, wait_t);
+            else
+                SETF(tail, "Open the port again within %s, or your files go to "
+                     "other nodes and you wait %s for the next pay.", keep, wait_t);
+        } else if (rule_new) {
+            SETF(tail, "Your files are probably being given to other nodes. "
+                 "Open the port as soon as you can. When they are gone, it can "
+                 "take %s or more until you are paid again.", wait_t);
         } else {
             SETF(tail, "Your files are probably being given to other nodes. "
                  "Open the port as soon as you can: then you wait %s for the "
@@ -1093,7 +1164,10 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         SETF(v->sub, "%u of %u files are here. Leave the computer on.",
              (unsigned)s->files_held, (unsigned)s->files_assigned);
         v->meter = (int)((uint64_t)s->files_held * 100u / s->files_assigned);
-        if (grace_wait_text(s, f->now, 1, first, sizeof(first)))
+        if (nlcmd_rule_new_of(s))      /* a node in grace is asked and paid */
+            para(v, "Pay starts when your files are here. You may switch the "
+                    "computer off; it goes on where it stopped.");
+        else if (grace_wait_text(s, f->now, 1, first, sizeof(first)))
             para(v, "Pay starts in %s.", first);
         button(v, NSV_ACT_DETAILS, "Details", 1, 0);
         SETF(head, "Getting files, %u of %u", (unsigned)s->files_held,
@@ -1123,7 +1197,10 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(val, "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
             add_row(v, "Files", val, 0);
         }
-        if (grace_wait_text(s, f->now, 1, age, sizeof(age))) {
+        /* under the new rule a node whose files are all here is asked and paid
+         * for a correct answer at once: no waiting time is named */
+        if (!nlcmd_rule_new_of(s) &&
+            grace_wait_text(s, f->now, 1, age, sizeof(age))) {
             SETF(val, "starts in %s", age);
             add_row(v, "Pay", val, 0);
         }

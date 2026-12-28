@@ -3309,6 +3309,24 @@ register_witness_test(test_storage_hrw)
 # runtime's must-hold list and the fetch client's candidate holders over the
 # same assignment (see the test header); same scratch-chain fixture.
 register_witness_test(test_storage_hrw_runtime)
+# Storage-offline rule (chain setting 28 STORAGE_FAIL_LIMIT; plan docs/plans/
+# approved/2026-12-25-storage-offline.md §8.1 tests A, B, C; build conditions
+# §2): the rule from a row, the counter step against a frozen copy of the
+# old step and against the settlement table, the weight / W and eligible-
+# list gates, the selector with the limit as an argument. Pure: no database,
+# no environment; epoch-length agnostic.
+register_witness_test(test_storage_offline)
+# Storage-offline rule, plan §8.1 tests C and D on a REAL database: the
+# settlement table (in grace and OK / failed, no evidence, all in grace and
+# failed, a skipped member and its presence bit) through nodus_witness_
+# storage_boundary_apply on a chain BORN at generation 8 (the fixture of
+# test_genesis_born), L = 4 and 24; and the height (a row of 28 effective at
+# A with A mod E = 2 and E - 1, counters 0, 2, 3, 13, 14, the epochs settled
+# at B1 and B1 + E by the old rule, the placement at B1 by the new one and
+# the grace of the members that got older files). Exit 77 = this build's
+# constants have no D7 / D8 literal: a skip, reported, never a pass.
+register_witness_test(test_storage_offline_db)
+set_tests_properties(test_storage_offline_db PROPERTIES SKIP_RETURN_CODE 77)
 # HF-9 WP4 (plan §12 T-9, the storage-assignment part) - deterministic work
 # counters of the generation-6 freeze constant while the history grows.
 register_witness_test(test_hf9_growth)
@@ -5357,18 +5375,20 @@ if(NODUS_EVM_ENABLED)
     # functions, the lagging-binary row read). No environment. Compile
     # flag: DNAC_EPOCH_LENGTH (15 short-epoch / 720 production — the
     # orchestrator builds both); the second target below adds the TEST-ONLY
-    # DNAC_TEST_KNOWS_ID_28 (a binary whose id space ends at 28) with the
-    # chain-config TU compiled into the test (the NODUS_V2_TEST_SUPPLY
+    # DNAC_TEST_KNOWS_ID_29 (a binary whose id space ends at 29: id 28 is
+    # the storage-offline setting STORAGE_FAIL_LIMIT, known to the ordinary
+    # build, so the "next fork's id" the lagging binary lacks is 29) with
+    # the chain-config TU compiled into the test (the NODUS_V2_TEST_SUPPLY
     # arrangement: the archive member is never extracted, one definition),
-    # and the "id28:" verdict lines of the two binaries must be identical.
+    # and the "id29:" verdict lines of the two binaries must be identical.
     register_witness_test(test_gov_vote)
-    add_executable(test_gov_vote_id28 tests/test_gov_vote.c
+    add_executable(test_gov_vote_id29 tests/test_gov_vote.c
                    src/witness/nodus_witness_chain_config.c)
-    target_link_libraries(test_gov_vote_id28 nodus dsa nodus)
-    target_compile_definitions(test_gov_vote_id28 PRIVATE
+    target_link_libraries(test_gov_vote_id29 nodus dsa nodus)
+    target_compile_definitions(test_gov_vote_id29 PRIVATE
                                NODUS_WITNESS_INTERNAL_API
-                               DNAC_TEST_KNOWS_ID_28=1)
-    add_test(NAME test_gov_vote_id28 COMMAND test_gov_vote_id28)
+                               DNAC_TEST_KNOWS_ID_29=1)
+    add_test(NAME test_gov_vote_id29 COMMAND test_gov_vote_id29)
     # HF-11 part 2 (plan §2.5 steps 9, 10; §2.6): the read RPCs
     # dnac_gov_proposals and dnac_upgrade_gauge through the real dispatcher
     # against a real S22 database (sets, order, filters, cap, no write), the
@@ -5384,20 +5404,20 @@ if(NODUS_EVM_ENABLED)
     # (only in a -DDNAC_GOV_WINDOW_BLOCKS=45 short-epoch build; SKIPPED
     # otherwise, printed), the 0x71 responder's transition gate, the
     # lagging-binary stop and the S21 -> S22 migration's row preservation.
-    # The second target is the TEST-ONLY id-28 arrangement of
-    # test_gov_vote_id28 (chain-config compiled in, DNAC_TEST_KNOWS_ID_28):
+    # The second target is the TEST-ONLY id-29 arrangement of
+    # test_gov_vote_id29 (chain-config compiled in, DNAC_TEST_KNOWS_ID_29):
     # the lagging-binary stop must NOT fire for a known id. No environment.
     register_witness_test(test_gov_phases)
-    add_executable(test_gov_phases_id28 tests/test_gov_phases.c
+    add_executable(test_gov_phases_id29 tests/test_gov_phases.c
                    src/witness/nodus_witness_chain_config.c)
-    target_link_libraries(test_gov_phases_id28 nodus dsa nodus)
-    target_compile_definitions(test_gov_phases_id28 PRIVATE
+    target_link_libraries(test_gov_phases_id29 nodus dsa nodus)
+    target_compile_definitions(test_gov_phases_id29 PRIVATE
                                NODUS_WITNESS_INTERNAL_API
-                               DNAC_TEST_KNOWS_ID_28=1)
-    add_test(NAME test_gov_phases_id28 COMMAND test_gov_phases_id28)
+                               DNAC_TEST_KNOWS_ID_29=1)
+    add_test(NAME test_gov_phases_id29 COMMAND test_gov_phases_id29)
     # HF-11 harness binary (plan §2.6, test_cmt_hf11.sh): a nodus-server
-    # whose id space ends at 28 (DNAC_TEST_KNOWS_ID_28, the test_gov_vote_id28
-    # arrangement) — a fleet node that KNOWS the next fork's test id 28; the
+    # whose id space ends at 29 (DNAC_TEST_KNOWS_ID_29, the test_gov_vote_id29
+    # arrangement) — a fleet node that KNOWS the next fork's test id 29; the
     # ordinary nodus-server is the node that does not. TEST-ONLY: the flag is
     # defined on this target alone, chain-config.c is compiled into it (the
     # archive member of libnodus is then never pulled), nothing else differs,
@@ -5405,24 +5425,24 @@ if(NODUS_EVM_ENABLED)
     # build's (test_cmt_hf11.sh checks each node's ruleset-info tuple against
     # the CLI's compiled generations and the generation-8 edge line's D8; it
     # reads no startup line for this binary). Never deployed.
-    add_executable(nodus-server-id28
+    add_executable(nodus-server-id29
         tools/nodus-server.c
         tools/nodus_node_config.c
         tools/nodus_node_config_witness.c
         tools/nodus_v2_gen_config.c
         src/witness/nodus_witness_chain_config.c)
-    target_link_libraries(nodus-server-id28 nodus dsa nodus)
-    target_compile_options(nodus-server-id28 PRIVATE -Wall -Wextra
+    target_link_libraries(nodus-server-id29 nodus dsa nodus)
+    target_compile_options(nodus-server-id29 PRIVATE -Wall -Wextra
                            -Wno-unused-parameter)
-    target_include_directories(nodus-server-id28 PRIVATE
+    target_include_directories(nodus-server-id29 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-    target_compile_definitions(nodus-server-id28 PRIVATE
+    target_compile_definitions(nodus-server-id29 PRIVATE
                                NODUS_WITNESS_INTERNAL_API
-                               DNAC_TEST_KNOWS_ID_28=1)
+                               DNAC_TEST_KNOWS_ID_29=1)
     if(JSONC_FOUND)
-        target_compile_definitions(nodus-server-id28 PRIVATE NODUS_HAS_JSONC)
-        target_include_directories(nodus-server-id28 PRIVATE ${JSONC_INCLUDE_DIRS})
-        target_link_libraries(nodus-server-id28 ${JSONC_LIBRARIES})
+        target_compile_definitions(nodus-server-id29 PRIVATE NODUS_HAS_JSONC)
+        target_include_directories(nodus-server-id29 PRIVATE ${JSONC_INCLUDE_DIRS})
+        target_link_libraries(nodus-server-id29 ${JSONC_LIBRARIES})
     endif()
     # HF-10 WP4 (plan §8.1, T-6): Z-32 - the multisig descriptor bound into
     # what a kind-3 signer signs ("NDS.MSIGAUTH.v1"): the digest KATs, the

@@ -26,12 +26,14 @@
  *     product passes nothing; no committee power fails.
  *  B. dnac_cfg_gov_class (bullet 1): every id 1..27 explicit (the retired
  *     1, 2, 3, 16 refused; the twelve settings ids; the eleven chain-rule
- *     ids), every id not listed (28, 99, 255) chain-rule.
+ *     ids; 28 STORAGE_FAIL_LIMIT is chain-rule), every id not listed (29,
+ *     99, 255) chain-rule.
  *  C. nodus_gov_effective_rules (bullet 1): effective = T + 1 + grace
  *     passes, one below fails, T + B passes, T + B + 1 fails; an undefined
  *     id takes the SAFETY grace; a checked-add overflow refuses.
  *  D. nodus_gov_propose_rules (bullets 1, 4): the id-independent bounds for
- *     a KNOWN id (5) and an UNKNOWN id (28): nonce / valid_before = INT64_MAX
+ *     a KNOWN id (5), an id this build knows but generation 8 does not
+ *     define (28) and an UNKNOWN id (29): nonce / valid_before = INT64_MAX
  *     accepted and INT64_MAX + 1 refused; signed_at and effective top out
  *     at INT64_MAX - 1 (the window rule valid_before > signed_at, effective
  *     forces it — a plan inaccuracy recorded in the report), value =
@@ -43,12 +45,23 @@
  *     effective and the history count only — the property that makes a
  *     binary that knows the id and one that does not agree); single use
  *     (history rows != 0 refuses).
+ *  D2. Setting 28 defined by a row (storage-offline package 5, plan docs/
+ *     plans/approved/2026-12-25-storage-offline.md §5.6): see t_storage_
+ *     defined — admission, class and the committee path with the fact fed
+ *     by hand (every build); the GOV_PROPOSE hook with the ctx fact set
+ *     (section H, EVM builds); the CHAIN_CONFIG exec refusing 28 with an
+ *     in-range value at every height and generation (section I); the
+ *     reader nodus_chain_config_storage_limit_defined and the re-judge on a
+ *     real database at A - 1 and A, and a first row of 2 / 73 leaving 28
+ *     undefined (section J). The count of a whole vote cycle at A - 1 / A is
+ *     test_gov_phases.c section C.c (window-45 build; SKIPPED elsewhere).
  *  E. nodus_cc_transition_rules (bullet 3, A5): below generation 8 nothing
  *     is gated; at generation 8 the path is open at A + 241 919, closed at
- *     A + 241 920, refuses id 28 (and every id above 27), applies B (the
- *     effective bound H + 241 920), and fails closed without an activation
- *     height; checked add refuses overflow. Compiled WITH and WITHOUT
- *     -DDNAC_TEST_KNOWS_ID_28 the verdicts for id 28 are identical.
+ *     A + 241 920, refuses ids 28 and 29 (and every id above 27), applies B
+ *     (the effective bound H + 241 920), and fails closed without an
+ *     activation height; checked add refuses overflow. Compiled WITH and
+ *     WITHOUT -DDNAC_TEST_KNOWS_ID_29 the verdicts for id 29 (and for id
+ *     28, which both builds know) are identical.
  *  F. Param 27 itself: scalar = EXACTLY D8, grace SAFETY, stateful (a)-(e)
  *     (single use, HF-2, judged under generation exactly 7, A-1 and A not
  *     epoch boundaries).
@@ -87,10 +100,11 @@
  *  Compile flags: NODUS_EVM_ENABLED (sections G-J; without it they print
  *  SKIPPED and the run is NOT a pass of them), DNAC_EPOCH_LENGTH (15 for
  *  the short-epoch build, 720 production — the test reads the compiled
- *  value; section D runs at both), DNAC_TEST_KNOWS_ID_28 (TEST-ONLY: the
- *  id space ends at 28 so one item is judged by a binary that KNOWS id 28;
- *  sections D and E print the verdict line "id28: ..." that must be
- *  identical in both builds). No environment variable is read.
+ *  value; section D runs at both), DNAC_TEST_KNOWS_ID_29 (TEST-ONLY: the
+ *  id space ends at 29 so one item is judged by a binary that KNOWS id 29;
+ *  sections D and I print the verdict lines "id29: ..." (and "id28: ...")
+ *  that must be identical in both builds). No environment variable is
+ *  read.
  *
  * ── WHAT IT LEAVES ──────────────────────────────────────────────────────
  *  One temporary data directory under /tmp for section J, removed on exit.
@@ -250,8 +264,11 @@ static void t_tally(void) {
 static void t_class(void) {
     static const uint8_t SETTINGS[] = { 4, 5, 6, 10, 11, 12, 13, 15, 19, 20,
                                         21, 25 };
+    /* 28 STORAGE_FAIL_LIMIT is chain-rule here and stays so until a later
+     * step defines it (the count must judge it as an undefined id: the
+     * static table answers the same on every binary) */
     static const uint8_t CHAIN[] = { 7, 8, 9, 14, 17, 18, 22, 23, 24, 26,
-                                     27 };
+                                     27, 28 };
     static const uint8_t REFUSED[] = { 1, 2, 3, 16 };
     int seen[256];
     memset(seen, 0, sizeof(seen));
@@ -267,13 +284,13 @@ static void t_class(void) {
         CHECK(dnac_cfg_gov_class(REFUSED[i]) == DNAC_GOV_CLASS_REFUSED);
         seen[REFUSED[i]]++;
     }
-    /* ids 1..27 each appear in exactly one list */
-    for (int id = 1; id <= 27; id++) CHECK(seen[id] == 1);
-    /* every id not listed — a later fork's 28 included — is chain-rule */
-    CHECK(dnac_cfg_gov_class(28) == DNAC_GOV_CLASS_CHAIN_RULE);
+    /* ids 1..28 each appear in exactly one list */
+    for (int id = 1; id <= 28; id++) CHECK(seen[id] == 1);
+    /* every id not listed — a later fork's 29 included — is chain-rule */
+    CHECK(dnac_cfg_gov_class(29) == DNAC_GOV_CLASS_CHAIN_RULE);
     CHECK(dnac_cfg_gov_class(99) == DNAC_GOV_CLASS_CHAIN_RULE);
     CHECK(dnac_cfg_gov_class(255) == DNAC_GOV_CLASS_CHAIN_RULE);
-    printf("  B. class table 1..27 explicit, unknown -> chain-rule OK\n");
+    printf("  B. class table 1..28 explicit, unknown -> chain-rule OK\n");
 }
 
 /* ═══ C. effective-height re-judge at the tally ═══════════════════════ */
@@ -290,10 +307,18 @@ static void t_effective(void) {
     /* an id the generation does not define: SAFETY grace, whatever the
      * default branch of nodus_chain_config_grace_for_param says */
     const uint64_t safety = (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
-    CHECK(nodus_gov_effective_rules(28, 8, T, T + 1 + safety) == 0);
-    CHECK(nodus_gov_effective_rules(28, 8, T, T + safety) == -1);
-    CHECK(nodus_gov_effective_rules(28, 8, T, T + B) == 0);
-    CHECK(nodus_gov_effective_rules(28, 8, T, T + B + 1) == -1);
+    /* id 28 (the storage-offline setting: KNOWN to this build, NOT defined
+     * by generation 8) and id 29 (unknown) wait alike */
+    for (uint8_t u = 28; u <= 29; u++) {
+        CHECK(nodus_gov_effective_rules(u, 8, T, T + 1 + safety) == 0);
+        CHECK(nodus_gov_effective_rules(u, 8, T, T + safety) == -1);
+        CHECK(nodus_gov_effective_rules(u, 8, T, T + B) == 0);
+        CHECK(nodus_gov_effective_rules(u, 8, T, T + B + 1) == -1);
+    }
+    /* ... and 28 waits SAFETY once defined, too: its own grace equals the
+     * undefined wait, so the wait does not change at the height that
+     * defines it */
+    CHECK(nodus_chain_config_grace_for_param(28) == safety);
     /* checked arithmetic: a tally height near the u64 end refuses */
     CHECK(nodus_gov_effective_rules(id, 8, UINT64_MAX, UINT64_MAX) == -1);
     CHECK(nodus_gov_effective_rules(id, 8, UINT64_MAX - 1, UINT64_MAX) == -1);
@@ -328,10 +353,12 @@ static void t_propose_rules(void) {
     CHECK(nodus_cc_bounds_rules(1, I64MAX, I64MAX - 1, 1) == 0); /* effective max legal */
     CHECK(nodus_cc_bounds_rules(1, I64MAX, I64MAX, 1) == -1);    /* window rule */
 
-    /* through the admission rules, for a KNOWN id (5) and an UNKNOWN id
-     * (28): the same bound verdicts, before any id handling */
-    const uint8_t ids[2] = { 5, 28 };
-    for (int k = 0; k < 2; k++) {
+    /* through the admission rules, for a KNOWN id (5), an id this build
+     * KNOWS but generation 8 does not define (28, the storage-offline
+     * setting) and an UNKNOWN id (29): the same bound verdicts, before any
+     * id handling */
+    const uint8_t ids[3] = { 5, 28, 29 };
+    for (int k = 0; k < 3; k++) {
         const uint8_t id = ids[k];
         CHECK(nodus_gov_propose_rules(id, 100, 1, 1000, eff, 1, &f, 0) == 0);
         CHECK(nodus_gov_propose_rules(id, 100, 1, I64MAX, eff, 1, &f, 0) == 0);
@@ -347,10 +374,21 @@ static void t_propose_rules(void) {
     }
     /* the value of an id nothing defines is stored as an INTEGER: INT64_MAX
      * accepted, INT64_MAX + 1 refused (the value bound added by this
-     * package) */
-    CHECK(nodus_gov_propose_rules(28, I64MAX, 1, 1000, eff, 1, &f, 0) == 0);
-    CHECK(nodus_gov_propose_rules(28, I64MAX + 1, 1, 1000, eff, 1, &f, 0)
-          == -1);
+     * package). Id 28 (generation 8 does not define it) is judged without
+     * its value like any undefined id: a value of 0, 2, 24, 73 and
+     * INT64_MAX are all accepted at the proposal — the range [3, 72] is
+     * the reader's, a value outside it has no effect */
+    for (uint8_t u = 28; u <= 29; u++) {
+        CHECK(nodus_gov_propose_rules(u, I64MAX, 1, 1000, eff, 1, &f, 0) == 0);
+        CHECK(nodus_gov_propose_rules(u, I64MAX + 1, 1, 1000, eff, 1, &f, 0)
+              == -1);
+    }
+    {
+        static const uint64_t V28[] = { 0, 2, 3, 24, 72, 73 };
+        for (size_t i = 0; i < sizeof(V28) / sizeof(V28[0]); i++)
+            CHECK(nodus_gov_propose_rules(28, V28[i], 1, 1000, eff, 1, &f, 0)
+                  == 0);
+    }
 
     /* id 0, the retired ids, the genesis-only band: refused on every
      * binary, under both the generation-7 and the generation-8 facts */
@@ -374,32 +412,35 @@ static void t_propose_rules(void) {
     CHECK(nodus_cc_id_agnostic_rules(2 * E_LEN) == -1);
     CHECK(nodus_cc_id_agnostic_rules(2 * E_LEN + 1) == -1);
     CHECK(nodus_cc_id_agnostic_rules(2 * E_LEN + 2) == 0);
-    /* an undefined id is judged by the arithmetic alone */
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN, 1, &f, 0) == -1);
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN + 1, 1, &f, 0)
-          == -1);
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, 1, 1, &f, 0) == 0);
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, 0, 1, &f, 0) == -1);
-    /* ... and by NOTHING else: every combination of the facts a binary that
-     * knows the id could hold differently answers alike */
-    for (unsigned m = 0; m < 256; m++) {
-        nodus_cc_state_facts_t fm = facts8();
-        fm.hf2_active = (uint8_t)(m & 1);
-        fm.hf3_active = (uint8_t)((m >> 1) & 1);
-        fm.gas_price_on = (uint8_t)((m >> 2) & 1);
-        fm.ruleset_gen2_voted = (uint8_t)((m >> 3) & 1);
-        fm.evm_active_voted = (uint8_t)((m >> 4) & 1);
-        fm.ruleset_gen_slash_voted = (uint8_t)((m >> 5) & 1);
-        fm.ruleset_gen_gov_voted = (uint8_t)((m >> 6) & 1);
-        fm.mldsa_active_voted = (uint8_t)((m >> 7) & 1);
-        CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN + 2, 1, &fm,
-                                      0) == 0);
-        CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN + 1, 1, &fm,
-                                      0) == -1);
+    /* an undefined id is judged by the arithmetic alone — 28 (known to this
+     * build, not defined by generation 8) and 29 (unknown) alike */
+    for (uint8_t u = 28; u <= 29; u++) {
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, E_LEN, 1, &f, 0) == -1);
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, E_LEN + 1, 1, &f, 0)
+              == -1);
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, 1, 1, &f, 0) == 0);
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, 0, 1, &f, 0) == -1);
+        /* ... and by NOTHING else: every combination of the facts a binary
+         * that knows the id could hold differently answers alike */
+        for (unsigned m = 0; m < 256; m++) {
+            nodus_cc_state_facts_t fm = facts8();
+            fm.hf2_active = (uint8_t)(m & 1);
+            fm.hf3_active = (uint8_t)((m >> 1) & 1);
+            fm.gas_price_on = (uint8_t)((m >> 2) & 1);
+            fm.ruleset_gen2_voted = (uint8_t)((m >> 3) & 1);
+            fm.evm_active_voted = (uint8_t)((m >> 4) & 1);
+            fm.ruleset_gen_slash_voted = (uint8_t)((m >> 5) & 1);
+            fm.ruleset_gen_gov_voted = (uint8_t)((m >> 6) & 1);
+            fm.mldsa_active_voted = (uint8_t)((m >> 7) & 1);
+            CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, E_LEN + 2, 1, &fm,
+                                          0) == 0);
+            CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, E_LEN + 1, 1, &fm,
+                                          0) == -1);
+        }
+        /* single use of an undefined id: any committed row refuses */
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, eff, 1, &f, 1) == -1);
+        CHECK(nodus_gov_propose_rules(u, 5, 1, I64MAX, eff, 1, &f, 7) == -1);
     }
-    /* single use of an undefined id: any committed row refuses */
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, eff, 1, &f, 1) == -1);
-    CHECK(nodus_gov_propose_rules(28, 5, 1, I64MAX, eff, 1, &f, 7) == -1);
     /* a DEFINED id is judged by its own rules: gas price out of range;
      * param 27 itself (judged under generation 8 -> stateful rule (c)) */
     CHECK(nodus_gov_propose_rules(5, 1000001, 1, 1000, eff, 1, &f, 0) == -1);
@@ -414,14 +455,23 @@ static void t_propose_rules(void) {
     }
     CHECK(nodus_cc_id_defined(5, 8) == 1);
     CHECK(nodus_cc_id_defined(27, 8) == 1);
-    CHECK(nodus_cc_id_defined(28, 8) == 0);
+    CHECK(nodus_cc_id_defined(28, 8) == 0);   /* known, NOT defined by 8 */
+    CHECK(nodus_cc_id_defined(29, 8) == 0);
     CHECK(nodus_cc_id_defined(1, 8) == 0);
     CHECK(nodus_cc_id_defined(5, 7) == 0);
     CHECK(nodus_cc_id_defined(0, 8) == 0);
     printf("  D. admission rules: bounds, ids, A4 at E=%llu, single use OK\n",
            (unsigned long long)E_LEN);
-    /* the line the two builds (with / without -DDNAC_TEST_KNOWS_ID_28)
-     * must print identically */
+    /* the line the two builds (with / without -DDNAC_TEST_KNOWS_ID_29)
+     * must print identically; and the same for id 28, which both builds
+     * know */
+    printf("  id29: propose(eff=%llu)=%d propose(eff=%llu)"
+           "=%d transition=%d\n",
+           (unsigned long long)(E_LEN + 2),
+           nodus_gov_propose_rules(29, 5, 1, I64MAX, E_LEN + 2, 1, &f, 0),
+           (unsigned long long)(E_LEN + 1),
+           nodus_gov_propose_rules(29, 5, 1, I64MAX, E_LEN + 1, 1, &f, 0),
+           nodus_cc_transition_rules(29, 8, 1000, 1, 1100));
     printf("  id28: propose(eff=%llu)=%d propose(eff=%llu)"
            "=%d transition=%d\n",
            (unsigned long long)(E_LEN + 2),
@@ -429,6 +479,164 @@ static void t_propose_rules(void) {
            (unsigned long long)(E_LEN + 1),
            nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN + 1, 1, &f, 0),
            nodus_cc_transition_rules(28, 8, 1000, 1, 1100));
+}
+
+/* ═══ D2. setting 28 defined by a row (storage-offline, package 5) ═════ */
+
+/* WHAT IT PROVES (pure, every build; plan docs/plans/approved/2026-12-25-
+ * storage-offline.md §5.6, build conditions §3 "Package 5"; expected values
+ * written from the plan's table, not from the code's output):
+ *  - before the fact (storage_limit_defined = 0) every verdict on 28 is the
+ *    undefined id's: value not judged (0, 2, 24, 73 accepted at the
+ *    proposal), single use (a committed row refuses), the id-agnostic epoch
+ *    rule (effective = E refused), chain-rule class;
+ *  - with the fact at generation 8: value judged [3, 72] (2, 73, 0, 100
+ *    refused; 3, 24, 72 accepted), a committed row does NOT refuse a further
+ *    proposal, class = settings (yes > no): 160/140 of 300 passes where the
+ *    chain-rule class fails it, exactly 2/3 passes under both;
+ *  - the fact counts only from generation 8 (generation 7 with the fact is
+ *    still the undefined id's) and only for id 28 (27, 29, retired ids do
+ *    not change);
+ *  - the static pieces stay: nodus_cc_id_defined(28, 8) == 0, dnac_cfg_gov_
+ *    class(28) = chain rule, dnac_cfg_gen_highest_id(8) == 27;
+ *  - the committee-approved path: the stateful rule refuses 28 unless the
+ *    fact is set, and that path never sets it; the transition gate refuses
+ *    28 at generation 8 at every height (checked at three heights around an
+ *    activation 1000); the scalar rule alone accepts value 24 (the control
+ *    that shows the stateful line is what refuses below generation 8).
+ * HOW IT CAN PASS FALSELY: it feeds the fact by hand; that the engine reads
+ * it at the right height is section J's and test_gov_phases.c's (real
+ * database). The decision "no epoch-boundary rule once defined" is pinned
+ * here as built (effective = E accepted with the fact). */
+static void t_storage_defined(void) {
+    nodus_cc_state_facts_t f0 = facts8();            /* fact 0 */
+    nodus_cc_state_facts_t f1 = facts8();
+    f1.storage_limit_defined = 1;
+    const uint64_t eff = 7;
+    CHECK(E_LEN > 7);
+
+    /* the pure fact function */
+    CHECK(nodus_cc_id_defined_at(28, 8, 0) == 0);
+    CHECK(nodus_cc_id_defined_at(28, 8, 1) == 1);
+    CHECK(nodus_cc_id_defined_at(28, 7, 1) == 0);    /* no vote mechanism */
+    CHECK(nodus_cc_id_defined_at(28, 9, 1) == 1);
+    CHECK(nodus_cc_id_defined_at(5, 8, 0) == 1);
+    CHECK(nodus_cc_id_defined_at(27, 8, 0) == 1);
+    CHECK(nodus_cc_id_defined_at(29, 8, 1) == 0);    /* only id 28 */
+    CHECK(nodus_cc_id_defined_at(1, 8, 1) == 0);     /* retired stays so */
+    CHECK(nodus_cc_id_defined_at(0, 8, 1) == 0);
+    CHECK(nodus_cc_id_defined(28, 8) == 0);          /* the static one */
+    CHECK(dnac_cfg_gov_class(28) == DNAC_GOV_CLASS_CHAIN_RULE);
+    CHECK(dnac_cfg_gen_highest_id(8) == 27);
+
+    /* the class at the count */
+    CHECK(nodus_cc_gov_class_at(28, 0) == (int)DNAC_GOV_CLASS_CHAIN_RULE);
+    CHECK(nodus_cc_gov_class_at(28, 1) == (int)DNAC_GOV_CLASS_SETTINGS);
+    CHECK(nodus_cc_gov_class_at(25, 0) == (int)DNAC_GOV_CLASS_SETTINGS);
+    CHECK(nodus_cc_gov_class_at(25, 1) == (int)DNAC_GOV_CLASS_SETTINGS);
+    CHECK(nodus_cc_gov_class_at(27, 1) == (int)DNAC_GOV_CLASS_CHAIN_RULE);
+    CHECK(nodus_cc_gov_class_at(29, 1) == (int)DNAC_GOV_CLASS_CHAIN_RULE);
+    CHECK(nodus_cc_gov_class_at(16, 1) == (int)DNAC_GOV_CLASS_REFUSED);
+    {
+        nodus_gov_counts_t c;
+        memset(&c, 0, sizeof(c));
+        c.yes = 160; c.no = 140; c.total_power = 300;     /* 53 % yes */
+        CHECK(nodus_gov_tally_decide(
+                  nodus_cc_gov_class_at(28, 0) == (int)DNAC_GOV_CLASS_CHAIN_RULE,
+                  &c) == 0);                              /* before: 2/3 */
+        CHECK(nodus_gov_tally_decide(
+                  nodus_cc_gov_class_at(28, 1) == (int)DNAC_GOV_CLASS_CHAIN_RULE,
+                  &c) == 1);                              /* after: yes > no */
+        c.yes = 150; c.no = 150;                          /* a tie */
+        CHECK(nodus_gov_tally_decide(
+                  nodus_cc_gov_class_at(28, 1) == (int)DNAC_GOV_CLASS_CHAIN_RULE,
+                  &c) == 0);
+        c.yes = 200; c.no = 100;                          /* exactly 2/3 */
+        CHECK(nodus_gov_tally_decide(1, &c) == 1);
+        CHECK(nodus_gov_tally_decide(0, &c) == 1);
+    }
+
+    /* admission, fact 0: the undefined id's verdicts, nothing new */
+    {
+        static const uint64_t ANY[] = { 0, 2, 3, 24, 72, 73, 100 };
+        for (size_t i = 0; i < sizeof(ANY) / sizeof(ANY[0]); i++) {
+            CHECK(nodus_gov_propose_rules(28, ANY[i], 1, 1000, eff, 1, &f0, 0)
+                  == 0);                                  /* value not judged */
+            CHECK(nodus_gov_propose_rules(28, ANY[i], 1, 1000, eff, 1, &f0, 1)
+                  == -1);                                 /* single use */
+        }
+        CHECK(nodus_gov_propose_rules(28, 24, 1, 1000, E_LEN, 1, &f0, 0) == -1);
+        /* generation 7 with the fact set: still the undefined id's */
+        nodus_cc_state_facts_t f7 = f1;
+        f7.judging_generation = 7;
+        CHECK(nodus_gov_propose_rules(28, 2, 1, 1000, eff, 1, &f7, 0) == 0);
+        CHECK(nodus_gov_propose_rules(28, 24, 1, 1000, eff, 1, &f7, 1) == -1);
+    }
+    /* admission, fact 1: value judged, no single use, no boundary rule */
+    {
+        static const uint64_t OK28[] = { 3, 24, 72 };
+        static const uint64_t BAD28[] = { 0, 1, 2, 73, 100, I64MAX };
+        for (size_t i = 0; i < sizeof(OK28) / sizeof(OK28[0]); i++) {
+            CHECK(nodus_gov_propose_rules(28, OK28[i], 1, 1000, eff, 1, &f1, 0)
+                  == 0);
+            CHECK(nodus_gov_propose_rules(28, OK28[i], 1, 1000, eff, 1, &f1, 1)
+                  == 0);                  /* a row exists: still allowed */
+            CHECK(nodus_gov_propose_rules(28, OK28[i], 1, 1000, eff, 1, &f1, 5)
+                  == 0);
+            CHECK(nodus_gov_propose_rules(28, OK28[i], 1, 1000, E_LEN, 1, &f1,
+                                          0) == 0);        /* as built */
+        }
+        for (size_t i = 0; i < sizeof(BAD28) / sizeof(BAD28[0]); i++) {
+            CHECK(nodus_gov_propose_rules(28, BAD28[i], 1, 1000, eff, 1, &f1, 0)
+                  == -1);
+            CHECK(nodus_gov_propose_rules(28, BAD28[i], 1, 1000, eff, 1, &f1, 1)
+                  == -1);
+        }
+        CHECK(nodus_gov_propose_rules(28, I64MAX + 1, 1, 1000, eff, 1, &f1, 0)
+              == -1);
+        /* the id-independent bounds still come first */
+        CHECK(nodus_gov_propose_rules(28, 24, 0, 1000, eff, 1, &f1, 0) == -1);
+        CHECK(nodus_gov_propose_rules(28, 24, 1, 1000, eff, I64MAX + 1, &f1, 0)
+              == -1);
+        /* the fact changes nothing for any other id */
+        CHECK(nodus_gov_propose_rules(29, 2, 1, 1000, eff, 1, &f1, 1) == -1);
+        CHECK(nodus_gov_propose_rules(29, 2, 1, 1000, eff, 1, &f1, 0) == 0);
+        CHECK(nodus_gov_propose_rules(5, 1000001, 1, 1000, eff, 1, &f1, 0)
+              == -1);
+    }
+    /* the wait is the same before and after: SAFETY, in both branches */
+    {
+        const uint64_t T = 5000;
+        const uint64_t g = (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
+        CHECK(nodus_chain_config_grace_for_param(28) == g);
+        CHECK(nodus_gov_effective_rules(28, 8, T, T + 1 + g) == 0);
+        CHECK(nodus_gov_effective_rules(28, 8, T, T + g) == -1);
+    }
+    /* the committee-approved path: the stateful rule refuses 28 without the
+     * fact, at generation 8 and below; the committee path never sets it */
+    {
+        nodus_cc_state_facts_t fc = facts8();
+        for (uint32_t g = 1; g <= 8; g++) {
+            fc.judging_generation = g;
+            CHECK(nodus_chain_config_stateful_rules_ex(28, 20000, &fc) == -1);
+        }
+        CHECK(nodus_chain_config_stateful_rules_ex(28, 20000, &f1) == 0);
+        /* the scalar rule alone accepts value 24 (so below generation 8,
+         * where the transition gate is off, the stateful line refuses) */
+        CHECK(nodus_chain_config_scalar_rules(28, 24, 1, 100000, 50000, 1)
+              == 0);
+        CHECK(nodus_chain_config_scalar_rules(28, 2, 1, 100000, 50000, 1)
+              == -1);
+        CHECK(nodus_chain_config_scalar_rules(28, 73, 1, 100000, 50000, 1)
+              == -1);
+        CHECK(nodus_cc_transition_rules(28, 8, 1000 + 10, 1000, 1000 + 100000)
+              == -1);
+        CHECK(nodus_cc_transition_rules(28, 8, 1000 + 241919, 1000,
+                                        1000 + 241919 + 800) == -1);
+        CHECK(nodus_cc_transition_rules(28, 8, 1000, 1000, 1000 + 800) == -1);
+    }
+    printf("  D2. setting 28 defined by a row: admission, class, "
+           "committee path  OK\n");
 }
 
 /* ═══ E. the transition gate ══════════════════════════════════════════ */
@@ -439,14 +647,17 @@ static void t_transition(void) {
     const uint64_t B = (uint64_t)DNAC_GOV_MAX_AHEAD_BLOCKS;
     /* below generation 8 nothing is gated, whatever the other arguments */
     CHECK(nodus_cc_transition_rules(28, 7, 5, 0, 99999999) == 0);
+    CHECK(nodus_cc_transition_rules(29, 7, 5, 0, 99999999) == 0);
     CHECK(nodus_cc_transition_rules(5, 6, A + N + 5, A, 99999999) == 0);
     /* generation 8: open inside the window, closed from A + 241920 */
     CHECK(nodus_cc_transition_rules(5, 8, A + N - 1, A, A + N - 1 + 720) == 0);
     CHECK(nodus_cc_transition_rules(5, 8, A + N, A, A + N + 720) == -1);
     CHECK(nodus_cc_transition_rules(5, 8, A, A, A + 720) == 0);
-    /* only ids the committed generation defines (<= 27) */
+    /* only ids the committed generation defines (<= 27): 28, which this
+     * build knows but generation 8 does not define, is refused like 29 */
     CHECK(nodus_cc_transition_rules(27, 8, A + 10, A, A + 100000) == 0);
     CHECK(nodus_cc_transition_rules(28, 8, A + 10, A, A + 100000) == -1);
+    CHECK(nodus_cc_transition_rules(29, 8, A + 10, A, A + 100000) == -1);
     CHECK(nodus_cc_transition_rules(255, 8, A + 10, A, A + 100000) == -1);
     /* B applied at apply: effective <= height + 241920 */
     CHECK(nodus_cc_transition_rules(5, 8, A + 10, A, A + 10 + B) == 0);
@@ -849,17 +1060,61 @@ static void t_hooks(void) {
                    NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
         CHECK(hexec(s8, &e, 4, NULL) == 0);
         /* an undefined id: judged by effective alone; a boundary refuses */
-        uint32_t c4 = prop_call(e.call, 28, 5, 7, 100000, 1);
-        CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c4, 0,
-                   NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
-        CHECK(hexec(s8, &e, 4, NULL) == 0);
-        p_reads(0, 1, 0, 1);                               /* single use  */
-        CHECK(hexec(s8, &e, 4, NULL) == -1);
+        /* 28 (known to this build, not defined by generation 8) and 29
+         * (unknown) are judged alike */
+        for (uint8_t u = 28; u <= 29; u++) {
+            uint32_t c4 = prop_call(e.call, u, 5, 7, 100000, 1);
+            CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c4, 0,
+                       NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+            CHECK(hexec(s8, &e, 4, NULL) == 0);
+            p_reads(0, 1, 0, 1);                           /* single use  */
+            CHECK(hexec(s8, &e, 4, NULL) == -1);
+            p_reads(0, 1, 0, 0);
+            uint32_t c5 = prop_call(e.call, u, 5, E_LEN, 100000, 1);
+            CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c5, 0,
+                       NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+            CHECK(hexec(s8, &e, 4, NULL) == -1);
+        }
+        /* storage-offline rule (plan §5.6): with the engine fact "28 is
+         * defined at this block's height" set in the ctx, the hook judges
+         * the value [3, 72], and a committed row (read [3] != 0) no longer
+         * refuses; the fact is the ENGINE's (exec_one_env fills it from
+         * committed state at the block's height) — here fabricated */
+        g_ctx.storage_limit_defined = 1;
+        {
+            static const uint64_t OKV[] = { 3, 24, 72 };
+            static const uint64_t BADV[] = { 0, 2, 73, 100 };
+            for (size_t i = 0; i < sizeof(OKV) / sizeof(OKV[0]); i++) {
+                uint32_t c7 = prop_call(e.call, 28, OKV[i], 7, 100000, 1);
+                CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c7, 0,
+                           NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+                p_reads(0, 1, 0, 0);
+                CHECK(hexec(s8, &e, 4, NULL) == 0);
+                p_reads(0, 1, 0, 1);                 /* a row exists */
+                CHECK(hexec(s8, &e, 4, NULL) == 0);
+            }
+            for (size_t i = 0; i < sizeof(BADV) / sizeof(BADV[0]); i++) {
+                uint32_t c8 = prop_call(e.call, 28, BADV[i], 7, 100000, 1);
+                CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c8, 0,
+                           NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+                p_reads(0, 1, 0, 0);
+                CHECK(hexec(s8, &e, 4, NULL) == -1);
+            }
+            /* the history KEY is still the exec's own check */
+            uint32_t c9 = prop_call(e.call, 28, 24, 7, 100000, 1);
+            CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c9, 0,
+                       NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+            p_reads(1, 1, 0, 0);
+            CHECK(hexec(s8, &e, 4, NULL) == -1);
+            /* the fact is for 28 only: id 29 keeps its single use */
+            uint32_t c10 = prop_call(e.call, 29, 5, 7, 100000, 1);
+            CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c10, 0,
+                       NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
+            p_reads(0, 1, 0, 1);
+            CHECK(hexec(s8, &e, 4, NULL) == -1);
+        }
+        g_ctx.storage_limit_defined = 0;
         p_reads(0, 1, 0, 0);
-        uint32_t c5 = prop_call(e.call, 28, 5, E_LEN, 100000, 1);
-        CHECK(henv(&e, DNA_SYSRULE_GOV_PROPOSE, c5, 0,
-                   NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 1) == 0);
-        CHECK(hexec(s8, &e, 4, NULL) == -1);
         /* the retired ids and the band, whatever */
         uint8_t bad[] = { 0, 1, 2, 3, 16, 200, 201, 202 };
         for (size_t i = 0; i < sizeof(bad); i++) {
@@ -974,13 +1229,18 @@ static void t_hooks(void) {
 
 /* One CHAIN_CONFIG item (param `id` = 100, effective `eff`, valid_before
  * INT64_MAX) judged by `rt` at `height` with the engine fact `act` =
- * A(HF-11); the verdict of nodus_rt_system_exec (0 accepted, -1 refused). */
+ * A(HF-11); the verdict of nodus_rt_system_exec (0 accepted, -1 refused).
+ * `g_cc_value` is the item's value (default 100) and `g_cc_st28` the engine
+ * fact ctx.storage_limit_defined the ctx carries (default 0): only the
+ * storage-offline cases of t_cc_exec change them. */
+static uint64_t g_cc_value = 100;
+static uint8_t  g_cc_st28 = 0;
 static int cc_run(const nodus_domain_runtime_t *rt, uint8_t id,
                   uint64_t height, uint64_t act, uint64_t eff) {
     static henv_t e;
     dna_effect_view_t ev;
     e.call[0] = id;
-    put64(e.call + 1, 100);
+    put64(e.call + 1, g_cc_value);
     put64(e.call + 9, eff);
     put64(e.call + 17, 1);
     put64(e.call + 25, 1);
@@ -989,6 +1249,7 @@ static int cc_run(const nodus_domain_runtime_t *rt, uint8_t id,
                NODUS_RT_AUTHKIND_DSA87_CC_V1, 1) == 0);
     h_ctx(1, 0, height);
     g_ctx.gov_activation_height = act;
+    g_ctx.storage_limit_defined = g_cc_st28;
     g_av.committee_n = 7;
     g_av.committee_power = 700;
     g_av.approved_power = 700;
@@ -1019,13 +1280,45 @@ static void t_cc_exec(void) {
     CHECK(cc_run(s8, 5, A + N - 1, A, A + N - 1 + 800) == 0);
     /* ... closed from A + 241920 */
     CHECK(cc_run(s8, 5, A + N, A, A + N + 800) == -1);
-    /* ids above 27 refused at the gate (before the scalar rule) */
+    /* ids above 27 refused at the gate (before the scalar rule) — 28, which
+     * this build knows (value 100 would be out of its range 3..72 anyway),
+     * and 29 */
     CHECK(cc_run(s8, 28, A + 5, A, A + 5 + 800) == -1);
+    CHECK(cc_run(s8, 29, A + 5, A, A + 5 + 800) == -1);
     CHECK(cc_run(s8, 200, A + 5, A, A + 5 + 800) == -1);
     /* no activation height at generation 8: fail closed */
     CHECK(cc_run(s8, 5, A + 5, 0, A + 5 + 800) == -1);
+    /* storage-offline rule (plan §5.6): the committee-approved path refuses
+     * setting 28 at EVERY height, with an IN-RANGE value (24, so the scalar
+     * rule alone would accept it) and whatever the ctx carries: under
+     * generation 8 (the transition gate) before and after any height, and
+     * below generation 8 (where the gate is off and only the stateful line
+     * refuses), also with the GOV_PROPOSE path's fact set in the ctx. The
+     * effective is above the SAFETY wait so the grace floor does not
+     * refuse first. */
+    {
+        const uint64_t ef = (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS + 20000;
+        g_cc_value = 24;
+        for (int fact = 0; fact <= 1; fact++) {
+            g_cc_st28 = (uint8_t)fact;
+            CHECK(cc_run(s8, 28, A + 5, A, A + 5 + ef) == -1);
+            CHECK(cc_run(s8, 28, A + N - 1, A, A + N - 1 + ef) == -1);
+            CHECK(cc_run(s8, 28, A + N + 50, A, A + N + 50 + ef) == -1);
+            CHECK(cc_run(s7, 28, A + 5, 0, A + 5 + ef) == -1);
+            CHECK(cc_run(s7, 28, A + N + 50, A, A + N + 50 + ef) == -1);
+        }
+        /* the control: the same item for a setting the path DOES accept at
+         * generation 7 (id 5 with an in-range value) is accepted, so the
+         * refusals above come from id 28 */
+        g_cc_st28 = 0;
+        g_cc_value = 100;
+        CHECK(cc_run(s7, 5, A + 5, 0, A + 5 + 800) == 0);
+    }
     printf("  I. CHAIN_CONFIG exec: gen 7 as today, gen 8 gate     OK\n");
     /* the line the two builds must print identically */
+    printf("  id29: cc-exec gen8=%d gen7=%d\n",
+           cc_run(s8, 29, A + 5, A, A + 5 + 800),
+           cc_run(s7, 29, A + 5, A, A + 5 + 800));
     printf("  id28: cc-exec gen8=%d gen7=%d\n",
            cc_run(s8, 28, A + 5, A, A + 5 + 800),
            cc_run(s7, 28, A + 5, A, A + 5 + 800));
@@ -1113,20 +1406,26 @@ static void ins_vote(nodus_witness_t *w, uint32_t pid, uint64_t eff,
     sqlite3_finalize(st);
 }
 
-static void ins_hist(nodus_witness_t *w, int pid, uint64_t eff) {
+static void ins_hist_v(nodus_witness_t *w, int pid, uint64_t value,
+                       uint64_t eff) {
     uint8_t tx[64];
     memset(tx, 0x5A, sizeof(tx));
     sqlite3_stmt *st = NULL;
     CHECK(sqlite3_prepare_v2(w->db,
             "INSERT INTO chain_config_history (param_id, new_value, "
             "effective_block, commit_block, tx_hash, proposal_nonce, "
-            "created_at_unix) VALUES (?1, 1, ?2, 1, ?3, 1, 0)",
+            "created_at_unix) VALUES (?1, ?4, ?2, 1, ?3, 1, 0)",
             -1, &st, NULL) == SQLITE_OK);
     sqlite3_bind_int(st, 1, pid);
     sqlite3_bind_int64(st, 2, (sqlite3_int64)eff);
     sqlite3_bind_blob(st, 3, tx, 64, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)value);
     CHECK(sqlite3_step(st) == SQLITE_DONE);
     sqlite3_finalize(st);
+}
+
+static void ins_hist(nodus_witness_t *w, int pid, uint64_t eff) {
+    ins_hist_v(w, pid, 1, eff);
 }
 
 /* ── governance readers: a failed bind is a fault ───────────────────────
@@ -1478,13 +1777,18 @@ static void t_database(void) {
           id == 250 && eff == 300);
     CHECK(nodus_chain_config_unknown_row_due(w, 299, &id, &eff) == 0);
     ins_hist(w, 28, 100);
+    /* 28 (the storage-offline setting) is KNOWN to this build, in the
+     * ordinary and in the id-29 test build alike: a committed row of it
+     * stops nothing */
+    CHECK(nodus_chain_config_unknown_row_due(w, 100, &id, &eff) == 0);
+    ins_hist(w, 29, 100);
     {
-        /* 28 is unknown to this build unless it is the id-28 test build */
+        /* 29 is unknown to this build unless it is the id-29 test build */
         const int r = nodus_chain_config_unknown_row_due(w, 100, &id, &eff);
-#ifdef DNAC_TEST_KNOWS_ID_28
+#ifdef DNAC_TEST_KNOWS_ID_29
         CHECK(r == 0);
 #else
-        CHECK(r == 1 && id == 28 && eff == 100);
+        CHECK(r == 1 && id == 29 && eff == 100);
 #endif
     }
     /* the tally re-judge of a DEFINED id (coordinator correction): the
@@ -1531,9 +1835,75 @@ static void t_database(void) {
            (uint64_t)NODUS_V2_ACTIVE_SET_MAX + 1, eff9, 1);
         RJ(0, 4, NODUS_RT_GEN_GOV, T, (uint64_t)NODUS_V2_ACTIVE_SET_MAX,
            eff9, 1);
+        /* storage-offline rule (plan §5.6), a real database: "setting 28
+         * is defined at h" is a row of 28 with a value in [3, 72] and
+         * effective_block <= h, h the height of the block judged; the
+         * re-judge reads it at its tally height. Expected values from the
+         * plan, row planted at effective A = 300000 (value 24). */
+        {
+            const uint64_t A28 = 300000;
+            const uint64_t e28 = A28 + 40000 + 2;
+            uint8_t d = 7;
+            w->chain_config_cache_warm = false;
+            CHECK(nodus_chain_config_storage_limit_defined(w, A28, &d) == 0 &&
+                  d == 0);                               /* no row at all */
+            CHECK(nodus_chain_config_storage_limit_defined(w, 0, &d) == 0 &&
+                  d == 0);
+            RJ(-1, 28, NODUS_RT_GEN_GOV, A28, 24, e28, 1);  /* undefined */
+            ins_hist_v(w, 28, 24, A28);
+            w->chain_config_cache_warm = false;
+            CHECK(nodus_chain_config_storage_limit_defined(w, A28 - 1, &d)
+                  == 0 && d == 0);                       /* A - 1: not yet */
+            CHECK(nodus_chain_config_storage_limit_defined(w, A28, &d) == 0 &&
+                  d == 1);                               /* A: defined */
+            CHECK(nodus_chain_config_storage_limit_defined(w, A28 + 1, &d)
+                  == 0 && d == 1);
+            CHECK(nodus_chain_config_storage_limit_defined(w, I64MAX, &d)
+                  == 0 && d == 1);
+            CHECK(nodus_chain_config_storage_limit_defined(w, 0, &d) == 0 &&
+                  d == 0);
+            /* the re-judge at the tally height: at A - 1 the id is still
+             * undefined (the stateful line refuses), at A and later the
+             * value decides; a row exists and does not refuse */
+            RJ(-1, 28, NODUS_RT_GEN_GOV, A28 - 1, 24, e28, 1);
+            RJ(0, 28, NODUS_RT_GEN_GOV, A28, 24, e28, 1);
+            RJ(0, 28, NODUS_RT_GEN_GOV, A28 + 9, 3, e28, 1);
+            RJ(0, 28, NODUS_RT_GEN_GOV, A28 + 9, 72, e28, 1);
+            RJ(-1, 28, NODUS_RT_GEN_GOV, A28, 2, e28, 1);
+            RJ(-1, 28, NODUS_RT_GEN_GOV, A28, 73, e28, 1);
+            RJ(-1, 28, NODUS_RT_GEN_SLASH, A28, 24, e28, 1);  /* generation 7 */
+            /* a read that cannot be answered is a fault, never an answer */
+            d = 7;
+            CHECK(nodus_chain_config_storage_limit_defined(NULL, A28, &d)
+                  == -1);
+        }
 #undef RJ
     }
     teardown_witness(w, dp);
+    /* storage-offline rule (plan §5.6): a FIRST row of 28 whose value is
+     * outside [3, 72] (2, 73) leaves 28 undefined at every height — the
+     * re-judge keeps refusing it, a row exists so single use also holds. One
+     * fresh database per value (a chain could not hold a later in-range row
+     * of an undefined id, so there is none). */
+    {
+        static const uint64_t FIRST[] = { 2, 73 };
+        for (size_t i = 0; i < sizeof(FIRST) / sizeof(FIRST[0]); i++) {
+            char dp2[64];
+            nodus_witness_t *w2 = setup_witness(dp2);
+            uint8_t d = 7;
+            ins_hist_v(w2, 28, FIRST[i], 5000);
+            w2->chain_config_cache_warm = false;
+            CHECK(nodus_chain_config_storage_limit_defined(w2, 4999, &d) == 0 &&
+                  d == 0);
+            CHECK(nodus_chain_config_storage_limit_defined(w2, 5000, &d) == 0 &&
+                  d == 0);
+            CHECK(nodus_chain_config_storage_limit_defined(w2, I64MAX, &d)
+                  == 0 && d == 0);
+            CHECK(nodus_witness_v2_gov_rejudge(w2, 28, NODUS_RT_GEN_GOV, 5000,
+                                               24, 90000, 1) == -1);
+            teardown_witness(w2, dp2);
+        }
+    }
     printf("  J. database: S22, gates, legs L14/L15, tally access   OK\n");
 }
 
@@ -1545,6 +1915,7 @@ int main(void) {
     t_class();
     t_effective();
     t_propose_rules();
+    t_storage_defined();
     t_transition();
     t_param27();
     t_root_v9();

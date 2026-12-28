@@ -9,6 +9,7 @@
 
 #include "storage/nodus_span_fill.h"
 #include "storage/nodus_fs.h"
+#include "storage/nodus_storage_pure.h"   /* NODUS_STORAGE_RULE_LIMIT_MIN / _MAX */
 
 #include "dnac/cmt_block.h"
 #include "dnac/cmt_bsync_msgs.h"
@@ -1746,11 +1747,17 @@ nodus_retain_why_t nodus_retain_next_delete(const nodus_retain_in_t *in,
         (in->n_disk && !in->on_disk) || (in->n_busy && !in->busy) ||
         !ascending(in->hold, in->n_hold) || !ascending(in->on_disk, in->n_disk))
         return NODUS_RETAIN_BAD_INPUT;
+    /* the limit is the caller's (chain setting 28, or 3 under the old rule):
+     * a limit nobody could have read from the chain is no input at all, so
+     * an uninitialised struct deletes nothing */
+    if (in->own_fail_limit < NODUS_STORAGE_RULE_LIMIT_MIN ||
+        in->own_fail_limit > NODUS_STORAGE_RULE_LIMIT_MAX)
+        return NODUS_RETAIN_BAD_INPUT;
     if (!in->refresh_verified) return NODUS_RETAIN_NOT_VERIFIED;
     if (!in->height_unchanged) return NODUS_RETAIN_HEIGHT_MOVED;
     if (!in->assigned) return NODUS_RETAIN_NO_ASSIGNMENT;
     if (!in->own_in_set) return NODUS_RETAIN_NOT_IN_SET;
-    if (in->own_fail_streak >= NODUS_RETAIN_SKIP_STREAK) return NODUS_RETAIN_SKIPPED;
+    if (in->own_fail_streak >= in->own_fail_limit) return NODUS_RETAIN_SKIPPED;
 
     /* the newest NODUS_SPAN_RETAIN_PERIODS complete files stay */
     first_window = in->n_disk > NODUS_SPAN_RETAIN_PERIODS

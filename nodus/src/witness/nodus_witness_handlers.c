@@ -2827,7 +2827,10 @@ static void handle_dnac_name_of(nodus_witness_t *w,
  *   "set" bool storage_set(H) exists; "sc" u32 its member count; "mem"
  *   bool the node is a member; "ns" u64 how many segments are ELIGIBLE for
  *   it in (H, H+E] (nodus_witness_storage_eligible_segments); "segs" the
- *   first min(ns, NODUS_DNAC_STORAGE_SEG_MAX) of them, k ascending.
+ *   first min(ns, NODUS_DNAC_STORAGE_SEG_MAX) of them, k ascending;
+ *   "fl" u8 (only when the storage-offline rule, chain setting 28, is in
+ *   effect at H and H != 0): its limit L. Without the key the old rule
+ *   governs; an old client skips the unknown key.
  * The last SETTLED outcome is not in the reply: the settlement records no
  * per-member verdict (nodus_witness_v2_storage.c st_settle writes only
  * fail_streak and the payee accrual, and st_prune deletes the epoch's
@@ -2943,6 +2946,22 @@ static const char *st_status_fill(nodus_witness_t *w, const uint8_t fp[64],
     o->committed_height = tip;
     o->epoch_start = H;
 
+    /* ── the storage rule at H ("fl") ──────────────────────────────────
+     * The limit of chain setting 28 in effect at the boundary whose set
+     * governs this epoch, only when the new rule is in effect there (from
+     * generation 6 on, as eligible_segments reads it); the old rule sends
+     * no key. A read fault is a fault of this node, never a default. */
+    if (H != 0) {
+        const int g6 = nodus_witness_storage_gen6_at(w, H);
+        nodus_storage_rule_t rule;
+        if (g6 < 0) return "storage rule unreadable";
+        if (g6 > 0) {
+            if (nodus_witness_storage_rule_at(w, H, &rule) != 0)
+                return "storage rule unreadable";
+            if (rule.paid_in_grace) o->fail_limit = rule.fail_limit;
+        }
+    }
+
     /* ── the registry row ─────────────────────────────────────────── */
     int rr = st_status_row(w, fp, o);
     if (rr < 0) return "storage registry unreadable";
@@ -2979,9 +2998,10 @@ static const char *st_status_fill(nodus_witness_t *w, const uint8_t fp[64],
     return NULL;
 }
 
-/* The keys of one status answer: 8, or 15 when the row was found. */
+/* The keys of one status answer: 8, or 15 when the row was found; one more
+ * ("fl") when the storage-offline rule is in effect at its boundary. */
 static size_t st_status_nkeys(const nodus_dnac_storage_status_t *o) {
-    return o->found ? 15u : 8u;
+    return (o->found ? 15u : 8u) + (o->fail_limit != 0 ? 1u : 0u);
 }
 
 /* Encode the st_status_nkeys(o) keys of one status answer — no map
@@ -3014,6 +3034,10 @@ static void st_status_encode(cbor_encoder_t *enc,
     cbor_encode_array(enc, o->n_listed);
     for (size_t i = 0; i < o->n_listed; i++)
         cbor_encode_uint(enc, o->segments[i]);
+    if (o->fail_limit != 0) {          /* the new rule's limit; else no key */
+        cbor_encode_cstr(enc, "fl");
+        cbor_encode_uint(enc, o->fail_limit);
+    }
 }
 
 static void handle_dnac_storage_status(nodus_witness_t *w,
@@ -3100,8 +3124,9 @@ done:
  * ════════════════════════════════════════════════════════════════════ */
 
 /* Worst-case bytes of one "nodes" entry: "fp" + tstr128 (133), the 15
- * status keys with full-width values incl. "payee" (≈ 260) and "segs"
- * with NODUS_DNAC_STORAGE_SEG_MAX nine-byte uints (≈ 590) — rounded up. */
+ * status keys with full-width values incl. "payee" (≈ 260), "segs"
+ * with NODUS_DNAC_STORAGE_SEG_MAX nine-byte uints (≈ 590) and the optional
+ * "fl" (4 bytes) — rounded up. */
 #define ST_BY_OWNER_ENTRY_MAX  1280u
 
 static void handle_dnac_storage_by_owner(nodus_witness_t *w,

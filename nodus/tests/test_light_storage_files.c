@@ -536,6 +536,10 @@ static nls_ctx_t *ctx_make(node_t *n, const cspec_t *s, uint64_t h) {
     sa->h = h;
     sa->epoch_length = E_LEN;
     sa->boundary = s->boundary;
+    /* no row of chain setting 28: the old storage rule. A context without a
+     * rule is no input at all, and nothing is deleted under it */
+    (void)nodus_storage_rule_of(0, 0, &sa->rule_h);
+    sa->rule_prev = sa->rule_h;
     sa->have_set_h = 1;
     if (mask_fill(&sa->set_h, s->h_mask, s->boundary, pos_h) != 0) return NULL;
     if (s->prev_mask) {

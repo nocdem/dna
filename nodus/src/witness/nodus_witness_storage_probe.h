@@ -67,7 +67,18 @@
  *   pos = BE u64 x_i[0..8) mod B → height h (nodus_storage_eligible_
  *         height, ascending height); part = BE u32 x_i[8..12) mod
  *         parts_total(h), parts_total read from header(h+1).last_block_id.
- *   B == 0 → no probe, bit 0.
+ *   B == 0 → no files question (nothing to sample): bit 0 and nothing
+ *   sent, EXCEPT under the rule of chain setting 28 (nodus_storage_pure.h,
+ *   nodus_storage_presence_question) for a member whose FROZEN counter in
+ *   set(H) is at or above L: it is asked the PRESENCE question — the same
+ *   request bytes, no sample taken (nodus_stprobe_samples refuses an empty
+ *   list on purpose), and the serving side's code 9 (B == 0, "nothing to
+ *   answer for") IS the answer. For that question alone code 9 in time from
+ *   the registered key gives bit 1 and code 0 never does; for a question
+ *   over a hold list only code 0 with valid samples gives bit 1 and code 9
+ *   gives bit 0 (nodus_stprobe_answer_bit). Under the old rule no
+ *   presence question is asked and no bit changes. No new message, field
+ *   or code.
  *
  * ── THE CHECKS (bytes doc §6), per sample, against the reporter's OWN
  *    v2_blocks (hash[h], hash[h+1]) ───────────────────────────────────
@@ -355,6 +366,32 @@ bool nodus_stprobe_answer_ok(const nodus_stprobe_ans_view_t *a,
                              const uint8_t hash_h[DNA_V2_STORAGE_SAMPLES][64],
                              const uint8_t hash_h1[DNA_V2_STORAGE_SAMPLES][64],
                              int64_t now_mono_ms, int64_t deadline_mono_ms);
+
+/** What one question asks (marked by the reporter when it opens the epoch;
+ *  never on the wire — the request bytes are the same). */
+typedef enum {
+    NODUS_STPROBE_Q_FILES    = 0,   /* over the member's hold list (B > 0) */
+    NODUS_STPROBE_Q_PRESENCE = 1    /* empty hold list, frozen counter >= L:
+                                     * code 9 in time is the answer        */
+} nodus_stprobe_kind_t;
+
+/** The bit of ONE answer, by the kind of the question: a FILES question is
+ *  nodus_stprobe_answer_ok (code 0 with three valid samples, in time, to
+ *  this request; code 9 and every other code are NOT OK); a PRESENCE
+ *  question is OK iff the answer is to this request (`expect_rq`), arrived
+ *  in time (`now_mono_ms` <= `deadline_mono_ms`) and carries code
+ *  NODUS_STPROBE_REF_NO_BLOCKS — code 0 never. The caller has already
+ *  taken only an answer from the member's registered key. For PRESENCE
+ *  `x`, `h`, `hash_h`, `hash_h1` and `B` are not read (may be NULL / 0).
+ *  @return true = bit 1. */
+bool nodus_stprobe_answer_bit(nodus_stprobe_kind_t kind,
+                              const nodus_stprobe_ans_view_t *a,
+                              const uint8_t expect_rq[64],
+                              const uint8_t (*x)[64], uint64_t B,
+                              const uint64_t *h,
+                              const uint8_t (*hash_h)[64],
+                              const uint8_t (*hash_h1)[64],
+                              int64_t now_mono_ms, int64_t deadline_mono_ms);
 
 /* ── the report ─────────────────────────────────────────────────────── */
 

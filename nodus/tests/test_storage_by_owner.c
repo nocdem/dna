@@ -33,6 +33,14 @@
  *  t_status_regression  dnac_storage_status after the refactor: a
  *                registered fp answers 15 keys and decodes found; an
  *                unknown fp answers 8 keys, found false.
+ *  t_rule_key    the optional key "fl" of the storage-offline rule (chain
+ *                setting 28), with a tip of 3E + 5 planted (es = 3E) and
+ *                rows of settings 24 / 28 planted by SQL: absent (15 / 8
+ *                keys) with no row of 28, before generation 6, for a value
+ *                of 2 or 73 and for a row that takes effect after es; present
+ *                (16 / 9 keys) and equal to the value for 3, 24, 72; the
+ *                same in every dnac_storage_by_owner entry as in the status
+ *                answer, for a registered and an unregistered fp.
  *  t_db_fault    the registry table gone → INTERNAL_ERROR, never an empty
  *                success.
  *  t_client_refusals  crafted replies the decoder must refuse: an entry
@@ -334,6 +342,7 @@ static bool st_same(const nodus_dnac_storage_status_t *a,
            a->exit_height == b->exit_height &&
            strcmp(a->payee, b->payee) == 0 &&
            a->set_exists == b->set_exists && a->set_count == b->set_count &&
+           a->fail_limit == b->fail_limit &&
            a->member == b->member && a->n_segments == b->n_segments &&
            a->n_listed == b->n_listed &&
            memcmp(a->segments, b->segments,
@@ -548,6 +557,122 @@ static void t_status_regression(void)
     fx_close(&f);
 }
 
+/* ── the storage rule's key "fl" (chain setting 28) ─────────────────── */
+
+/* The committed tip: one v2_blocks row at height T (the two column sets the
+ * schema has had, as tests/test_gov_rpc.c set_tip does). */
+static void plant_tip(fx_t *f, uint64_t T)
+{
+    sqlite3_stmt *st = NULL;
+    uint8_t bh[64];
+
+    if (sqlite3_prepare_v2(f->w->db,
+            "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, "
+            "epoch, tx_root, domain_updates_root, domains_root, global_root, "
+            "vset_hash, tx_count, header) VALUES (?1, ?2, zeroblob(64), 0, "
+            "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), "
+            "zeroblob(64), 0, zeroblob(8))", -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        st = NULL;
+        CHECK(sqlite3_prepare_v2(f->w->db,
+                "INSERT INTO v2_blocks (global_height, block_id, "
+                "prev_block_id, epoch, tx_root, domain_updates_root, "
+                "domains_root, global_root, vset_hash, tx_count) VALUES "
+                "(?1, ?2, zeroblob(64), 0, zeroblob(64), zeroblob(64), "
+                "zeroblob(64), zeroblob(64), zeroblob(64), 0)", -1, &st,
+                NULL) == SQLITE_OK, "prepare the tip row");
+    }
+    memset(bh, 0x42, sizeof(bh));
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)T);
+    sqlite3_bind_blob(st, 2, bh, 64, SQLITE_TRANSIENT);
+    CHECK(sqlite3_step(st) == SQLITE_DONE, "tip planted");
+    sqlite3_finalize(st);
+}
+
+/* One chain_config_history row (as tests/test_storage_hrw_runtime.c cc_row). */
+static void plant_cc(fx_t *f, unsigned param, uint64_t value, uint64_t eff)
+{
+    sqlite3_stmt *st = NULL;
+
+    CHECK(sqlite3_prepare_v2(f->w->db,
+            "INSERT INTO chain_config_history (param_id, new_value, "
+            "effective_block, commit_block, tx_hash, proposal_nonce, "
+            "created_at_unix) VALUES (?1, ?2, ?3, 0, zeroblob(64), ?4, 0)",
+            -1, &st, NULL) == SQLITE_OK, "prepare the config row");
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)param);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)value);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)eff);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)param);
+    CHECK(sqlite3_step(st) == SQLITE_DONE, "config row planted");
+    sqlite3_finalize(st);
+    f->w->chain_config_cache_warm = false;
+}
+
+/* "fl" = the limit of the storage rule at "es", only when the rule is in effect
+ * there (from generation 6 on: a row of 24; a row of setting 28 whose value is
+ * in 3..72 with effective_block <= es). The tip is 3E + 5, so es = 3E. */
+static void t_rule_key(void)
+{
+    static const struct {
+        int      gen6;            /* a row of setting 24 in effect            */
+        uint64_t value;           /* the row of 28; 0 = none                  */
+        int      late;            /* its effective block is es + 1            */
+        uint32_t want;            /* "fl" read back; 0 = no key               */
+        const char *what;
+    } c[] = {
+        { 1, 0,  0, 0,  "no row of 28: no key, the old rule" },
+        { 0, 24, 0, 0,  "a row of 28 before generation 6: not read, no key" },
+        { 1, 24, 0, 24, "L = 24 in effect: the key says 24" },
+        { 1, 3,  0, 3,  "a row of 3 is the new rule: the key says 3" },
+        { 1, 72, 0, 72, "L = 72: the key says 72" },
+        { 1, 2,  0, 0,  "a voted 2 is no rule: no key" },
+        { 1, 73, 0, 0,  "a voted 73 is no rule: no key" },
+        { 1, 24, 1, 0,  "a row that takes effect after es: not the rule at es" },
+    };
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        fx_t f;
+        uint8_t A[64], fp[64];
+        char fhex[129], ahex[129];
+        nodus_dnac_storage_status_t s, t;
+        nodus_dnac_storage_by_owner_t bo;
+        const uint32_t extra = c[i].want != 0 ? 1u : 0u;
+
+        fx_open(&f, "fl");
+        memset(A, 0xAA, sizeof(A));
+        memset(fp, 0x42, sizeof(fp));
+        plant(&f, fp, A, 1, 900, 5, 0);
+        plant_tip(&f, 3 * E + 5);
+        if (c[i].gen6) plant_cc(&f, 24, 1, 1);
+        if (c[i].value) plant_cc(&f, 28, c[i].value, 3 * E + (c[i].late ? 1 : 0));
+        hex64(fp, fhex);
+        hex64(A, ahex);
+
+        reply_t *rep = status_of(&f, fhex);
+        CHECK(rep->type == 'r' && rep->rkeys == 15u + extra, c[i].what);
+        CHECK(nodus_dnac_storage_status_decode(rep->payload, rep->len, &s) == 0 &&
+              s.epoch_start == 3 * E && s.fail_limit == c[i].want && s.found,
+              c[i].what);
+        /* an fp that is not registered: the rule at the boundary all the same */
+        memset(fp, 0x43, sizeof(fp));
+        hex64(fp, fhex);
+        rep = status_of(&f, fhex);
+        CHECK(rep->type == 'r' && rep->rkeys == 8u + extra &&
+              nodus_dnac_storage_status_decode(rep->payload, rep->len, &t) == 0 &&
+              !t.found && t.fail_limit == c[i].want, c[i].what);
+        /* the owner's list: every entry carries the same key as the status */
+        rep = by_owner(&f, A);
+        CHECK(rep->type == 'r' && rep->rkeys == 3 &&
+              nodus_dnac_storage_by_owner_decode(rep->payload, rep->len, ahex,
+                                                 &bo) == 0 &&
+              bo.count == 1 && bo.nodes[0].st.fail_limit == c[i].want &&
+              st_same(&bo.nodes[0].st, &s), c[i].what);
+        nodus_dnac_storage_by_owner_free(&bo);
+        fx_close(&f);
+    }
+}
+
 static void t_db_fault(void)
 {
     fx_t f;
@@ -569,18 +694,28 @@ static uint8_t g_frame[4 << 20];
 
 enum { N_OK, N_NO_FP, N_FP127, N_NOT_FOUND };
 
+/* The optional "fl" (the limit of chain setting 28 at "es"; storage-offline
+ * rule) of the crafted entries: g_fl_all != 0 puts it into every entry, and
+ * g_fl_diff_at (an entry index, or SIZE_MAX) gets one more; g_es is their "es"
+ * (the decoder refuses "fl" at es 0). g_node_idx is the entry being encoded. */
+static uint64_t g_fl_all = 0, g_es = 0;
+static size_t   g_fl_diff_at = (size_t)-1, g_node_idx = 0;
+
 /* One "nodes" entry: a found row of `payee`, at committed height `ch`. */
 static void enc_node(cbor_encoder_t *e, const char *fp, int mode,
                      uint64_t ch, const char *payee)
 {
     const bool found = (mode != N_NOT_FOUND);
-    cbor_encode_map(e, (mode == N_NO_FP ? 0u : 1u) + 8u + (found ? 7u : 0u));
+    const uint64_t fl = g_fl_all == 0 ? 0
+                      : g_node_idx == g_fl_diff_at ? g_fl_all + 1 : g_fl_all;
+    cbor_encode_map(e, (mode == N_NO_FP ? 0u : 1u) + 8u + (found ? 7u : 0u) +
+                       (fl != 0 ? 1u : 0u));
     if (mode != N_NO_FP) {
         cbor_encode_cstr(e, "fp");
         cbor_encode_tstr(e, fp, mode == N_FP127 ? 127 : 128);
     }
     cbor_encode_cstr(e, "ch");    cbor_encode_uint(e, ch);
-    cbor_encode_cstr(e, "es");    cbor_encode_uint(e, 0);
+    cbor_encode_cstr(e, "es");    cbor_encode_uint(e, g_es);
     cbor_encode_cstr(e, "found"); cbor_encode_bool(e, found);
     if (found) {
         cbor_encode_cstr(e, "st");    cbor_encode_uint(e, 1);
@@ -596,6 +731,7 @@ static void enc_node(cbor_encoder_t *e, const char *fp, int mode,
     cbor_encode_cstr(e, "mem");   cbor_encode_bool(e, false);
     cbor_encode_cstr(e, "ns");    cbor_encode_uint(e, 0);
     cbor_encode_cstr(e, "segs");  cbor_encode_array(e, 0);
+    if (fl != 0) { cbor_encode_cstr(e, "fl"); cbor_encode_uint(e, fl); }
 }
 
 /* {t, y:"r", q, r:{ch: 10, total, nodes:[n entries]}}, entry i's fp =
@@ -628,6 +764,7 @@ static size_t craft(size_t n, uint64_t total, int fp_desc, size_t bad_at,
             fp[0] = (uint8_t)(k >> 8);
             fp[1] = (uint8_t)(k & 0xFF);
             hex64(fp, fhex);
+            g_node_idx = i;
             enc_node(&e, fhex, i == bad_at ? bad_mode : N_OK,
                      i == ch_off_at ? 11 : 10, payee);
         }
@@ -676,6 +813,31 @@ static void t_client_refusals(void)
     refused(len, phex, "a repeated \"nodes\" refused");
     len = craft(SET_MAX + 1u, SET_MAX + 1u, 0, NONE, N_OK, NONE, false, phex);
     refused(len, phex, "257 entries refused (bounded before allocation)");
+
+    /* "fl": every entry names the rule at the one boundary of the reply */
+    g_fl_all = 24;
+    g_es = 5;
+    len = craft(3, 3, 0, NONE, N_OK, NONE, false, phex);
+    CHECK(nodus_dnac_storage_by_owner_decode(g_frame, len, phex, &r) == 0 &&
+          r.count == 3 && r.nodes[0].st.fail_limit == 24 &&
+          r.nodes[2].st.fail_limit == 24,
+          "control with \"fl\" 24 in every entry decodes, the limit is read");
+    nodus_dnac_storage_by_owner_free(&r);
+    g_fl_diff_at = 1;
+    len = craft(3, 3, 0, NONE, N_OK, NONE, false, phex);
+    refused(len, phex, "entries that name two different limits refused");
+    g_fl_diff_at = (size_t)-1;
+    g_fl_all = 2;
+    len = craft(3, 3, 0, NONE, N_OK, NONE, false, phex);
+    refused(len, phex, "\"fl\" 2 refused");
+    g_fl_all = 73;
+    len = craft(3, 3, 0, NONE, N_OK, NONE, false, phex);
+    refused(len, phex, "\"fl\" 73 refused");
+    g_fl_all = 24;
+    g_es = 0;
+    len = craft(3, 3, 0, NONE, N_OK, NONE, false, phex);
+    refused(len, phex, "\"fl\" with es 0 refused");
+    g_fl_all = 0;
 }
 
 int main(void)
@@ -685,6 +847,7 @@ int main(void)
     t_cap();
     t_bad_args();
     t_status_regression();
+    t_rule_key();
     t_db_fault();
     t_client_refusals();
     printf("test_storage_by_owner: %d checks passed\n", g_checks);

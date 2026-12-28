@@ -321,9 +321,12 @@ static int freeze(uint64_t B, size_t R, unsigned n_new_seg) {
     memset(&out, 0, sizeof(out));
     out.n_published = n_new_seg;
     if (sqlx(g_w, "BEGIN IMMEDIATE") != 0) return -1;
+    nodus_storage_rule_t rl;       /* the node's reading of param 28 at B */
     if (nodus_witness_storage_prune(g_w, B, 1) != 0 ||
-        nodus_witness_storage_freeze_gen6(
-            g_w, B, (uint32_t)R, DNA_V2_STORAGE_SET_LIMIT_GEN6, &out) != 0) {
+        nodus_witness_storage_rule_at(g_w, B, &rl) != 0 ||
+        nodus_witness_storage_freeze_gen6_rule(
+            g_w, B, (uint32_t)R, rl.fail_limit,
+            DNA_V2_STORAGE_SET_LIMIT_GEN6, &out) != 0) {
         (void)sqlx(g_w, "ROLLBACK");
         return -1;
     }
@@ -870,6 +873,10 @@ typedef struct {
     unsigned R1, R2;            /* param 25 at 10E and 12E; 0 = no row    */
     int departures, crossings, all_skipped;
     int compare_from;           /* first boundary compared, in E units    */
+    unsigned L1, L2;            /* param 28 (STORAGE_FAIL_LIMIT) at 10E and
+                                 * 12E; 0 = no row. 24 is a value in range
+                                 * (the new rule), 73 is out of range (the
+                                 * old rule — NOT an error on either side) */
 } scn_t;
 
 static int open_chain(void) {
@@ -959,6 +966,10 @@ static int run_scenario(const scn_t *s) {
             CHECK(cc_row(DNAC_CFG_STORAGE_COPIES, s->R1, B, 3) == 0, "R1");
             R = s->R1;
         }
+        if (e == 10 && s->L1)
+            CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, s->L1, B, 5) == 0, "L1");
+        if (e == 12 && s->L2)
+            CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, s->L2, B, 6) == 0, "L2");
         if (e == 11) {
             if (s->all_skipped) {
                 for (unsigned i = 0; i < g_nreg; i++)
@@ -1012,13 +1023,20 @@ int main(void) {
     if (qgp_sha3_512(sn, sizeof(sn), g_stranger) != 0) return 1;
 
     static const scn_t S[] = {
-        { "single",  1,    0, 0,  0,  0, 0, 0, 7 },
-        { "two",     2,    0, 0,  0,  0, 0, 0, 7 },
-        { "four",    4,    0, 5,  0,  1, 1, 0, 7 },
-        { "five",    5,    1, 5,  5,  1, 1, 0, 7 },
-        { "twelve",  10,   2, 6,  5,  1, 1, 0, 7 },
-        { "skipped", 5,    0, 0,  0,  0, 0, 1, 7 },
-        { "large",   1024, 0, 16, 5,  0, 1, 0, 12 },
+        { "single",  1,    0, 0,  0,  0, 0, 0, 7,  0, 0 },
+        { "two",     2,    0, 0,  0,  0, 0, 0, 7,  0, 0 },
+        { "four",    4,    0, 5,  0,  1, 1, 0, 7,  0, 0 },
+        { "five",    5,    1, 5,  5,  1, 1, 0, 7,  0, 0 },
+        { "twelve",  10,   2, 6,  5,  1, 1, 0, 7,  0, 0 },
+        { "skipped", 5,    0, 0,  0,  0, 0, 1, 7,  0, 0 },
+        { "large",   1024, 0, 16, 5,  0, 1, 0, 12, 0, 0 },
+        /* the storage-offline rule: a row of 24 at 10E (the member that
+         * crossed at 9E, fail_streak 3, is placed again under limit 24 and
+         * out under the old rule; recovered at 11E), a row of 73 at 12E
+         * (out of range: the old rule again; the crossing at 13E, fail_streak
+         * 3, takes that member out) — the witness and the light program must
+         * agree at every boundary, rule included */
+        { "limit",   5,    1, 0,  0,  1, 1, 0, 7, 24, 73 },
     };
     for (size_t i = 0; i < sizeof(S) / sizeof(S[0]); i++)
         if (run_scenario(&S[i]) != 0) {

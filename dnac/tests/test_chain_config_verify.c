@@ -130,9 +130,9 @@ int main(void) {
      * case checks accepts a valid value. */
     build_valid_chain_config(&tx, 0, 5);
     CHECK_ERR(dnac_tx_verify_chain_config_rules(&tx));
-    build_valid_chain_config(&tx, DNAC_CFG_PARAM_MAX_ID + 1, 0);   /* 26 (Nodus EVM 14-15, storage reward v1 16 (retired), HF-8 17, HF-6 18-21, HF-7 22, ML-DSA-87 precompile 23, HF-9 24-25) */
+    build_valid_chain_config(&tx, DNAC_CFG_PARAM_MAX_ID + 1, 0);   /* 29 (Nodus EVM 14-15, storage reward v1 16 (retired), HF-8 17, HF-6 18-21, HF-7 22, ML-DSA-87 precompile 23, HF-9 24-25, HF-10 26, HF-11 27, the storage-offline setting 28) */
     CHECK_ERR(dnac_tx_verify_chain_config_rules(&tx));
-    CHECK(DNAC_CFG_PARAM_MAX_ID + 1 == 28);   /* HF-11 added 27 */
+    CHECK(DNAC_CFG_PARAM_MAX_ID + 1 == 29);   /* the storage-offline setting added 28 */
     build_valid_chain_config(&tx, VEH_PARAM, VEH_VALUE);
     CHECK_OK(dnac_tx_verify_chain_config_rules(&tx));
 
@@ -422,7 +422,18 @@ int main(void) {
                             * read; 25 by the storage freeze boundary
                             * (reader: HF-9 WP4) */
                            id == DNAC_CFG_RULESET_GEN_TRIE ||
-                           id == DNAC_CFG_STORAGE_COPIES);
+                           id == DNAC_CFG_STORAGE_COPIES ||
+                           /* HF-10: 26 read by phase 6b'''''' (the
+                            * generation-7 edge); HF-11: 27 read by phase
+                            * 6b'''''''' (the generation-8 edge) — this
+                            * list had not been updated when they landed;
+                            * the storage-offline rule: 28 read by the
+                            * storage boundary (settlement at H, placement
+                            * at B), the state-sync rebuild and the light
+                            * program's assignment check */
+                           id == DNAC_CFG_RULESET_GEN_SLASH ||
+                           id == DNAC_CFG_RULESET_GEN_GOV ||
+                           id == DNAC_CFG_STORAGE_FAIL_LIMIT);
         CHECK(dnac_cfg_param_read_by_consensus((uint8_t)id) == want);
     }
     CHECK(!dnac_cfg_param_read_by_consensus(16));
@@ -431,7 +442,27 @@ int main(void) {
     CHECK(dnac_cfg_param_read_by_consensus(23));
     CHECK(dnac_cfg_param_read_by_consensus(24));
     CHECK(dnac_cfg_param_read_by_consensus(25));
-    CHECK(!dnac_cfg_param_read_by_consensus(26));
+    CHECK(dnac_cfg_param_read_by_consensus(26));
+    CHECK(dnac_cfg_param_read_by_consensus(27));
+    CHECK(dnac_cfg_param_read_by_consensus(28));
+    CHECK(!dnac_cfg_param_read_by_consensus(29));
+
+    /* 5b'. STORAGE_FAIL_LIMIT (id 28): [3, 72] inclusive on the client
+     * mirror, as the witness scalar rule (nodus_witness_chain_config.c);
+     * 2, 73, 0 and UINT64_MAX refuse. The first vote of this id goes
+     * through GOV_PROPOSE (generation 8 does not define it) and is not
+     * judged here. */
+    {
+        const struct { uint64_t v; int ok; } c28[] = {
+            { 0, 0 }, { 2, 0 }, { 3, 1 }, { 4, 1 }, { 24, 1 }, { 72, 1 },
+            { 73, 0 }, { UINT64_MAX, 0 } };
+        for (size_t k = 0; k < sizeof(c28) / sizeof(c28[0]); k++) {
+            build_valid_chain_config(&tx, (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT,
+                                     c28[k].v);
+            if (c28[k].ok) CHECK_OK(dnac_tx_verify_chain_config_rules(&tx));
+            else           CHECK_ERR(dnac_tx_verify_chain_config_rules(&tx));
+        }
+    }
 
     /* 5c. HF-6 slice 8a — params 19-21 on the client mirror (design
      * 2026-10-03-hf5-validator-owner-stake-design.md rev 6 §8; ranges

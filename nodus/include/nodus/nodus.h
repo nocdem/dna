@@ -1432,7 +1432,9 @@ int nodus_ruleset_compat(const nodus_dnac_ruleset_info_t *ri,
  *     "bond"  u64  raw
  *     "fs"    u32  fail_streak (live registry value)
  *     "gu"    u64  grace_until (live registry value; K9 — epoch (H, H+E]
- *                  is in grace while H < gu: not probed, earns nothing)
+ *                  is in grace while H < gu: not probed, earns nothing; when
+ *                  "fl" is present: asked like any node, a correct epoch is
+ *                  paid, a failed one earns nothing and is not in the weight)
  *     "rh"    u64  registered_height (>= 1)
  *     "xh"    u64  exit_height (0 = no exit)
  *     "payee" tstr 128 lowercase hex
@@ -1444,9 +1446,15 @@ int nodus_ruleset_compat(const nodus_dnac_ruleset_info_t *ri,
  *                 ns × 17280 blocks)
  *   "segs"  array of u64: the first min(ns, NODUS_DNAC_STORAGE_SEG_MAX)
  *                 of them, k strictly ascending
+ *   "fl"    u8    OPTIONAL (storage-offline rule): the limit of chain
+ *                 setting 28 STORAGE_FAIL_LIMIT in effect at "es" (3..72),
+ *                 present ONLY when that rule is in effect there and es != 0;
+ *                 absent = the old rule (3 failed epochs, not probed in
+ *                 grace). Outside the required keys: an older node never
+ *                 sends it, and an older client skips it as an unknown key.
  * Rules the decoder enforces: every key above present exactly once (the
  * row keys iff found; a duplicate refuses, an unknown key is skipped as in
- * every v3d_* decoder); es <= ch; !set ⇒ sc 0 ∧ !mem;
+ * every v3d_* decoder; "fl" at most once, 3..72); es <= ch; !set ⇒ sc 0 ∧ !mem;
  * mem ⇒ found ∧ set; !mem ⇒ ns 0; |segs| = min(ns, SEG_MAX); k >= 1.
  * The last SETTLED outcome is NOT in the reply — the chain records no
  * per-member verdict (fail_streak is its only committed trace). An older
@@ -1477,6 +1485,9 @@ typedef struct {
     uint64_t n_segments;               /* "ns"                           */
     size_t   n_listed;                 /* entries of segments[]          */
     uint64_t segments[NODUS_DNAC_STORAGE_SEG_MAX];
+    uint32_t fail_limit;               /* "fl": 0 = the old rule (key absent),
+                                        * else 3..72 = chain setting 28 in
+                                        * effect at epoch_start             */
 } nodus_dnac_storage_status_t;
 
 /** dnac_storage_status for `node_fp_hex` (128 lowercase hex). @return 0;

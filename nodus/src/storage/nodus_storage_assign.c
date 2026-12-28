@@ -67,6 +67,7 @@ const char *nodus_sa_status_name(nodus_sa_status_t s) {
     case NODUS_SA_SET_EPOCHS:           return "SET_EPOCHS";
     case NODUS_SA_SET_ORPHAN:           return "SET_ORPHAN";
     case NODUS_SA_SET_HASH:             return "SET_HASH";
+    case NODUS_SA_UNKNOWN_SETTING:      return "UNKNOWN_SETTING";
     }
     return "?";
 }
@@ -301,6 +302,32 @@ static int stage_epoch(nodus_sa_ctx_t *c, nodus_sa_refusal_t *why) {
     return 0;
 }
 
+/* An id this program does not know: the ids nodus_chain_config_param_unknown
+ * answers true for (a build's id space is 1..DNAC_CFG_PARAM_MAX_ID, the
+ * economic band 200..202 and 0 are known), restated here because this file
+ * is pure and must not pull the witness's chain-config code. */
+_Static_assert(NODUS_CC_ECON_PARAM_MIN <= NODUS_CC_ECON_PARAM_MAX &&
+               DNAC_CFG_PARAM_MAX_ID < NODUS_CC_ECON_PARAM_MIN,
+               "the build's id space lies below the economic band");
+
+static int setting_unknown(uint8_t id) {
+    if (id == 0) return 0;
+    if (id <= (uint8_t)DNAC_CFG_PARAM_MAX_ID) return 0;
+    if (id >= NODUS_CC_ECON_PARAM_MIN && id <= NODUS_CC_ECON_PARAM_MAX) return 0;
+    return 1;
+}
+
+/* A row of an unknown setting that is in effect at X: the newer release's
+ * hard-fork vote has taken effect and this program cannot follow it. A row
+ * whose effective block lies above X is not yet in effect: nothing yet. */
+static int unknown_setting_in_effect(const nodus_sa_ctx_t *c, uint64_t X) {
+    for (size_t i = 0; i < c->n_cc; i++)
+        if (setting_unknown(c->cc[i].param_id) &&
+            c->cc[i].effective_block <= X)
+            return 1;
+    return 0;
+}
+
 /* parameter 24 in force at X: a row with effective <= X (the witness's
  * nodus_witness_storage_gen6_at) */
 static int param24_in_force(const nodus_sa_ctx_t *c, uint64_t X) {
@@ -324,6 +351,23 @@ static int copies_at(const nodus_sa_ctx_t *c, uint64_t X, uint32_t *out) {
         return -1;
     *out = (uint32_t)v;
     return 0;
+}
+
+/* The storage rule at X: the latest param-28 row with effective <= X, as
+ * nodus_witness_storage_rule_at reads it (found / none, never a default;
+ * a value outside 3..72 is NOT an error: it is the old rule, the same
+ * answer nodus_storage_rule_of gives the witness). */
+static void rule_at(const nodus_sa_ctx_t *c, uint64_t X,
+                    nodus_storage_rule_t *out) {
+    int have = 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < c->n_cc; i++)       /* ascending by effective */
+        if (c->cc[i].param_id == (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT &&
+            c->cc[i].effective_block <= X) {
+            have = 1;
+            v = c->cc[i].new_value;
+        }
+    (void)nodus_storage_rule_of(have, v, out);
 }
 
 /* table 3: segments, k = 1..n contiguous (the loader's whole-table rule,
@@ -553,6 +597,7 @@ static int stage_holders(nodus_sa_ctx_t *c, int b, nodus_sa_refusal_t *why) {
     if (!have || c->n_seg == 0) return 0;
     const uint64_t X = b ? c->boundary - c->epoch_length : c->boundary;
     const uint32_t R = b ? c->copies_prev : c->copies_h;
+    const uint32_t L = (b ? c->rule_prev : c->rule_h).fail_limit;
     /* n_seg * stride cannot overflow: c->seg holds n_seg elements of
      * sizeof(nodus_sa_segment_t) > stride bytes and is already allocated */
     c->hn[b] = calloc(c->n_seg, sizeof(uint8_t));
@@ -565,7 +610,7 @@ static int stage_holders(nodus_sa_ctx_t *c, int b, nodus_sa_refusal_t *why) {
         size_t idx[DNA_V2_STORAGE_HOLDERS_CAP], nhold = 0;
         if (dna_v2_segment_assign_key(c->seg[s].root, a_key) != 0 ||
             dna_v2_segment_holders_hrw(a_key, (const uint8_t (*)[64])set->fp,
-                                       set->fail_streak, set->n, R, idx,
+                                       set->fail_streak, set->n, L, R, idx,
                                        &nhold) != 0)
             /* R, n and the arrays are checked: only the digest is left */
             return fail(why, NODUS_SA_NO_MEMORY, NODUS_SA_CLASS_CALLER);
@@ -596,8 +641,8 @@ static int member_ks_impl(const nodus_sa_ctx_t *c, const uint8_t fp[64],
         ? find_fp((const uint8_t (*)[64])c->set_prev.fp, c->set_prev.n, fp)
         : -1;
     if (probe && (ih < 0 ||
-                  nodus_storage_in_grace(c->boundary,
-                                         c->set_h.grace_until[ih])))
+                  nodus_storage_grace_gate(&c->rule_h, c->boundary,
+                                           c->set_h.grace_until[ih])))
         return 0;
     size_t cnt = 0;
     for (size_t s = 0; s < c->n_seg; s++)
@@ -857,6 +902,10 @@ static int build_into(const nodus_sa_in_t *in, nodus_sa_ctx_t *c,
      * the epoch length (plan 5.3) */
     if (stage_chaincfg(c, in, why) != 0) return -1;
     if (stage_epoch(c, why) != 0) return -1;
+    /* a setting this program does not know is in effect at H: it cannot judge
+     * the rules of that epoch (the full node stops before such a block) */
+    if (unknown_setting_in_effect(c, c->boundary))
+        return fail(why, NODUS_SA_UNKNOWN_SETTING, NODUS_SA_CLASS_ROLE);
     /* parameter 24 must be in force at H - E (older epochs used another
      * rule); H < E has no H - E at all */
     if (c->boundary < c->epoch_length ||
@@ -865,6 +914,8 @@ static int build_into(const nodus_sa_in_t *in, nodus_sa_ctx_t *c,
     if (copies_at(c, c->boundary, &c->copies_h) != 0 ||
         copies_at(c, c->boundary - c->epoch_length, &c->copies_prev) != 0)
         return fail(why, NODUS_SA_COPIES_RANGE, NODUS_SA_CLASS_ROLE);
+    rule_at(c, c->boundary, &c->rule_h);
+    rule_at(c, c->boundary - c->epoch_length, &c->rule_prev);
 
     if (stage_segments(c, in, why) != 0) return -1;
     if (stage_sets(c, in, why) != 0) return -1;

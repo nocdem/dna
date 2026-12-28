@@ -46,28 +46,44 @@
  *        value / effective height; a proposal that ends one block later
  *        stays OPEN; legs 14 / 15 equal their recompute and both dirty
  *        tables are empty afterwards.
+ *     c. setting 28 defined by a row (storage-offline package 5, plan docs/
+ *        plans/approved/2026-12-25-storage-offline.md §5.6): the fact "a
+ *        row of 28 with a value in [3, 72] has effective_block <= h" on a
+ *        real database (t_fact28, every build) and the whole count at A - 1
+ *        (undefined: 2/3, single use), A and A + 1 (defined: yes > no, value
+ *        judged, no single use) and with a first row of 2 / 73 or no row
+ *        (t_tally28, window-45 build only, SKIPPED elsewhere — see the
+ *        comment above t_fact28 for what each case proves and how it can
+ *        pass falsely).
  *     d. phase_gov_unknown_stop — a committed history row of a parameter id
- *        this build does not know (28; 27 + 1) with effective = h + 1 makes
+ *        this build does not know (29; 28 + 1) with effective = h + 1 makes
  *        block h a node FAULT naming "UPDATE REQUIRED", database
- *        byte-identical; a row with effective = h + 2 does not. Compiled with
- *        -DDNAC_TEST_KNOWS_ID_28 (test_gov_phases_id28) the SAME h + 1 row
- *        does not stop the block (any other refusal of that block is its own
- *        and must not name UPDATE REQUIRED).
+ *        byte-identical; a row with effective = h + 2 does not; a row of id
+ *        28 (the storage-offline setting, KNOWN to this build) never stops
+ *        it. Compiled with -DDNAC_TEST_KNOWS_ID_29 (test_gov_phases_id29)
+ *        the SAME h + 1 row of id 29 does not stop the block (any other
+ *        refusal of that block is its own and must not name UPDATE
+ *        REQUIRED).
  *  R. The 0x71 responder gate through nodus_witness_cc_appr_answer on a real
  *     version-3 fixture whose SYSTEM / CORE registry was switched to
- *     generation 8: an id above the generation's highest id (28) is refused
- *     with the transition text; a defined id (5) is signed while the param-27
+ *     generation 8: an id above the generation's highest id (27 — so 28,
+ *     which this build knows, and 29) is refused with the transition text;
+ *     a defined id (5) is signed while the param-27
  *     activation row exists and refused without one (fail closed); an
  *     effective height above h + 241 920 (the bound B) is refused; below
- *     generation 8 (registry at 1) the same id 5 is signed and id 28 is
- *     refused by the scalar rule, NOT by the transition text.
+ *     generation 8 (registry at 1) the same id 5 is signed and ids 29 and
+ *     28 (value 1, outside [3, 72]) are refused by the scalar rule, NOT by
+ *     the transition text. Package 5: id 28 with the IN-RANGE value 24 is
+ *     refused at generation 8 (transition text) and at generation 1 (the
+ *     stateful rule: the responder never fills the fact "28 is defined"),
+ *     with and without a committed row of 28 in effect.
  *
  * ── FLAGS vs ENVIRONMENT ────────────────────────────────────────────────
  *  Compile flags: NODUS_EVM_ENABLED (the target exists only there),
  *  DNAC_EPOCH_LENGTH (15 / 720: read from the build), DNAC_GOV_WINDOW_BLOCKS
  *  (45 in the short-epoch harness build — section b runs only then),
- *  DNAC_TEST_KNOWS_ID_28 (TEST-ONLY, target test_gov_phases_id28 with the
- *  chain-config object compiled in: section d's id-28 half). No environment
+ *  DNAC_TEST_KNOWS_ID_29 (TEST-ONLY, target test_gov_phases_id29 with the
+ *  chain-config object compiled in: section d's id-29 half). No environment
  *  variable is read.
  *
  * ── WHAT IT LEAVES BEHIND ───────────────────────────────────────────────
@@ -87,7 +103,7 @@
  *    test_gov_vote.c section E, the responder's use of it is shown with the
  *    bound B (an effective height above h + 241 920) and the missing
  *    activation row.
- *  - Section d's id-28 half and its h + 2 control accept ANY other outcome of
+ *  - Section d's id-29 half, its id-28 half and its h + 2 control accept ANY other outcome of
  *    the block (a raw history row planted between blocks changes the SYSTEM
  *    root without declaring SYSTEM touched, which phase 8 may refuse); they
  *    prove only "the stop did not fire", not that the block commits.
@@ -815,12 +831,294 @@ static int t_tally(void) {
     return 0;
 }
 
+/* ══ C.c setting 28 defined by a row (storage-offline, package 5) ══════
+ *
+ * Plan docs/plans/approved/2026-12-25-storage-offline.md §5.6, build
+ * conditions docs/plans/2026-12-25-storage-offline-build-conditions.md §3
+ * "Package 5". Every expected value is written from them:
+ *   "28 is defined at h" = a committed row of 28 with a value in [3, 72]
+ *   has effective_block <= h, h the height of the block that is judged
+ *   (the tally block T for a count), never h + 1.
+ *   Not defined: chain-rule class (yes >= 2/3), single use (any row of 28
+ *   fails a passed proposal), the value is not looked at.
+ *   Defined: settings class (yes > no), the value is judged [3, 72], a row
+ *   does not fail a further proposal.
+ *
+ * WHAT IT PROVES
+ *  - t_fact28 (every build): the reader on a real S22 database at A - 1 and
+ *    A, rows of 2 and 73 never define it, the latest row at or below h
+ *    decides (rows planted as a fixture, in an order a chain could not
+ *    reach, only to show the value test of the SAME read the storage rule
+ *    uses).
+ *  - t_tally28 (ONLY the window-45 short-epoch build; at the production
+ *    window it prints SKIPPED — NOT a pass): the whole count on a real
+ *    chain, one chain per case. The proposals and votes are planted right
+ *    before the tally block T (as t_tally), the committee's every seat
+ *    votes; a row of 28 is planted with effective A:
+ *      A = T + 1 (count height A - 1, 28 still undefined): a unanimous
+ *        proposal FAILS on single use, a 4-of-7-style split (yes > no,
+ *        below 2/3) is REJECTED by the chain-rule class;
+ *      A = T (count height A, defined): the same split PASSES (settings),
+ *        a value of 2 and of 73 FAIL, 3 and 72 PASS, two proposals pass
+ *        although a row exists, a unanimous no is REJECTED;
+ *      A = T - 1 (count height A + 1): the same as A = T;
+ *      a first row of 2 or of 73 (planted effective T - 3): 28 stays
+ *        undefined and used up: unanimous FAILS (single use), the split is
+ *        REJECTED;
+ *      no row: the first proposal PASSES without its value being looked at
+ *        (a value of 2), a second one of the same phase FAILS on the row
+ *        written earlier in the phase, a split is REJECTED.
+ *    Each case also counts the history rows of 28 and requires a row for
+ *    exactly the PASSED proposals, written with commit_block = T.
+ * HOW IT CAN PASS FALSELY
+ *  - The planted votes and proposals are the table's rows, not the result
+ *    of GOV_PROPOSE / GOV_VOTE items: the admission height is
+ *    test_gov_vote.c's (hook with the ctx fact) and the harness's.
+ *  - The split needs a committee where a proper subset has yes > no and
+ *    below 2/3; the test requires one (a layout CHECK), and requires every
+ *    case's PASSED / FAILED / REJECTED to differ between A = T + 1 and
+ *    A = T for the SAME planted split.
+ *  - A skip at the production window is printed, never a pass. */
+
+static int vote_split(const nodus_committee_member_t *mem, int n,
+                      unsigned *mask_out) {
+    if (n < 3 || n > 20) return -1;
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) total += mem[i].power;
+    for (unsigned m = 1; m < (1u << n) - 1u; m++) {
+        uint64_t yes = 0;
+        for (int i = 0; i < n; i++)
+            if (m & (1u << i)) yes += mem[i].power;
+        const uint64_t no = total - yes;
+        if (yes > no && 3u * yes < 2u * total) {   /* settings yes, chain no */
+            *mask_out = m;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+typedef struct {
+    uint64_t foff;      /* effective = floor + foff                      */
+    uint64_t nv;        /* proposed value                                */
+    int      kind;      /* 0 all yes, 1 split yes > no below 2/3, 2 all no */
+    long long want;     /* the status the tally block must write         */
+} p28_t;
+
+static int t_fact28(void) {
+    fixture_t fx;
+    uint8_t d = 7;
+    CHECK(fx_open(&fx, "f28", (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D,
+                  (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) == 0, "seeded chain");
+    CHECK(nodus_chain_config_storage_limit_defined(fx.w, 1000, &d) == 0 &&
+          d == 0, "no row: undefined");
+    /* a fixture order a chain could not reach: only the value test and
+     * "latest row at or below h" of the one read are shown */
+    CHECK(cc_row(fx.w, 28, 2, 100, 40) == 0, "row of 2");
+    CHECK(cc_row(fx.w, 28, 73, 200, 41) == 0, "row of 73");
+    CHECK(cc_row(fx.w, 28, 24, 300, 42) == 0, "row of 24");
+    CHECK(cc_row(fx.w, 28, 3, 400, 43) == 0, "row of 3");
+    const struct { uint64_t h; uint8_t want; } T[] = {
+        {  99, 0 }, { 100, 0 }, { 199, 0 }, { 200, 0 }, { 299, 0 },
+        { 300, 1 }, { 301, 1 }, { 399, 1 }, { 400, 1 }, { 5000, 1 },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        d = 7;
+        CHECK(nodus_chain_config_storage_limit_defined(fx.w, T[i].h, &d) == 0,
+              "the fact is readable");
+        CHECK(d == T[i].want, "the fact at the height");
+    }
+    CHECK(nodus_chain_config_storage_limit_defined(NULL, 300, &d) == -1,
+          "a handle that cannot answer is a fault");
+    fx_close(&fx);
+    printf("  C.c fact 'setting 28 defined at h': A-1 / A, rows of 2 / 73 "
+           "never define it  OK\n");
+    return 0;
+}
+
+/* One chain, one tally block T. row_v = 0: no row of 28. Otherwise the row
+ * (value row_v, effective T + row_delta) is planted before T. */
+static int run28(const char *tag, uint64_t row_v, int64_t row_delta,
+                 const p28_t *P, size_t np, long long want_rows) {
+    fixture_t fx;
+    const uint64_t T = 22u + W_LEN;
+    const uint64_t PH = T - W_LEN;
+    nodus_committee_member_t *mem = NULL;
+    int ncm = 0;
+    CHECK(T % E_LEN != 0 && (T - 1u) % E_LEN != 0,
+          "the tally block is no epoch boundary (layout)");
+    CHECK(fx_open(&fx, tag, (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D,
+                  (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) == 0, "seeded chain");
+    if (apply_range(&fx, 1, T - 1u) != 0) {
+        fx_close(&fx);
+        CHECK(0, "blocks 1 .. T-1 commit");
+    }
+    CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_GOV, "generation 8 before T");
+    if (nodus_committee_get_for_block_alloc(fx.w, T - 1u, &mem, &ncm) != 0 ||
+        !mem || ncm < 1) {
+        fx_close(&fx);
+        CHECK(0, "the committee governing block T is readable");
+    }
+    uint8_t (*fps)[64] = calloc((size_t)ncm, sizeof(*fps));
+    if (!fps) { free(mem); fx_close(&fx); CHECK(0, "alloc"); }
+    for (int i = 0; i < ncm; i++)
+        if (qgp_sha3_512(mem[i].pubkey, DNAC_PUBKEY_SIZE, fps[i]) != 0) {
+            free(fps); free(mem); fx_close(&fx);
+            CHECK(0, "seat fingerprint");
+        }
+    unsigned mask = 0;
+    if (vote_split(mem, ncm, &mask) != 0) {
+        free(fps); free(mem); fx_close(&fx);
+        CHECK(0, "the committee has a split with yes > no and yes < 2/3");
+    }
+    const uint64_t floor_h = T + 1u + nodus_chain_config_grace_for_param(28);
+    if (row_v != 0) {
+        const uint64_t A = (uint64_t)((int64_t)T + row_delta);
+        if (cc_row(fx.w, 28, row_v, A, 50) != 0) {
+            free(fps); free(mem); fx_close(&fx);
+            CHECK(0, "plant the row of 28");
+        }
+    }
+    for (size_t i = 0; i < np; i++) {
+        const uint64_t eff = floor_h + P[i].foff;
+        if (plant_prop(&fx, 28u, eff, P[i].nv, PH, (uint8_t)(i + 1)) != 0) {
+            free(fps); free(mem); fx_close(&fx);
+            CHECK(0, "plant proposal");
+        }
+        for (int s = 0; s < ncm; s++) {
+            int opt;
+            if (P[i].kind == 0)      opt = (int)DNAC_GOV_OPT_YES;
+            else if (P[i].kind == 2) opt = (int)DNAC_GOV_OPT_NO;
+            else opt = (mask & (1u << s)) ? (int)DNAC_GOV_OPT_YES
+                                          : (int)DNAC_GOV_OPT_NO;
+            if (plant_vote(&fx, 28u, eff, fps[s], opt) != 0) {
+                free(fps); free(mem); fx_close(&fx);
+                CHECK(0, "plant vote");
+            }
+        }
+    }
+    free(fps);
+    free(mem);
+    if (apply_blk(&fx, T) != 0) {
+        fx_close(&fx);
+        CHECK(0, "the tally block commits");
+    }
+    for (size_t i = 0; i < np; i++) {
+        const uint64_t eff = floor_h + P[i].foff;
+        char msg[160], sql[220];
+        snprintf(msg, sizeof(msg), "%s: proposal %zu (value %llu, kind %d) "
+                 "status", tag, i, (unsigned long long)P[i].nv, P[i].kind);
+        if (prop_status(&fx, 28u, eff) != P[i].want) {
+            fprintf(stderr, "%s: got %lld want %lld\n", msg,
+                    prop_status(&fx, 28u, eff), P[i].want);
+            fx_close(&fx);
+            CHECK(0, msg);
+        }
+        snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM chain_config_history "
+                 "WHERE param_id = 28 AND effective_block = %llu AND "
+                 "new_value = %llu AND commit_block = %llu",
+                 (unsigned long long)eff, (unsigned long long)P[i].nv,
+                 (unsigned long long)T);
+        const long long hr = q1(fx.w->db, sql);
+        const long long want_hr =
+            P[i].want == (long long)DNAC_GOV_STATUS_PASSED ? 1 : 0;
+        if (hr != want_hr) {
+            fx_close(&fx);
+            CHECK(0, "a history row exists for exactly the PASSED proposals");
+        }
+    }
+    if (q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history WHERE "
+                     "param_id = 28") != want_rows) {
+        fprintf(stderr, "%s: rows of 28 = %lld, want %lld\n", tag,
+                q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history "
+                             "WHERE param_id = 28"), want_rows);
+        fx_close(&fx);
+        CHECK(0, "the number of rows of 28 after the tally block");
+    }
+    CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty") == 0 &&
+          q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty2") == 0,
+          "both dirty tables empty after the tally block");
+    CHECK(leg_matches(fx.w, 14) && leg_matches(fx.w, 15) &&
+          leg_matches(fx.w, 13), "legs 13 / 14 / 15 equal their recompute");
+    CHECK(apply_blk(&fx, T + 1u) == 0, "the next block commits");
+    fx_close(&fx);
+    return 0;
+}
+
+static int t_tally28(void) {
+    if (W_LEN > 200u || E_LEN > 30u) {
+        printf("  C.c tally of setting 28: SKIPPED — the voting window is "
+               "%llu blocks (E = %llu): the window-45 short-epoch build runs "
+               "it; NOT a pass\n", (unsigned long long)W_LEN,
+               (unsigned long long)E_LEN);
+        return 0;
+    }
+    const long long PA = (long long)DNAC_GOV_STATUS_PASSED;
+    const long long RE = (long long)DNAC_GOV_STATUS_REJECTED;
+    const long long FA = (long long)DNAC_GOV_STATUS_FAILED;
+
+    /* count height A - 1: the row is effective at T + 1 */
+    {
+        const p28_t P[] = {
+            {  3, 24, 0, FA },    /* unanimous: single use fails it        */
+            {  7, 24, 1, RE },    /* yes > no, below 2/3: chain-rule class */
+        };
+        if (run28("c28a1", 24, +1, P, 2, 1) != 0) return 1;
+    }
+    /* count height A: the row is effective at T */
+    {
+        const p28_t P[] = {
+            {  3, 24, 1, PA },    /* the SAME split now passes (settings)  */
+            {  7,  2, 0, FA },    /* value 2: refused at the re-judge      */
+            { 11, 73, 0, FA },    /* value 73                              */
+            { 15, 72, 1, PA },    /* a second pass although a row exists   */
+            { 19, 24, 2, RE },    /* unanimous no                          */
+            { 23,  3, 0, PA },    /* the lower bound of the range          */
+        };
+        if (run28("c28a", 24, 0, P, 6, 4) != 0) return 1;
+    }
+    /* count height A + 1 */
+    {
+        const p28_t P[] = {
+            {  3, 24, 1, PA },
+            {  7,  2, 0, FA },
+        };
+        if (run28("c28a2", 24, -1, P, 2, 2) != 0) return 1;
+    }
+    /* a first row outside [3, 72]: 28 stays undefined and used up */
+    {
+        static const uint64_t FIRST[] = { 2, 73 };
+        for (size_t i = 0; i < 2; i++) {
+            const p28_t P[] = {
+                {  3, 24, 0, FA },
+                {  7, 24, 1, RE },
+            };
+            if (run28(i == 0 ? "c28f2" : "c28f73", FIRST[i], -3, P, 2, 1) != 0)
+                return 1;
+        }
+    }
+    /* no row: the first vote is judged without its value, single use holds
+     * inside the phase */
+    {
+        const p28_t P[] = {
+            {  3,  2, 0, PA },    /* value 2 passes: it is not looked at   */
+            {  7, 24, 0, FA },    /* the row written earlier in the phase  */
+            { 11, 24, 1, RE },
+        };
+        if (run28("c28n", 0, 0, P, 3, 1) != 0) return 1;
+    }
+    printf("  C.c tally of setting 28: A - 1 undefined (2/3, single use), "
+           "A and A + 1 defined (yes > no, value judged), first row of 2 / 73 "
+           "stays undefined  OK\n");
+    return 0;
+}
+
 /* ══ C.d the lagging-binary stop ═══════════════════════════════════════ */
 
-#ifdef DNAC_TEST_KNOWS_ID_28
-#define KNOWS28 1
+#ifdef DNAC_TEST_KNOWS_ID_29
+#define KNOWS29 1
 #else
-#define KNOWS28 0
+#define KNOWS29 0
 #endif
 
 static int t_unknown_stop(void) {
@@ -830,8 +1128,8 @@ static int t_unknown_stop(void) {
                   (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) == 0, "seeded chain");
     if (apply_range(&fx, 1, h - 1u) != 0) { fx_close(&fx); CHECK(0, "ramp"); }
     CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_GOV, "generation 8");
-    CHECK(cc_row(fx.w, 28, 1, h + 1u, 21) == 0, "a param-28 row due at h + 1");
-    if (!KNOWS28) {
+    CHECK(cc_row(fx.w, 29, 1, h + 1u, 21) == 0, "a param-29 row due at h + 1");
+    if (!KNOWS29) {
         CHECK(fault_blk(&fx, h, "UPDATE REQUIRED") == 0,
               "an unknown id due at h + 1 makes block h a node FAULT");
     } else {
@@ -845,11 +1143,28 @@ static int t_unknown_stop(void) {
     }
     fx_close(&fx);
 
+    /* id 28 (the storage-offline setting) is KNOWN to this build, ordinary
+     * or id-29: a row of it due at h + 1 never triggers the stop */
+    CHECK(fx_open(&fx, "stop28", (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D,
+                  (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) == 0, "seeded chain");
+    if (apply_range(&fx, 1, h - 1u) != 0) { fx_close(&fx); CHECK(0, "ramp"); }
+    CHECK(cc_row(fx.w, 28, 24, h + 1u, 23) == 0, "a param-28 row due at h + 1");
+    {
+        blk_t *bx = calloc(1, sizeof(*bx));
+        CHECK(bx != NULL && build_block(&fx, bx, h) == 0, "build");
+        (void)v2x_cmt_apply(fx.w, &bx->b);
+        const int stopped = strstr(bx->b.out_reason, "UPDATE REQUIRED") != NULL;
+        free(bx);
+        CHECK(!stopped, "a row of the KNOWN id 28 due at h + 1 does not stop "
+                        "block h");
+    }
+    fx_close(&fx);
+
     /* the control: the row one block further out does not stop block h */
     CHECK(fx_open(&fx, "stop2", (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D,
                   (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) == 0, "seeded chain");
     if (apply_range(&fx, 1, h - 1u) != 0) { fx_close(&fx); CHECK(0, "ramp"); }
-    CHECK(cc_row(fx.w, 28, 1, h + 2u, 22) == 0, "a param-28 row due at h + 2");
+    CHECK(cc_row(fx.w, 29, 1, h + 2u, 22) == 0, "a param-29 row due at h + 2");
     {
         blk_t *bx = calloc(1, sizeof(*bx));
         CHECK(bx != NULL && build_block(&fx, bx, h) == 0, "build");
@@ -861,7 +1176,7 @@ static int t_unknown_stop(void) {
     fx_close(&fx);
     printf("  C.d lagging-binary stop (%s build): unknown id due at h+1 "
            "stops, h+2 and a known id do not  OK\n",
-           KNOWS28 ? "id-28" : "ordinary");
+           KNOWS29 ? "id-29" : "ordinary");
     return 0;
 }
 
@@ -1085,6 +1400,13 @@ static int pre_env_build(nodus_witness_t *w, uint64_t tip, uint8_t param_id,
 /* One ask through the responder. `gen8`: switch the registry 1 -> 8 first;
  * `act`: the param-27 activation row (effective = tip). Returns 0 and sets
  * *signed_out (1 signed / 0 refused) and the refusal text in `reason`. */
+/* storage-offline rule (plan §5.6): when non-zero, gate_ask first plants a
+ * committed row of param 28 with this value, effective at height 1 (so it is
+ * IN EFFECT at every height the ask judges: "after A"). The responder never
+ * reads it — the committee-approved path refuses 28 whether or not setting
+ * 28 is defined. */
+static uint64_t g_gate_row28 = 0;
+
 static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
                     uint64_t value, uint64_t eff_delta, int *signed_out,
                     char *reason, size_t reason_cap) {
@@ -1098,6 +1420,10 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
     if (gfx_open(&g, tag) != 0) { fprintf(stderr, "gate_ask %s: %s failed\n", tag, step); return -1; }
     step = "tip read";
     if (nodus_witness_v2_tip_height(g.w, &tip) != 0) goto out;
+    if (g_gate_row28 != 0) {
+        step = "row of setting 28";
+        if (cc_row(g.w, 28, g_gate_row28, 1, 77) != 0) goto out;
+    }
     if (gen8) {
         step = "registry switch 1 -> 8";
         if (run_sql(g.w->db, "BEGIN IMMEDIATE") != 0 ||
@@ -1178,19 +1504,28 @@ static int t_responder_gate(void) {
     const uint64_t B = (uint64_t)DNAC_GOV_MAX_AHEAD_BLOCKS;
     CHECK(make_keys() == 0, "committee keys");
 
-    /* below generation 8 nothing is gated: id 5 signs, id 28 is refused by
-     * the scalar rule — NOT by the transition text */
+    /* below generation 8 nothing is gated: id 5 signs, id 29 (unknown) is
+     * refused by the scalar rule — NOT by the transition text; id 28 (known,
+     * value 1 outside its range [3, 72]) is refused by the scalar rule too */
     CHECK(gate_ask("g1_5", 0, 0, 5, 121, 200000, &sg, why, sizeof(why)) == 0 &&
           sg == 1, "generation 1: the id-5 proposal is signed (unchanged)");
+    CHECK(gate_ask("g1_29", 0, 0, 29, 1, 200000, &sg, why, sizeof(why)) == 0 &&
+          sg == 0 && strstr(why, "HF-11 transition") == NULL,
+          "generation 1: id 29 is refused, and not by the transition gate");
     CHECK(gate_ask("g1_28", 0, 0, 28, 1, 200000, &sg, why, sizeof(why)) == 0 &&
           sg == 0 && strstr(why, "HF-11 transition") == NULL,
-          "generation 1: id 28 is refused, and not by the transition gate");
+          "generation 1: id 28 with value 1 is refused by the scalar range, "
+          "not by the transition gate");
     /* generation 8 with the activation row */
     CHECK(gate_ask("g8_5", 1, 1, 5, 121, 200000, &sg, why, sizeof(why)) == 0 &&
           sg == 1, "generation 8 + activation row: id 5 is signed");
     CHECK(gate_ask("g8_28", 1, 1, 28, 1, 200000, &sg, why, sizeof(why)) == 0 &&
           sg == 0 && strstr(why, "HF-11 transition") != NULL,
-          "generation 8: an id above the generation's highest (28) is "
+          "generation 8: id 28, which this build knows but the generation "
+          "does not define (highest 27), is refused by the transition gate");
+    CHECK(gate_ask("g8_29", 1, 1, 29, 1, 200000, &sg, why, sizeof(why)) == 0 &&
+          sg == 0 && strstr(why, "HF-11 transition") != NULL,
+          "generation 8: an id above the generation's highest (29) is "
           "refused by the transition gate");
     CHECK(gate_ask("g8_noact", 1, 0, 5, 121, 200000, &sg, why, sizeof(why))
               == 0 && sg == 0 && strstr(why, "HF-11 transition") != NULL,
@@ -1201,6 +1536,28 @@ static int t_responder_gate(void) {
     CHECK(gate_ask("g1_far", 0, 0, 5, 121, B + 1u, &sg, why, sizeof(why)) == 0 &&
           sg == 1, "generation 1: the same far effective height is signed "
                    "(the bound B starts at generation 8)");
+    /* storage-offline rule (plan §5.6): the committee-approved path refuses
+     * 28 with an IN-RANGE value (24, which the scalar rule accepts) both
+     * before and after a row of 28 is in effect. Generation 8: by the
+     * transition gate; generation 1, where the gate is off: by the stateful
+     * rule ("stateful rules rejected"), which the responder fills WITHOUT
+     * the fact "28 is defined". The control above (id 5 signs at generation
+     * 1 and 8) shows the refusals come from id 28. */
+    for (int row = 0; row <= 1; row++) {
+        g_gate_row28 = row ? 24u : 0u;
+        CHECK(gate_ask(row ? "g1_28rowv" : "g1_28v", 0, 0, 28, 24, 200000,
+                       &sg, why, sizeof(why)) == 0 && sg == 0 &&
+              strstr(why, "HF-11 transition") == NULL &&
+              strstr(why, "stateful rules rejected") != NULL,
+              "generation 1: id 28 with value 24 is refused by the stateful "
+              "rule, with or without a row of 28");
+        CHECK(gate_ask(row ? "g8_28rowv" : "g8_28v", 1, 1, 28, 24, 200000,
+                       &sg, why, sizeof(why)) == 0 && sg == 0 &&
+              strstr(why, "HF-11 transition") != NULL,
+              "generation 8: id 28 with value 24 is refused by the "
+              "transition gate, with or without a row of 28");
+    }
+    g_gate_row28 = 0;
     printf("  R. 0x71 responder gate: id above the generation's highest, "
            "missing activation, bound B; below generation 8 unchanged  OK\n");
     return 0;
@@ -1209,10 +1566,12 @@ static int t_responder_gate(void) {
 int main(void) {
     printf("test_gov_phases (epoch length %u, window %u%s)\n",
            (unsigned)E_LEN, (unsigned)W_LEN,
-           KNOWS28 ? ", id-28 build" : "");
+           KNOWS29 ? ", id-29 build" : "");
     if (t_migration() != 0) return 1;
     if (t_edge() != 0) return 1;
     if (t_tally() != 0) return 1;
+    if (t_fact28() != 0) return 1;
+    if (t_tally28() != 0) return 1;
     if (t_unknown_stop() != 0) return 1;
     if (t_responder_gate() != 0) return 1;
     printf("ALL PASSED (%d checks)\n", g_checks);

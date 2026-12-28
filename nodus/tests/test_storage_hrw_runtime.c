@@ -88,6 +88,13 @@ static uint8_t g_pk[NMEM][DNAC_PUBKEY_SIZE];
 static uint8_t g_fp[NMEM][64];
 static uint64_t g_pub[NSEG + 1];
 static unsigned g_nseg;
+/* what the case EXPECTS of param 28 at the boundary under test, by hand:
+ * the limit (3 = the old rule: no row, or a value outside 3..72) and
+ * whether the rule pays in grace (1 = a row of 3..72 is in effect) */
+static uint32_t g_L = DNA_V2_STORAGE_FAIL_LIMIT;
+static int      g_new = 0;
+static int      g_new_grace_seen = 0;  /* a member in grace had a non-empty
+                                        * eligible list under the new rule */
 
 static void rmrf(const char *path) {
     DIR *d = opendir(path);
@@ -258,8 +265,8 @@ static int rel_hrw(const nodus_storage_set_t *set, size_t R, rel_t *out) {
         seg_root(k, root);
         if (dna_v2_segment_assign_key(root, a) != 0 ||
             dna_v2_segment_holders_hrw(a, (const uint8_t (*)[64])set->fps,
-                                       set->fail_streak, set->count, R, idx,
-                                       &nh) != 0)
+                                       set->fail_streak, set->count, g_L, R,
+                                       idx, &nh) != 0)
             return -1;
         out->n[k] = nh;
         for (size_t i = 0; i < nh; i++)
@@ -324,12 +331,23 @@ static int check_paths(uint64_t B, const rel_t *cur, const rel_t *prev,
         CHECK(nodus_witness_storage_eligible_segments(g_w, B, g_fp[m], eg,
                                                       NSEG + 1, &ne) == 0,
               "eligible_segments runs");
-        if (mi < 0 || nodus_storage_in_grace(B, set->grace_until[mi])) {
-            CHECK(ne == 0, "P: a non-member / a member in grace has none");
+        /* the rule at B is what this case expects (written by hand) */
+        {
+            nodus_storage_rule_t rl;
+            CHECK(nodus_witness_storage_rule_at(g_w, B, &rl) == 0 &&
+                  rl.fail_limit == g_L && rl.paid_in_grace == g_new,
+                  "P: the node reads the expected rule at B");
+        }
+        const int by_hand_grace = mi >= 0 && B < set->grace_until[mi];
+        if (mi < 0 || (by_hand_grace && !g_new)) {
+            CHECK(ne == 0, "P: a non-member, or a member in grace under the "
+                  "old rule, has none");
             if (mi >= 0) *in_grace_seen = 1;
         } else {
             CHECK(same_list(want, nw, eg, ne),
-                  "P: eligible = the same list for a member out of grace");
+                  "P: eligible = the same list for a member out of grace, "
+                  "and under the new rule also for a member in grace");
+            if (by_hand_grace && nw > 0) g_new_grace_seen = 1;
         }
         if (!same_list(last_lists[m], last_n[m], got, ng)) *changed_any = 1;
         memcpy(last_lists[m], got, ng * sizeof(got[0]));
@@ -361,9 +379,12 @@ static int freeze(uint64_t B, size_t R, unsigned n_new_seg) {
     nodus_storage_boundary_t out;
     memset(&out, 0, sizeof(out));
     out.n_published = n_new_seg;
+    nodus_storage_rule_t rl;          /* the node's reading of param 28 at B */
+    if (nodus_witness_storage_rule_at(g_w, B, &rl) != 0) return -1;
     if (sqlx("BEGIN IMMEDIATE") != 0) return -1;
-    int rc = nodus_witness_storage_freeze_gen6(
-                 g_w, B, (uint32_t)R, DNA_V2_STORAGE_SET_LIMIT_GEN6, &out);
+    int rc = nodus_witness_storage_freeze_gen6_rule(
+                 g_w, B, (uint32_t)R, rl.fail_limit,
+                 DNA_V2_STORAGE_SET_LIMIT_GEN6, &out);
     if (rc != 0) { (void)sqlx("ROLLBACK"); return -1; }
     return sqlx("COMMIT");
 }
@@ -510,6 +531,38 @@ int main(void) {
     CHECK(grace_seen,
           "a member was in grace at some checked boundary (the grace case "
           "is exercised)");
+    memcpy(prev, cur, sizeof(*prev));
+
+    /* THE NEW RULE (param 28 = 24 from this boundary): the limit is 24, a
+     * member in grace is asked over its hold list like any other (the
+     * eligible list is the same list as the must-hold list), and a new
+     * member's takeover is in grace. M5 sits at fail_streak 5: out under
+     * limit 3, in under limit 24. */
+    snprintf(g_ctx, sizeof(g_ctx), "param 28 = 24");
+    CHECK(reg_put(5, 1, 5) == 0 && reg_put(11, 1, 0) == 0,
+          "M5 at 5, M11 registers");
+    B += E_LEN;
+    CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 24, B, 5) == 0, "param 28 = 24");
+    g_L = 24;
+    g_new = 1;
+    changed = 0;
+    CHECK(freeze(B, 4, 0) == 0, "freeze");
+    CHECK(nodus_witness_storage_set_get(g_w, B, set) == 0 &&
+          rel_hrw(set, 4, cur) == 0, "model");
+    CHECK(check_paths(B, cur, prev, set, &grace_seen, last, last_n,
+                      &changed) == 0, "new-rule paths");
+    CHECK(changed, "the new member and M5 change a must-hold list");
+    memcpy(prev, cur, sizeof(*prev));
+    B += E_LEN;
+    changed = 0;
+    CHECK(freeze(B, 4, 0) == 0, "freeze");
+    CHECK(nodus_witness_storage_set_get(g_w, B, set) == 0 &&
+          rel_hrw(set, 4, cur) == 0, "model");
+    CHECK(check_paths(B, cur, prev, set, &grace_seen, last, last_n,
+                      &changed) == 0, "new-rule paths, next boundary");
+    CHECK(g_new_grace_seen,
+          "under the new rule a member in grace had a non-empty eligible "
+          "list (the case is exercised, not skipped)");
 
     free(set); free(cur); free(prev);
     sqlite3_close(g_w->db);

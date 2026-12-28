@@ -7386,6 +7386,10 @@ static int rtn_govprop_exec(const nodus_domain_runtime_t *rt,
     facts.ruleset_gen_trie_voted = ctx->ruleset_gen_trie_voted;
     facts.ruleset_gen_slash_voted = ctx->ruleset_gen_slash_voted;
     facts.ruleset_gen_gov_voted = ctx->ruleset_gen_gov_voted;
+    /* the ONE fact only this path hands over: setting 28 defined at this
+     * block's height (the CHAIN_CONFIG exec below does not, so the
+     * committee-approved path refuses 28 at every height) */
+    facts.storage_limit_defined = ctx->storage_limit_defined;
     facts.chain_initial_height = ctx->chain_initial_height;
     facts.judging_generation = rt ? rt->generation : 0u;
     if (nodus_gov_propose_rules(c.cc.param_id, c.cc.new_value,
@@ -8780,6 +8784,8 @@ static int rtn_system_exec_impl(const nodus_domain_runtime_t *rt,
         facts.ruleset_gen_trie_voted = ctx->ruleset_gen_trie_voted;
         facts.ruleset_gen_slash_voted = ctx->ruleset_gen_slash_voted;
         facts.ruleset_gen_gov_voted = ctx->ruleset_gen_gov_voted;
+        /* facts.storage_limit_defined stays 0 on purpose: this committee-
+         * approved path refuses param 28 at every height */
         facts.chain_initial_height = ctx->chain_initial_height; /* F5 */
         facts.judging_generation = rt ? rt->generation : 0u;
         if (nodus_chain_config_stateful_rules_ex(c.param_id, c.effective,

@@ -479,6 +479,15 @@ typedef struct {
     int             own_in_set;        /* the node's own row is in the
                                         * verified set(H)                   */
     uint32_t        own_fail_streak;   /* ... and this is its fail_streak   */
+    uint32_t        own_fail_limit;    /* the limit of the storage rule at the
+                                        * boundary of set(H) (nodus_sa_ctx_t.
+                                        * rule_h.fail_limit: the value of chain
+                                        * setting 28, or 3 under the old rule).
+                                        * HANDED IN BY THE CALLER, never
+                                        * compiled in: a counter at or above it
+                                        * means the node is skipped and keeps
+                                        * its files. 3..72, else BAD_INPUT
+                                        * (delete nothing)                  */
     uint64_t        newest_published;  /* highest published segment, 0 none */
     const uint64_t *hold;              /* the hold list, ascending          */
     size_t          n_hold;
@@ -496,12 +505,18 @@ typedef enum {
     NODUS_RETAIN_HEIGHT_MOVED,         /* the latest trusted height moved   */
     NODUS_RETAIN_NO_ASSIGNMENT,        /* set(H) missing: delete nothing    */
     NODUS_RETAIN_NOT_IN_SET,           /* own row not in the verified set(H) */
-    NODUS_RETAIN_SKIPPED,              /* fail_streak >= 3: keeps its files */
+    NODUS_RETAIN_SKIPPED,              /* fail_streak >= own_fail_limit: keeps
+                                        * its files                          */
     NODUS_RETAIN_BAD_INPUT
 } nodus_retain_why_t;
 
-/** The fail streak at which a node is skipped at placement (plan 5.10). */
-#define NODUS_RETAIN_SKIP_STREAK  3u
+/* The fail streak at which a node is skipped at placement is NOT a constant
+ * here any more (plan 5.10; storage-offline plan §4 "Windows program,
+ * deleting"): it is the limit of the storage rule at the boundary, chain
+ * setting 28, handed in as nodus_retain_in_t.own_fail_limit. A wrong value
+ * would make a node that still holds its place delete files (limit too low
+ * for its counter) or a node that has lost its place never delete (limit too
+ * high), so both sides are tested (test_span_fill). */
 
 /** A pure decision. The smallest k that may go: it is published (<=
  *  newest_published, never a number above it), is not in the hold list, is

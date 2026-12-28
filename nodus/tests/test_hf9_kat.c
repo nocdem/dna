@@ -1435,8 +1435,11 @@ static int hrw_check_vector(json_object *v) {
     }
     /* the production selector */
     size_t idx[DNA_V2_STORAGE_HOLDERS_CAP], nout = 99;
+    /* the recorded vectors are the OLD rule's: limit 3 (call shape only —
+     * the selector gained its fail_limit argument for chain setting 28) */
     CHECK(dna_v2_segment_holders_hrw(a, (const uint8_t (*)[64])m->fp, m->fs,
-                                     m->n, R, idx, &nout) == 0,
+                                     m->n, DNA_V2_STORAGE_FAIL_LIMIT, R, idx,
+                                     &nout) == 0,
           "holders_hrw runs");
     json_object *hj = jget(v, "holders");
     CHECK(hj && json_object_is_type(hj, json_type_array) &&
@@ -1482,7 +1485,7 @@ static int hrw_check_refusal(json_object *v) {
           dna_v2_segment_assign_key(rootk, a) == 0, "refusal decodes");
     size_t idx[DNA_V2_STORAGE_HOLDERS_CAP], nout = 99;
     CHECK(dna_v2_segment_holders_hrw(a, (const uint8_t (*)[64])m->fp, m->fs,
-                                     m->n,
+                                     m->n, DNA_V2_STORAGE_FAIL_LIMIT,
                                      (size_t)json_object_get_int64(
                                          jget(v, "R")), idx, &nout) == -1 &&
           nout == 0,

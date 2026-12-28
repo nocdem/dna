@@ -71,6 +71,18 @@ _Static_assert(DNAC_STORAGE_EXIT_LOCK_EPOCHS == 12,
                "design rev 2.2 F3: exit lock 12 epochs");
 _Static_assert(DNAC_STORAGE_SEGMENT_DELAY_EPOCHS == 2,
                "design rev 4 §1: published at k·P + 2E");
+/* The pure rule (storage/nodus_storage_pure.h) restates these so that the
+ * light program, which has no witness, can use it; they are one value. */
+_Static_assert(NODUS_STORAGE_RULE_OLD_RETURN == NODUS_STORAGE_FAIL_RETURN &&
+               NODUS_STORAGE_RULE_OLD_LIMIT == DNA_V2_STORAGE_FAIL_LIMIT &&
+               NODUS_STORAGE_RULE_LIMIT_MIN == DNAC_CFG_MIN_STORAGE_FAIL_LIMIT &&
+               NODUS_STORAGE_RULE_LIMIT_MAX == DNAC_CFG_MAX_STORAGE_FAIL_LIMIT,
+               "the pure storage rule restates the old rule and the range of "
+               "chain setting 28");
+_Static_assert((int)NODUS_ST_EPOCH_NO_EVIDENCE == (int)NODUS_STORAGE_NO_EVIDENCE &&
+               (int)NODUS_ST_EPOCH_OK == (int)NODUS_STORAGE_OK &&
+               (int)NODUS_ST_EPOCH_NOT_OK == (int)NODUS_STORAGE_NOT_OK,
+               "the pure epoch outcome carries the verdict's values");
 
 /* ── small helpers ───────────────────────────────────────────────────── */
 
@@ -182,6 +194,38 @@ int nodus_witness_storage_copies_at(nodus_witness_t *w, uint64_t boundary,
         return -1;
     }
     *copies_out = (uint32_t)v;
+    return 0;
+}
+
+int nodus_witness_storage_rule_at(nodus_witness_t *w, uint64_t X,
+                                  nodus_storage_rule_t *out) {
+    if (!w || !w->db || !out) return -1;
+    uint64_t v = 0;
+    /* found / none comes from the reader's return code (0 / 1), never from
+     * the default; -1 is a node fault, never an answer */
+    int rc = nodus_chain_config_get_u64(
+                 w, (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT, X, 0ULL, &v);
+    if (rc < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "param 28 (the storage fail limit) is "
+                      "unreadable at %llu", (unsigned long long)X);
+        return -1;
+    }
+    return nodus_storage_rule_of(rc == 0, v, out);
+}
+
+int nodus_witness_storage_epoch_rule(nodus_witness_t *w, uint64_t H,
+                                     nodus_storage_rule_t *out) {
+    if (!w || !w->db || !out) return -1;
+    (void)nodus_storage_rule_of(0, 0, out);                  /* old rule  */
+    /* the same gate as the settlement and the eligible list: generations
+     * up to 5 always follow the old rule, so a row of 28 can only matter
+     * from the generation-6 regime (param 24 in effect at H) */
+    const int g6 = nodus_witness_storage_gen6_at(w, H);
+    if (g6 < 0) return -1;
+    if (g6 && nodus_witness_storage_rule_at(w, H, out) != 0) {
+        (void)nodus_storage_rule_of(0, 0, out);
+        return -1;
+    }
     return 0;
 }
 
@@ -923,9 +967,10 @@ int nodus_storage_grace_counts(uint64_t H, uint64_t E,
     return (in_cur && !in_prev) ? 1 : 0;      /* taken over             */
 }
 
-int nodus_storage_member_eligible(uint64_t H, uint64_t grace_until,
+int nodus_storage_member_eligible(const nodus_storage_rule_t *rule,
+                                  uint64_t H, uint64_t grace_until,
                                   int in_cur, int in_prev) {
-    if (nodus_storage_in_grace(H, grace_until)) return 0;
+    if (nodus_storage_grace_gate(rule, H, grace_until)) return 0;
     return (in_cur || in_prev) ? 1 : 0;
 }
 
@@ -991,8 +1036,13 @@ static int st_member_walk(const nodus_storage_set_t *cur,
 typedef struct {
     const nodus_storage_set_t *cur;
     uint64_t H;
+    const nodus_storage_rule_t *rule;          /* the rule at H            */
     uint64_t weight[DNA_V2_STORAGE_SET_CAP];   /* capacity; count <= the
                                                 * set's generation limit */
+    uint64_t hold[DNA_V2_STORAGE_SET_CAP];     /* what the member holds in
+                                                * the epoch (P x held),
+                                                * before the verdict gate
+                                                * of a member in grace   */
 } st_weights_t;
 
 static int st_rel_weight(void *ud, size_t member, uint64_t k, uint64_t pub,
@@ -1000,7 +1050,8 @@ static int st_rel_weight(void *ud, size_t member, uint64_t k, uint64_t pub,
     (void)k;
     (void)pub;
     st_weights_t *wt = ud;
-    if (!nodus_storage_member_eligible(wt->H, wt->cur->grace_until[member],
+    if (!nodus_storage_member_eligible(wt->rule, wt->H,
+                                       wt->cur->grace_until[member],
                                        in_cur, in_prev))
         return 0;
     return dna_ck_add_u64(wt->weight[member], ST_P, &wt->weight[member]) == 0
@@ -1011,6 +1062,7 @@ static int st_rel_weight(void *ud, size_t member, uint64_t k, uint64_t pub,
 typedef struct {
     const nodus_storage_set_t *cur;
     uint64_t  H;
+    const nodus_storage_rule_t *rule;          /* the rule at H            */
     size_t    target;
     uint64_t *ks;
     size_t    cap, n;
@@ -1021,7 +1073,8 @@ static int st_rel_collect(void *ud, size_t member, uint64_t k, uint64_t pub,
     (void)pub;
     st_collect_t *c = ud;
     if (member != c->target) return 0;
-    if (!nodus_storage_member_eligible(c->H, c->cur->grace_until[member],
+    if (!nodus_storage_member_eligible(c->rule, c->H,
+                                       c->cur->grace_until[member],
                                        in_cur, in_prev))
         return 0;
     if (c->n < c->cap && c->ks) c->ks[c->n] = k;
@@ -1257,16 +1310,24 @@ int nodus_witness_storage_eligible_segments(nodus_witness_t *w,
     long me = st_find_fp((const uint8_t (*)[64])cur->fps, cur->count,
                          node_fp);
     if (me < 0) { ret = 0; goto done; }
-    /* in grace: nothing is eligible (the walk below would say the same) */
-    if (nodus_storage_in_grace(epoch_start, cur->grace_until[me])) {
+    /* the rule AT H: from generation 6 only (generations up to 5 always
+     * follow the old rule) */
+    const int g6 = nodus_witness_storage_gen6_at(w, epoch_start);
+    if (g6 < 0) goto done;
+    nodus_storage_rule_t rule;
+    (void)nodus_storage_rule_of(0, 0, &rule);                /* old rule  */
+    if (g6 && nodus_witness_storage_rule_at(w, epoch_start, &rule) != 0)
+        goto done;
+    /* in grace under the OLD rule: nothing is eligible (the walk below
+     * would say the same); under the new rule a member in grace is asked
+     * over its hold list like any other */
+    if (nodus_storage_grace_gate(&rule, epoch_start, cur->grace_until[me])) {
         ret = 0;
         goto done;
     }
     {
         /* from generation 6 (H >= B1) the relation is the member's own
          * assignment rows (O(own rows), plan §8.8), not a segment walk */
-        const int g6 = nodus_witness_storage_gen6_at(w, epoch_start);
-        if (g6 < 0) goto done;
         if (g6) {
             uint64_t *all = NULL;
             size_t na = 0;
@@ -1282,7 +1343,7 @@ int nodus_witness_storage_eligible_segments(nodus_witness_t *w,
     }
     if (st_segments_load(w, epoch_start, &segs, &n_segs) != 0)
         goto done;
-    st_collect_t c = { cur, epoch_start, (size_t)me, ks_out, cap, 0 };
+    st_collect_t c = { cur, epoch_start, &rule, (size_t)me, ks_out, cap, 0 };
     if (st_member_walk(cur, prev, epoch_start, segs, n_segs, st_rel_collect,
                        &c) != 0)
         goto done;
@@ -1344,13 +1405,15 @@ static int st_pool1_debit(nodus_witness_t *w, uint64_t observed,
 
 uint32_t nodus_storage_fail_streak_next(uint32_t old, int had_eligible,
                                         int ok) {
-    if (had_eligible && ok) return 0u;               /* K5a: even at ≥ 3  */
-    if (old >= DNA_V2_STORAGE_FAIL_LIMIT) {          /* skipped (K5)      */
-        if (old >= NODUS_STORAGE_FAIL_RETURN - 1u) return 0u;
-        return old + 1u;
-    }
-    if (!had_eligible) return old;
-    return old + 1u;                                 /* weight, NOT OK    */
+    /* the OLD rule, one implementation (nodus_storage_pure.c): K5a first
+     * (an OK epoch with weight → 0 even at >= 3), then K5 (>= 3: +1, 14 →
+     * 0), then weight and NOT OK → +1, else unchanged */
+    static const nodus_storage_rule_t old_rule = {
+        NODUS_STORAGE_RULE_OLD_LIMIT, 0
+    };
+    return nodus_storage_fail_streak_step(
+               &old_rule, old, had_eligible, 0,
+               ok ? NODUS_ST_EPOCH_OK : NODUS_ST_EPOCH_NOT_OK);
 }
 
 /* fail_streak := nv, bound to the observed value. */
@@ -1497,15 +1560,30 @@ static int st_settle(nodus_witness_t *w, uint64_t B,
                                            * before H, no overlap; nobody
                                            * got grace at H (K9a)        */
 
+    /* the rule AT H (header "THE RULE OF SETTING 28"): from generation 6
+     * only; generations up to 5 always follow the old rule */
+    nodus_storage_rule_t rule;
+    (void)nodus_storage_rule_of(0, 0, &rule);                /* old rule  */
+    if (gen6 && nodus_witness_storage_rule_at(w, H, &rule) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "settlement at %llu: the storage rule at "
+                      "%llu cannot be read", (unsigned long long)B,
+                      (unsigned long long)H);
+        goto done;
+    }
+
     /* ── weights (K1 block count; the eligibility rule, header) ───── */
     wt->cur = cur;
     wt->H = H;
+    wt->rule = &rule;
     if (gen6) {
         /* HF-9 §8.5 "Settlement at B for H = B - 2E": weight(m) = P x
-         * held_union(m, H) unless m is in grace at H. The union count was
-         * written at boundary H (or, for the two epochs settled at B1 and
-         * B1 + E, by the edge's E-s1). A set member WITHOUT a row is
-         * missing derived data: a FAULT, never weight 0 (§8.4). */
+         * held_union(m, H) unless m is in grace at H and the rule does
+         * not pay in grace (under the rule of setting 28 the hold is
+         * kept here and its weight is decided behind the verdict). The
+         * union count was written at boundary H (or, for the two epochs
+         * settled at B1 and B1 + E, by the edge's E-s1). A set member
+         * WITHOUT a row is missing derived data: a FAULT, never weight 0
+         * (§8.4). */
         for (uint32_t i = 0; i < cur->count; i++) {
             uint64_t hu = 0, nn = 0;
             int mr = st_member_epoch_get(w, H, cur->fps[i], &hu, &nn);
@@ -1518,7 +1596,8 @@ static int st_settle(nodus_witness_t *w, uint64_t B,
                               mr == 1 ? "absent" : "unreadable");
                 goto done;
             }
-            if (nodus_storage_in_grace(H, cur->grace_until[i])) continue;
+            if (nodus_storage_grace_gate(&rule, H, cur->grace_until[i]))
+                continue;
             if (dna_ck_mul_u64(hu, ST_P, &wt->weight[i]) != 0) goto done;
         }
     } else {
@@ -1527,9 +1606,13 @@ static int st_settle(nodus_witness_t *w, uint64_t B,
             != 0)
             goto done;
     }
+    for (uint32_t i = 0; i < cur->count; i++) wt->hold[i] = wt->weight[i];
+    /* W: the OLD rule sums it here (a member in grace has weight 0 for the
+     * whole epoch); the new rule sums it behind the verdicts, below */
     uint64_t W = 0;
-    for (uint32_t i = 0; i < cur->count; i++)
-        if (dna_ck_add_u64(W, wt->weight[i], &W) != 0) goto done;
+    if (!rule.paid_in_grace)
+        for (uint32_t i = 0; i < cur->count; i++)
+            if (dna_ck_add_u64(W, wt->weight[i], &W) != 0) goto done;
 
     /* ── snapshot(H): the reporting seats and their power ─────────── */
     if (nodus_witness_v2_epoch_authority_for_epoch(w, H, &snap, NULL,
@@ -1681,6 +1764,21 @@ static int st_settle(nodus_witness_t *w, uint64_t B,
             goto done;
     }
 
+    /* ── new rule: W behind the verdicts (plan §1.3). A member not in
+     *    grace keeps its weight whatever its verdict; a member in grace
+     *    has weight only when its verdict is OK (then it is paid like
+     *    any other and its blocks are in W); failed or unproven in grace
+     *    it counts for nothing. The F1 check above already ran. ──────── */
+    if (rule.paid_in_grace) {
+        for (uint32_t i = 0; i < cur->count; i++) {
+            if (!nodus_storage_weight_counts(
+                    &rule, nodus_storage_in_grace(H, cur->grace_until[i]),
+                    (nodus_storage_epoch_t)verdict[i]))
+                wt->weight[i] = 0;
+            if (dna_ck_add_u64(W, wt->weight[i], &W) != 0) goto done;
+        }
+    }
+
     /* ── weighted pay from pool 1 (W == 0 → nothing) — OK members only,
      *    to the row's OWNER (the payee_fp column since 6b-1); W keeps
      *    every member's weight, NO_EVIDENCE included ───────────────── */
@@ -1719,12 +1817,15 @@ static int st_settle(nodus_witness_t *w, uint64_t B,
      *    NO_EVIDENCE member the same way, also at 3 or more (design rev 6
      *    §11.6 "hata sayacı DEĞİŞMEZ") ──────────────────────────────── */
     for (uint32_t i = 0; i < cur->count; i++) {
-        if (nodus_storage_in_grace(H, cur->grace_until[i])) continue;
-        if (verdict[i] == NODUS_STORAGE_NO_EVIDENCE) continue;
+        /* one function for both rules (nodus_storage_pure.c): the old
+         * rule's grace and NO_EVIDENCE gates are inside it, the new
+         * rule's table is the build conditions' §2 */
         const uint32_t old = rows[row_of[i]].fail_streak;
-        const uint32_t nv = nodus_storage_fail_streak_next(
-                                old, wt->weight[i] > 0,
-                                verdict[i] == NODUS_STORAGE_OK);
+        const uint32_t nv = nodus_storage_fail_streak_step(
+                                &rule, old, wt->hold[i] > 0,
+                                nodus_storage_in_grace(H,
+                                                       cur->grace_until[i]),
+                                (nodus_storage_epoch_t)verdict[i]);
         if (st_streak_write(w, cur->fps[i], old, nv) != 0) goto done;
     }
     ret = 0;
@@ -2086,9 +2187,12 @@ static int st_in_list(const uint8_t (*list)[64], size_t n,
  *    (held_union = held; n_new = 0), except at B1 where the one-use
  *    XOR-vs-rendezvous table of E-s3 supplies ended_x / new_x.
  * Counts (K9a): only segments published at or before B - E, only members
- * of set(B). @return 0 / -2. */
+ * of set(B). `fail_limit` = the limit of the rule AT B (3 under the old
+ * rule): a member of the set whose frozen fail_streak is >= it is not in
+ * the eligible list and the selector skips it. @return 0 / -2. */
 static int st_assign_boundary(nodus_witness_t *w, uint64_t B,
                               const nodus_storage_set_t *set, uint32_t R,
+                              uint32_t fail_limit,
                               uint32_t n_pub, uint64_t *held_union,
                               uint64_t *n_new) {
     const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
@@ -2142,7 +2246,7 @@ static int st_assign_boundary(nodus_witness_t *w, uint64_t B,
             goto done;
     }
     for (uint32_t i = 0; i < set->count; i++)
-        if (set->fail_streak[i] < DNA_V2_STORAGE_FAIL_LIMIT)
+        if (set->fail_streak[i] < fail_limit)
             memcpy(elig[n_elig++], set->fps[i], 64);
 
     /* ── the diff against the basis, O(cap): both lists ascending ────── */
@@ -2265,7 +2369,7 @@ static int st_assign_boundary(nodus_witness_t *w, uint64_t B,
             size_t idx[ST_R_CAP];
             if (dna_v2_segment_holders_hrw(a_key,
                     (const uint8_t (*)[64])set->fps, set->fail_streak,
-                    set->count, R, idx, &nn) != 0)
+                    set->count, fail_limit, R, idx, &nn) != 0)
                 goto done;
             g_nodus_storage_work.scores_computed += n_elig;
             for (size_t i = 0; i < nn; i++) memcpy(nfp[i], set->fps[idx[i]], 64);
@@ -2370,12 +2474,23 @@ done:
 
 /* STEP 5 from generation 6: freeze storage_set(B) from the status index,
  * assign (§8.5), K9 grace from the assignment counts, write the set rows
- * and the members' v2_storage_member_epoch rows. @return 0 / -2. */
+ * and the members' v2_storage_member_epoch rows. `fail_limit` = the limit
+ * of the rule at B (header, nodus_witness_storage_rule_at). The old name
+ * is the same call with the old rule's limit. @return 0 / -2. */
 int nodus_witness_storage_freeze_gen6(nodus_witness_t *w, uint64_t B,
                                       uint32_t R, uint32_t set_cap,
                                       nodus_storage_boundary_t *out) {
+    return nodus_witness_storage_freeze_gen6_rule(
+               w, B, R, (uint32_t)DNA_V2_STORAGE_FAIL_LIMIT, set_cap, out);
+}
+
+int nodus_witness_storage_freeze_gen6_rule(nodus_witness_t *w, uint64_t B,
+                                           uint32_t R, uint32_t fail_limit,
+                                           uint32_t set_cap,
+                                           nodus_storage_boundary_t *out) {
     if (!w || !w->db || !out) return -2;
     if (B > ST_STORE_MAX) return -2;
+    if (fail_limit < 1u) return -2;
     const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
     dna_v2_storage_node_row_t *rows = NULL;
     size_t n = 0;
@@ -2399,7 +2514,8 @@ int nodus_witness_storage_freeze_gen6(nodus_witness_t *w, uint64_t B,
                                     set->count, set_cap,
                                     set->set_hash) != 0)
         goto done;
-    if (st_assign_boundary(w, B, set, R, out->n_published, hu, nn) != 0)
+    if (st_assign_boundary(w, B, set, R, fail_limit, out->n_published, hu,
+                           nn) != 0)
         goto done;
     for (uint32_t i = 0; i < set->count; i++) {      /* node_fp ASC */
         const uint64_t old = set->grace_until[i];
@@ -2534,9 +2650,13 @@ int nodus_witness_storage_gen6_transition(nodus_witness_t *w, uint64_t h) {
             uint8_t a_key[64];
             size_t idx[ST_R_CAP], nh = 0;
             if (dna_v2_segment_assign_key(segs[s].root, a_key) != 0 ||
+                /* the transition replays generation 5 -> 6: the OLD rule's
+                 * limit, always (param 28 cannot be in effect before B1;
+                 * a replaying node must compute what the chain computed) */
                 dna_v2_segment_holders_hrw(a_key,
                     (const uint8_t (*)[64])cur->fps, cur->fail_streak,
-                    cur->count, R0, idx, &nh) != 0)
+                    cur->count, (uint32_t)DNA_V2_STORAGE_FAIL_LIMIT, R0, idx,
+                    &nh) != 0)
                 goto done;
             for (size_t i = 0; i < nh; i++) {
                 uint8_t sc[64];
@@ -2662,9 +2782,14 @@ int nodus_witness_storage_boundary_apply(
         }
     }
     uint32_t copies = 0, set_cap = 0, bm_cap = 0;
+    /* the rule AT B decides who holds files at B (the freeze); the
+     * settlement below reads the rule AT H itself */
+    nodus_storage_rule_t rule_b;
+    (void)nodus_storage_rule_of(0, 0, &rule_b);              /* old rule  */
     if (gen6 && (nodus_witness_storage_copies_at(w, B, &copies) != 0 ||
                  nodus_witness_storage_limits_at(w, B, &set_cap, &bm_cap)
-                     != 0))
+                     != 0 ||
+                 nodus_witness_storage_rule_at(w, B, &rule_b) != 0))
         return -2;                      /* set_cap = 1024 from generation 6 */
     (void)bm_cap;
     out->active = 1;
@@ -2677,7 +2802,8 @@ int nodus_witness_storage_boundary_apply(
     if (nodus_witness_storage_prune(w, B, gen6) != 0 ||
         st_release(w, B, chain_id, gen6, out) != 0 ||
         st_publish(w, B, gen6, out) != 0 ||
-        (gen6 ? nodus_witness_storage_freeze_gen6(w, B, copies, set_cap, out)
+        (gen6 ? nodus_witness_storage_freeze_gen6_rule(
+                    w, B, copies, rule_b.fail_limit, set_cap, out)
               : st_freeze(w, B, out)) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "storage boundary maintenance failed at %llu",
                       (unsigned long long)B);

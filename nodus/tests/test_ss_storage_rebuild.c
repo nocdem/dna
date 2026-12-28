@@ -27,7 +27,10 @@
  *         and H in {S-E, S}.
  *  The history contains, singly then together: a member arrival (E7, E12),
  *  a departure (E8, E12), an eligibility change through fail_streak
- *  (E9 crossing out, E11 recovery, E13 crossing out) and a copy-count
+ *  (E9 crossing out, E11 recovery, E13 crossing out), a limit that differs
+ *  between the boundaries of one window (param 28: none, 24 at E12, out of
+ *  range at E13, 24 at E14, so the first boundary under the new rule stands at
+ *  S, S-E and S-2E in turn) and a copy-count
  *  change (E10 4 -> 6, E12 6 -> 5; E = DNAC_EPOCH_LENGTH). The final S
  *  (13E) has all four inside its last two epochs (S-E: arrival +
  *  departure + copy-count change; S: a crossing at an unchanged copy
@@ -287,10 +290,13 @@ static int freeze(uint64_t B, size_t R, unsigned n_new_seg) {
     nodus_storage_boundary_t out;
     memset(&out, 0, sizeof(out));
     out.n_published = n_new_seg;
+    nodus_storage_rule_t rl;          /* the node's reading of param 28 at B */
     if (sqlx(g_w, "BEGIN IMMEDIATE") != 0) return -1;
     if (nodus_witness_storage_prune(g_w, B, 1) != 0 ||
-        nodus_witness_storage_freeze_gen6(
-            g_w, B, (uint32_t)R, DNA_V2_STORAGE_SET_LIMIT_GEN6, &out) != 0) {
+        nodus_witness_storage_rule_at(g_w, B, &rl) != 0 ||
+        nodus_witness_storage_freeze_gen6_rule(
+            g_w, B, (uint32_t)R, rl.fail_limit,
+            DNA_V2_STORAGE_SET_LIMIT_GEN6, &out) != 0) {
         (void)sqlx(g_w, "ROLLBACK");
         return -1;
     }
@@ -308,6 +314,31 @@ static int64_t count1(nodus_witness_t *w, const char *sql, uint64_t a) {
 }
 
 /* the active member holding the most current rows, as a fixture index */
+/* rows of member i whose COL (from_h or to_h) is H; -1 on a fault */
+static int64_t rows_of(unsigned i, const char *col, uint64_t H) {
+    char sql[160];
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM v2_storage_assign WHERE "
+             "node_fp = ?1 AND %s = ?2", col);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(g_w->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_blob(st, 1, g_fp[i], 64, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)H);
+    int64_t n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : -1;
+    sqlite3_finalize(st);
+    return n;
+}
+/* rows of member i that are still open; -1 on a fault */
+static int64_t open_rows_of(unsigned i) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(g_w->db, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
+                           "node_fp = ?1 AND to_h IS NULL", -1, &st, NULL)
+        != SQLITE_OK)
+        return -1;
+    sqlite3_bind_blob(st, 1, g_fp[i], 64, SQLITE_STATIC);
+    int64_t n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : -1;
+    sqlite3_finalize(st);
+    return n;
+}
 static int top_holder(void) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(g_w->db,
@@ -809,6 +840,13 @@ int main(void) {
     snprintf(g_ctx, sizeof(g_ctx), "E12 arrival + departure + R 6->5");
     B += E_LEN;
     CHECK(reg_put(11, 1, 0) == 0, "M11 registers");
+    /* the fail limit differs at the three window boundaries (storage-
+     * offline rule, param 28): the old rule at 11E (no row), 24 from 12E
+     * (M9 at fail_streak 5 is placed), the old rule again from 13E (a row
+     * of 73 is out of range: M9 is out). A rebuild that read one limit for
+     * the whole window computes another assignment at one of them. */
+    CHECK(reg_put(9, 1, 5) == 0, "M9 at fail_streak 5");
+    CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 24, B, 5) == 0, "param 28 = 24");
     int d2 = top_holder();
     CHECK(d2 >= 0 && d2 != d1 && reg_put((unsigned)d2, 2, 0) == 0,
           "departure");
@@ -831,6 +869,8 @@ int main(void) {
     B += E_LEN;
     int c3 = top_holder();
     CHECK(c3 >= 0 && reg_put((unsigned)c3, 1, 3) == 0, "crossing");
+    CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 73, B, 6) == 0,
+          "param 28 = 73 (out of range: the old rule)");
     CHECK(freeze(B, 5, 1) == 0, "freeze");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
                  "to_h = ?1", B) > 0, "crossing: rows ended (guard)");
@@ -838,6 +878,27 @@ int main(void) {
                  "from_h = ?1", B) > 0, "crossing: replacement rows (guard)");
     CHECK(compare_at(B, 1) == 0, "compare at 13E (all four events inside "
           "the last two epochs) with the positive controls");
+
+    /* 14E: the third place of the first boundary under the new rule in the
+     * restored window, S - 2E (12E; it was S at 12E and S - E at 13E). The
+     * limit is 24 at 12E, the old rule at 13E, 24 again from 14E: M9 comes
+     * back, so a rebuild with one limit for the window differs here too.
+     * Both sides of the limit in one boundary: M9 at 23 = L - 1 is placed,
+     * the member holding the most rows, at 24 = L, is skipped. */
+    snprintf(g_ctx, sizeof(g_ctx), "E14 new rule at S - 2E and at S");
+    B += E_LEN;
+    CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 24, B, 7) == 0,
+          "param 28 = 24 again");
+    int c4 = top_holder();
+    CHECK(c4 >= 0 && c4 != 9 && reg_put((unsigned)c4, 1, 24) == 0 &&
+          reg_put(9, 1, 23) == 0, "counters 24 and 23 at the limit 24");
+    CHECK(freeze(B, 5, 1) == 0, "freeze");
+    CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
+                 "from_h = ?1", B) > 0, "M9 is placed again: rows (guard)");
+    CHECK(rows_of(9, "from_h", B) > 0, "counter 23 < 24: M9 got rows (guard)");
+    CHECK(rows_of((unsigned)c4, "to_h", B) > 0 && open_rows_of((unsigned)c4) == 0,
+          "counter 24 >= 24: every row of that member ended (guard)");
+    CHECK(compare_at(B, 0) == 0, "compare at 14E");
 
     sqlite3_close(g_w->db);
     free(g_w);

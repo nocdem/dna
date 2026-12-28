@@ -186,23 +186,27 @@ int main(void) {
         CHECK(rc1 == 0);
         CHECK(strstr(buf, "UPDATE REQUIRED") == NULL);
 
-        /* unknown rows: 28 twice (two effective heights — ONE distinct id;
-         * 28 is the first id above DNAC_CFG_PARAM_MAX_ID, 27) and 40 (23
+        /* unknown rows: 29 twice (two effective heights — ONE distinct id;
+         * 29 is the first id above DNAC_CFG_PARAM_MAX_ID, 28) and 40 (23
          * is the ML-DSA-87 precompile vote, 24 and 25 are the HF-9 votes,
-         * 26 is the HF-10 vote, 27 the HF-11 vote, all known ids) */
-        CHECK(DNAC_CFG_PARAM_MAX_ID == 27);
-        insert_row(w, 28, 7, 500);
-        insert_row(w, 28, 8, 900);
+         * 26 is the HF-10 vote, 27 the HF-11 vote, 28 the storage-offline
+         * setting, all known ids). A committed row of the KNOWN id 28 is
+         * not unknown: it is counted by nobody here (checked below). */
+        CHECK(DNAC_CFG_PARAM_MAX_ID == 28);
+        insert_row(w, 28, 24, 400);
+        insert_row(w, 29, 7, 500);
+        insert_row(w, 29, 8, 900);
         insert_row(w, 40, 1, 600);
         cap_begin(&c);
         int rc2 = nodus_chain_config_scan_unknown_params(w);
         cap_end(&c, buf, sizeof(buf));
         CHECK(rc2 == 2);
         snprintf(needle, sizeof(needle),
-                 "UPDATE REQUIRED: a chain_config proposal names param 28, "
+                 "UPDATE REQUIRED: a chain_config proposal names param 29, "
                  "which this build (nodus %s) does not know",
                  NODUS_VERSION_STRING);
         CHECK(count_occurrences(buf, needle) == 1);
+        CHECK(strstr(buf, "names param 28,") == NULL);   /* 28 is known */
         snprintf(needle, sizeof(needle),
                  "UPDATE REQUIRED: a chain_config proposal names param 40, "
                  "which this build (nodus %s) does not know",
@@ -227,7 +231,7 @@ int main(void) {
                     "SELECT COUNT(*) FROM chain_config_history", -1, &st,
                     NULL) == SQLITE_OK);
             CHECK(sqlite3_step(st) == SQLITE_ROW);
-            CHECK(sqlite3_column_int(st, 0) == 7);
+            CHECK(sqlite3_column_int(st, 0) == 8);
             sqlite3_finalize(st);
         }
 
@@ -252,26 +256,40 @@ int main(void) {
     {
         cap_t c;
 
-        /* id 29: unknown (above DNAC_CFG_PARAM_MAX_ID, 27), never warned
+        /* id 30: unknown (above DNAC_CFG_PARAM_MAX_ID, 28), never warned
          * in this process yet */
         cap_begin(&c);
-        int r1 = nodus_chain_config_scalar_rules(29, 1, 10, 2000, 1500, 1);
-        int r2 = nodus_chain_config_scalar_rules(29, 1, 10, 2000, 1500, 1);
+        int r1 = nodus_chain_config_scalar_rules(30, 1, 10, 2000, 1500, 1);
+        int r2 = nodus_chain_config_scalar_rules(30, 1, 10, 2000, 1500, 1);
         cap_end(&c, buf, sizeof(buf));
         CHECK(r1 == -1);
         CHECK(r2 == -1);
         snprintf(needle, sizeof(needle),
-                 "UPDATE REQUIRED: a chain_config proposal names param 29, "
+                 "UPDATE REQUIRED: a chain_config proposal names param 30, "
                  "which this build (nodus %s) does not know",
                  NODUS_VERSION_STRING);
         CHECK(count_occurrences(buf, needle) == 1);
 
-        /* id 28: already printed by the scan above — same process, so
+        /* id 29: already printed by the scan above — same process, so
          * silent here; the verdict is still -1 */
         cap_begin(&c);
-        int r3 = nodus_chain_config_scalar_rules(28, 1, 10, 2000, 1500, 1);
+        int r3 = nodus_chain_config_scalar_rules(29, 1, 10, 2000, 1500, 1);
         cap_end(&c, buf, sizeof(buf));
         CHECK(r3 == -1);
+        CHECK(strstr(buf, "UPDATE REQUIRED") == NULL);
+
+        /* id 28, the storage-offline setting, is KNOWN: its value range
+         * [3, 72] is a scalar rule (reached only for an id judged as
+         * defined), and neither verdict warns */
+        cap_begin(&c);
+        int s3 = nodus_chain_config_scalar_rules(28, 3, 10, 2000, 1500, 1);
+        int s24 = nodus_chain_config_scalar_rules(28, 24, 10, 2000, 1500, 1);
+        int s72 = nodus_chain_config_scalar_rules(28, 72, 10, 2000, 1500, 1);
+        int s2 = nodus_chain_config_scalar_rules(28, 2, 10, 2000, 1500, 1);
+        int s73 = nodus_chain_config_scalar_rules(28, 73, 10, 2000, 1500, 1);
+        cap_end(&c, buf, sizeof(buf));
+        CHECK(s3 == 0 && s24 == 0 && s72 == 0);
+        CHECK(s2 == -1 && s73 == -1);
         CHECK(strstr(buf, "UPDATE REQUIRED") == NULL);
 
         /* refused ids this build KNOWS: id 0, retired 1 / 16, not-read 2,

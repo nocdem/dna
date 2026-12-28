@@ -32,10 +32,39 @@
  *     buffer of 3 answers -1 and says 5000 in *n_out (the contract of the
  *     two-call sizing). The fixture asserts n > 4096 itself: a fixture that
  *     yields fewer fails and does not pass falsely.
+ *  D. Storage-offline rule, package 4 (the presence question): over the
+ *     database of C plus a set(6E) of two members (counters 0 and 30, the
+ *     second with no assignment rows): nodus_witness_storage_epoch_rule is
+ *     the OLD rule at 6E while generation 6 is in force but NO row of 28
+ *     exists (no presence question for any counter: nothing changes), the OLD
+ *     rule at 5E although a row of 28 is in effect there (generation 6
+ *     starts at 6E), L = 24 and the new rule at 6E, the old rule for a voted
+ *     2 and 73 and the new rule at L = 3 for a voted 3; the member with no
+ *     files has an EMPTY hold list read without a fault
+ *     (nodus_witness_stprobe_eligible_alloc, the list the serving side
+ *     answers over) and nodus_storage_presence_question says PRESENCE for it
+ *     at its frozen counter 30 and at 24 but not at 23, and never under the
+ *     old rule; the member of C, which has a hold list, is never a presence
+ *     question whatever its counter. The composition of these three calls
+ *     is epoch_open of the reporter (it needs the node's identity and a
+ *     validator snapshot, so the harness runs it; this unit runs each part
+ *     on real rows).
+ *  E. The reporter's own judgment of one answer, by kind, through
+ *     nodus_witness_stprobe_test_judge (the answer goes through
+ *     nodus_witness_stprobe_on_msg, the entry a live answer takes, then the
+ *     dial evidence is closed and the bit made by report_bits): a FILES
+ *     question answered with code 9 is bit 0 (a member that holds files
+ *     cannot buy a bit); a PRESENCE question answered with code 9 in time
+ *     from the registered key is bit 1; from another key, with another
+ *     code, late, or to another request it is bit 0; with the closed-port
+ *     rule on (`required`) it is bit 0 without the validator's own dial in
+ *     the epoch, bit 1 with it and bit 0 again when the member's record
+ *     changed after the dial; a FILES question stays bit 0 with the dial.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
- *  E = 720 and 15 for A and B (pure); C runs at the build's
- *  DNAC_EPOCH_LENGTH (sets at 3E, 4E, 5E; the query boundary is 5E).
+ *  E = 720 and 15 for A and B (pure); C and D run at the build's
+ *  DNAC_EPOCH_LENGTH (sets at 3E, 4E, 5E and 6E; the query boundary is 5E;
+ *  rows of settings 24 and 28 at 5E..9E).
  *  register_witness_test (NODUS_WITNESS_INTERNAL_API); no environment.
  *
  * ── LEFT BEHIND ─────────────────────────────────────────────────────────
@@ -49,6 +78,12 @@
  *  nodus_stprobe_probe_due (change it to `tip >= H` and A fails at tip H).
  *  The one line that fails C: the cap in nodus_witness_stprobe_eligible_alloc
  *  (a fixed buffer of 4096 fails at n = 5000).
+ *  D: an empty hold list also comes from a member that is not in the set;
+ *  the test reads set(6E) back and requires both members and both counters
+ *  before it asks, and requires the member of C to have a list of more than
+ *  4096 segments in the same database. The rule is read at the heights where
+ *  rows start, one block earlier is not read (the node-side reader at B - 1
+ *  is test_storage_hrw's).
  */
 
 #include "witness/nodus_witness.h"
@@ -114,6 +149,26 @@ static int sqlx(const char *sql) {
         return -1;
     }
     return 0;
+}
+
+/* a chain_config_history row (the shape the node's own reader reads) */
+static int cc_row(unsigned param, uint64_t value, uint64_t effective,
+                  uint64_t nonce) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(g_w->db,
+            "INSERT INTO chain_config_history (param_id, new_value, "
+            "effective_block, commit_block, tx_hash, proposal_nonce, "
+            "created_at_unix) VALUES (?1, ?2, ?3, 0, zeroblob(64), ?4, 0)",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)param);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)value);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)effective);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)nonce);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    g_w->chain_config_cache_warm = false;
+    return rc == SQLITE_DONE ? 0 : -1;
 }
 
 /* ── A and B: the pure predicate and the slot arithmetic ────────────── */
@@ -308,6 +363,234 @@ int main(void) {
         ks = (uint64_t *)1;
         CHECK(nodus_witness_sthold_must_hold_alloc(g_w, 9 * E, fp, &ks, &n) == 1 &&
               ks == NULL && n == 0, "no storage set: 1 and an empty answer");
+    }
+
+    /* ── D: what the reporter reads to decide the presence question ──────
+     * Package 4 of the storage-offline rule. Over the real database of C
+     * (sets 3E..5E, one member, 5000 segments) a set(6E) with two members:
+     * `fp` (counter 0) and `fz` (counter 30, no assignment rows, so an
+     * empty hold list at 6E). The reporter's decision when it opens epoch
+     * H is the composition of three calls, each run here on the real rows:
+     * nodus_witness_storage_epoch_rule (the rule at H, generation-gated),
+     * nodus_witness_stprobe_eligible_alloc (the hold list, the very
+     * function the serving side's answer uses) and the pure
+     * nodus_storage_presence_question with the counter FROZEN in set(H).
+     * The composition itself sits in epoch_open (it needs an identity and
+     * a validator snapshot): the harness runs it, not this unit. */
+    snprintf(g_ctx, sizeof(g_ctx), "D presence question");
+    {
+        const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+        static uint8_t pk[DNAC_PUBKEY_SIZE];
+        uint8_t fps[2][64];
+        nodus_storage_rule_t r5, r6;
+        nodus_storage_set_t *set = calloc(1, sizeof(*set));
+        CHECK(set != NULL, "alloc");
+        for (size_t j = 0; j < sizeof(pk); j++) pk[j] = (uint8_t)(j * 5u + 3u);
+        CHECK(qgp_sha3_512(pk, sizeof(pk), fps[0]) == 0, "fp");
+        for (size_t j = 0; j < sizeof(pk); j++) pk[j] = (uint8_t)(j * 7u + 11u);
+        CHECK(qgp_sha3_512(pk, sizeof(pk), fps[1]) == 0, "fz");
+        const uint8_t *fp = fps[0], *fz = fps[1];
+        {   /* set(6E) = {fp, fz}, rows in ascending fingerprint order */
+            const int fp_first = memcmp(fps[0], fps[1], 64) < 0;
+            uint8_t sorted[2][64];
+            uint8_t sh[64];
+            sqlite3_stmt *st = NULL;
+            if (fp_first) {
+                memcpy(sorted[0], fps[0], 64);
+                memcpy(sorted[1], fps[1], 64);
+            } else {
+                memcpy(sorted[0], fps[1], 64);
+                memcpy(sorted[1], fps[0], 64);
+            }
+            CHECK(dna_v2_storage_set_hash(6 * E, (const uint8_t (*)[64])sorted,
+                                          2, sh) == 0, "set hash");
+            CHECK(sqlite3_prepare_v2(g_w->db, "INSERT INTO v2_storage_sets "
+                  "(epoch_start, set_hash, member_count) VALUES (?1, ?2, 2)",
+                  -1, &st, NULL) == SQLITE_OK, "prepare");
+            sqlite3_bind_int64(st, 1, (sqlite3_int64)(6 * E));
+            sqlite3_bind_blob(st, 2, sh, 64, SQLITE_STATIC);
+            CHECK(sqlite3_step(st) == SQLITE_DONE, "set row");
+            sqlite3_finalize(st);
+            for (int m = 0; m < 2; m++) {
+                const int is_fz = memcmp(sorted[m], fz, 64) == 0;
+                CHECK(sqlite3_prepare_v2(g_w->db, "INSERT INTO "
+                      "v2_storage_set_members (epoch_start, node_fp, "
+                      "fail_streak, grace_until) VALUES (?1, ?2, ?3, 0)", -1,
+                      &st, NULL) == SQLITE_OK, "prepare");
+                sqlite3_bind_int64(st, 1, (sqlite3_int64)(6 * E));
+                sqlite3_bind_blob(st, 2, sorted[m], 64, SQLITE_STATIC);
+                sqlite3_bind_int(st, 3, is_fz ? 30 : 0);
+                CHECK(sqlite3_step(st) == SQLITE_DONE, "member row");
+                sqlite3_finalize(st);
+            }
+        }
+        /* a chain WITHOUT a row of setting 28, generation 6 in force: the
+         * old rule, no presence question for any counter (nothing changes) */
+        {
+            nodus_storage_rule_t r0;
+            CHECK(cc_row(DNAC_CFG_RULESET_GEN_TRIE, 1, 6 * E, 11) == 0 &&
+                  nodus_witness_storage_epoch_rule(g_w, 6 * E, &r0) == 0 &&
+                  r0.fail_limit == 3 && r0.paid_in_grace == 0 &&
+                  nodus_storage_presence_question(&r0, 30, 0) == 0 &&
+                  nodus_storage_presence_question(&r0, 3, 0) == 0,
+                  "D0: generation 6 with NO row of 28: the old rule and no "
+                  "presence question");
+        }
+        /* param 28 = 24 in effect from 5E, but generation 6 (param 24) only
+         * from 6E: the epoch 5E still follows the old rule */
+        CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 24, 5 * E, 10) == 0,
+              "param 28 = 24 from 5E");
+        CHECK(nodus_witness_storage_epoch_rule(g_w, 5 * E, &r5) == 0 &&
+              r5.fail_limit == 3 && r5.paid_in_grace == 0,
+              "D1: a row of 28 below generation 6 is the old rule");
+        CHECK(nodus_witness_storage_epoch_rule(g_w, 6 * E, &r6) == 0 &&
+              r6.fail_limit == 24 && r6.paid_in_grace == 1,
+              "D2: generation 6 and the row: L = 24, the new rule");
+
+        CHECK(nodus_witness_storage_set_get(g_w, 6 * E, set) == 0 &&
+              set->count == 2, "set(6E) reads back with two members");
+        uint32_t cnt_fp = UINT32_MAX, cnt_fz = UINT32_MAX;
+        for (uint32_t i = 0; i < set->count; i++) {
+            if (memcmp(set->fps[i], fp, 64) == 0) cnt_fp = set->fail_streak[i];
+            if (memcmp(set->fps[i], fz, 64) == 0) cnt_fz = set->fail_streak[i];
+        }
+        CHECK(cnt_fp == 0 && cnt_fz == 30, "the frozen counters are 0 and 30");
+
+        uint64_t *ks = (uint64_t *)1;
+        size_t n = 99;
+        CHECK(nodus_witness_stprobe_eligible_alloc(g_w, 6 * E, fz, &ks, &n) ==
+              0 && n == 0 && ks == NULL,
+              "D3: fz holds nothing at 6E: an empty hold list, read without "
+              "a fault");
+        CHECK(nodus_storage_presence_question(&r6, cnt_fz, n) == 1,
+              "D3: counter 30 >= 24, empty list, new rule: PRESENCE");
+        CHECK(nodus_storage_presence_question(&r6, 23, n) == 0 &&
+              nodus_storage_presence_question(&r6, 24, n) == 1,
+              "D3: the frozen counter 23 is not asked, 24 is");
+        CHECK(nodus_storage_presence_question(&r5, cnt_fz, n) == 0,
+              "D3: the same member under the old rule (epoch 5E): no "
+              "question at all");
+        ks = NULL;
+        n = 0;
+        CHECK(nodus_witness_stprobe_eligible_alloc(g_w, 5 * E, fp, &ks, &n) ==
+              0 && n > 4096 && ks != NULL,
+              "D4: a member with a hold list (the one of C) has a list");
+        CHECK(nodus_storage_presence_question(&r5, 30, n) == 0 &&
+              nodus_storage_presence_question(&r6, 30, n) == 0,
+              "D4: a member WITH a hold list is a files question, never "
+              "presence, whatever its counter");
+        free(ks);
+
+        /* values outside [3, 72] leave the new rule; a row of 3 is the new
+         * rule at L = 3 */
+        CHECK(cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 2, 7 * E, 12) == 0 &&
+              cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 3, 8 * E, 13) == 0 &&
+              cc_row(DNAC_CFG_STORAGE_FAIL_LIMIT, 73, 9 * E, 14) == 0,
+              "rows 2 (7E), 3 (8E), 73 (9E)");
+        nodus_storage_rule_t r7, r8, r9;
+        CHECK(nodus_witness_storage_epoch_rule(g_w, 7 * E, &r7) == 0 &&
+              r7.fail_limit == 3 && r7.paid_in_grace == 0,
+              "D5: a voted 2 is the old rule");
+        CHECK(nodus_witness_storage_epoch_rule(g_w, 8 * E, &r8) == 0 &&
+              r8.fail_limit == 3 && r8.paid_in_grace == 1,
+              "D5: a voted 3 is the NEW rule at L = 3");
+        CHECK(nodus_witness_storage_epoch_rule(g_w, 9 * E, &r9) == 0 &&
+              r9.fail_limit == 3 && r9.paid_in_grace == 0,
+              "D5: a voted 73 is the old rule");
+        CHECK(nodus_storage_presence_question(&r7, 30, 0) == 0 &&
+              nodus_storage_presence_question(&r8, 3, 0) == 1 &&
+              nodus_storage_presence_question(&r8, 2, 0) == 0 &&
+              nodus_storage_presence_question(&r9, 30, 0) == 0,
+              "D5: presence follows the rule: none under 2 and 73, at "
+              "counter >= 3 under the row of 3");
+        free(set);
+    }
+
+    /* ── E: the reporter's own judgment of an answer, by kind ─────────────
+     * Package 4. nodus_witness_stprobe_test_judge puts one target of a kind
+     * in "request sent" and hands the answer to nodus_witness_stprobe_on_msg
+     * (the entry a live answer takes: key and rq match, deadline,
+     * nodus_stprobe_answer_bit), then closes the dial evidence and makes the
+     * bit with report_bits, `required` standing for NODUS_STPAY_REQUIRED
+     * (the closed-port rule). */
+    snprintf(g_ctx, sizeof(g_ctx), "E judgment");
+    {
+        const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+        const uint64_t H = 7 * E;
+        static uint8_t pk[DNAC_PUBKEY_SIZE];
+        uint8_t ta[64], tb[64], other[64], rq[64], rq2[64];
+        uint8_t nine[NODUS_STPROBE_REFUSAL_LEN], ten[NODUS_STPROBE_REFUSAL_LEN];
+        uint8_t nine_rq2[NODUS_STPROBE_REFUSAL_LEN];
+        for (size_t j = 0; j < sizeof(pk); j++) pk[j] = (uint8_t)(j * 3u + 1u);
+        CHECK(qgp_sha3_512(pk, sizeof(pk), ta) == 0, "target A");
+        for (size_t j = 0; j < sizeof(pk); j++) pk[j] = (uint8_t)(j * 9u + 5u);
+        CHECK(qgp_sha3_512(pk, sizeof(pk), tb) == 0, "target B");
+        for (size_t j = 0; j < sizeof(pk); j++) pk[j] = (uint8_t)(j * 11u + 7u);
+        CHECK(qgp_sha3_512(pk, sizeof(pk), other) == 0, "another key");
+        for (size_t j = 0; j < 64; j++) {
+            rq[j] = (uint8_t)(0x21 + j);
+            rq2[j] = (uint8_t)(0x91 + j);
+        }
+        CHECK(nodus_stprobe_ans_refusal(rq, NODUS_STPROBE_REF_NO_BLOCKS,
+                                        nine) == 0 &&
+              nodus_stprobe_ans_refusal(rq, NODUS_STPROBE_REF_NOT_HELD,
+                                        ten) == 0 &&
+              nodus_stprobe_ans_refusal(rq2, NODUS_STPROBE_REF_NO_BLOCKS,
+                                        nine_rq2) == 0, "answers");
+        bool bit = true;
+#define JUDGE(kind, tfp, sender, ans, budget, seq, req, want, what)          \
+        do {                                                                   \
+            bit = !(want);                                                     \
+            CHECK(nodus_witness_stprobe_test_judge(g_w, H, (kind), (tfp),      \
+                      (sender), rq, (ans), NODUS_STPROBE_REFUSAL_LEN,          \
+                      (budget), (seq), (req), &bit) == 0 && bit == (want),     \
+                  what);                                                       \
+        } while (0)
+
+        /* without the closed-port rule: the probe alone decides */
+        JUDGE(NODUS_STPROBE_Q_FILES, ta, ta, nine, 10000, 0, false, false,
+              "E1: a FILES question (the member holds files) answered with "
+              "code 9: bit 0");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, ta, nine, 10000, 0, false, true,
+              "E2: a PRESENCE question answered with code 9 in time from the "
+              "registered key: bit 1");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, other, nine, 10000, 0, false,
+              false, "E3: code 9 from ANOTHER key: bit 0");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, ta, ten, 10000, 0, false, false,
+              "E4: a PRESENCE question answered with another code: bit 0");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, ta, nine, -1000, 0, false, false,
+              "E5: code 9 past the deadline: bit 0");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, ta, nine_rq2, 10000, 0, false,
+              false, "E6: code 9 answering another request: bit 0");
+        /* the closed-port rule switched on: a positive bit needs the
+         * validator's own acknowledged dial in the same epoch, for this bit
+         * as for every other */
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, ta, ta, nine, 10000, 0, true, false,
+              "E7: PRESENCE + code 9, dial required, no dial: bit 0");
+        {
+            static const uint8_t ip[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                            0xff, 0xff, 10, 0, 0, 7 };
+            char peer[65];                  /* hex of fp[0..31] + NUL */
+            static const char hexd[] = "0123456789abcdef";
+            for (int i = 0; i < 32; i++) {
+                peer[2 * i] = hexd[tb[i] >> 4];
+                peer[2 * i + 1] = hexd[tb[i] & 0x0F];
+            }
+            peer[64] = '\0';
+            nodus_witness_stprobe_on_member_check(g_w, peer, 0, true, H + 1,
+                                                  H + 2, 7, ip, 4004);
+        }
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, tb, tb, nine, 10000, 7, true, true,
+              "E8: PRESENCE + code 9, dial required, dialed in the epoch: "
+              "bit 1");
+        JUDGE(NODUS_STPROBE_Q_PRESENCE, tb, tb, nine, 10000, 8, true, false,
+              "E9: the same, but the member's record changed after the "
+              "dial: bit 0");
+        JUDGE(NODUS_STPROBE_Q_FILES, tb, tb, nine, 10000, 7, true, false,
+              "E10: a FILES question answered with code 9 stays bit 0 even "
+              "with a dial");
+#undef JUDGE
+        nodus_witness_stprobe_free(g_w);
     }
 
     sqlite3_close(g_w->db);

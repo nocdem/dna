@@ -685,6 +685,10 @@ nodus_retain_why_t nls_next_delete(nls_t *hub, const nls_ctx_t *c,
     in.refresh_verified = refresh_verified_this_run;
     in.height_unchanged = nls_files_allowed(hub, c);   /* read NOW */
     in.assigned = sa->assigned;
+    /* who holds files at the boundary follows the storage rule at that
+     * boundary (plan §1.2): the limit of rule_h, the value of chain setting
+     * 28, or 3 under the old rule. Never a constant here. */
+    in.own_fail_limit = sa->rule_h.fail_limit;
     if (sa->have_set_h) {
         const nodus_sa_set_t *s = &sa->set_h;
         for (size_t i = 0; i < s->n; i++)

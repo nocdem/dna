@@ -218,10 +218,15 @@ typedef enum {
     NLCMD_P_TRUST_RENEWED       /* run: a new starting block was taken       */
 } nlcmd_prog_t;
 
+/** The room a state sentence needs (the longest, the new storage rule's
+ *  "Skipped", is 263 bytes with its end): the buffers that hold one use this. */
+#define NLCMD_SENTENCE_MAX 320
+
 typedef struct {
     nlcmd_prog_t what;
     uint64_t     a, b;
-    char         text[256];     /* a plain English line for P_STATE / ADDRESS */
+    char         text[NLCMD_SENTENCE_MAX];   /* a plain English line for
+                                              * P_STATE / ADDRESS            */
 } nlcmd_event_t;
 
 /** Called from the thread that works (see the table above). During
@@ -280,15 +285,27 @@ typedef struct {
     uint32_t  files_last;       /* the last number of files the chain gave this
                                  * node (files_assigned while it was not 0),
                                  * kept over runs; files_assigned falls to 0
-                                 * when a node failed three epochs in a row    */
+                                 * when a node failed the limit's number of
+                                 * epochs in a row (3 under the old rule)       */
     uint64_t  grace_until;      /* the block height the chain gives as the end
                                  * of this node's grace (its own verified row
                                  * of set(H), K9), 0 = none or not known: pay
                                  * starts when the chain passes it            */
-    uint32_t  grace_fails;      /* failed epochs in a row from before that grace
-                                 * (nlcmd_grace_fails): the chain leaves its
-                                 * counter alone in grace, so the first failed
-                                 * epoch after it is number grace_fails + 1    */
+    uint32_t  grace_fails;      /* nlcmd_grace_fails of the same row: the counter
+                                 * the chain carries OUT of that grace (under the
+                                 * old rule the failed epochs in a row from
+                                 * before it; under the new rule the counter at
+                                 * its end, see nlcmd_grace_fails)             */
+    uint32_t  fail_limit;       /* the limit of the storage rule at the boundary
+                                 * of the node's set(H): chain setting 28. Read
+                                 * with rule_new; 0 = not known (an older status
+                                 * file, no frozen set yet): the old limit      */
+    int       rule_new;         /* 1 = a row of setting 28 with a value in 3..72
+                                 * is in effect at that boundary (the NEW rule:
+                                 * pay in grace, counting in grace, a skipped node
+                                 * waits to be seen); 0 = the OLD rule, or not
+                                 * known: today's sentences word for word. Not
+                                 * "fail_limit == 3": a row of 3 is the new rule  */
     char      address[64];      /* "ip:port" the others saw, "" = none       */
     uint32_t  files_held, files_assigned;
     uint64_t  downloading;      /* segment number, 0 = none                  */
@@ -325,14 +342,61 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
  *  when it is not 0, else as before. */
 void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last);
 
-/** The failed epochs in a row a node carries over from before its grace, from its
- *  row of set(`H`): `fail_streak`, `grace_until`; `E` the epoch length. The row of
- *  set(H) counts the epochs up to H - 2E (settled at their start + 2E), so epochs
- *  from the end of the grace on are taken off again; while H is below the end the
- *  epoch before the grace may still be missing and is counted as failed. 0
- *  without a grace. */
+/** 1 iff the state carries the new rule (rule_new with a limit in 3..72). A
+ *  header function: the window's words (nodus_storage_view.c, pure) read it
+ *  without linking this file. */
+static inline int nlcmd_rule_new_of(const nlcmd_state_t *s)
+{
+    return s != NULL && s->rule_new != 0 &&
+           s->fail_limit >= NODUS_STORAGE_RULE_LIMIT_MIN &&
+           s->fail_limit <= NODUS_STORAGE_RULE_LIMIT_MAX;
+}
+/** The limit a state carries: its fail_limit under the new rule, else the old
+ *  rule's (NODUS_STORAGE_RULE_OLD_LIMIT). The one reading of the two fields. */
+static inline uint32_t nlcmd_limit_of(const nlcmd_state_t *s)
+{
+    return nlcmd_rule_new_of(s) ? s->fail_limit : NODUS_STORAGE_RULE_OLD_LIMIT;
+}
+
+/** The counter a node carries OUT of its grace, from its row of set(`H`):
+ *  `fail_streak`, `grace_until`; `E` the epoch length; `rule_new` 1 under the
+ *  new storage rule (setting 28 in effect at H), 0 under the old. 0 without a
+ *  grace. The row of set(H) counts the epochs that START at or before H - 2E
+ *  (settled at their start + 2E).
+ *
+ *  WHAT THE NUMBER MEANS. The window (nodus_storage_view.c) takes it as: the
+ *  failed epochs in a row the chain has counted when the grace ends, so that
+ *  the run began `result` epochs before the end of the grace.
+ *  - OLD rule: the chain leaves the counter alone in grace, so these are the
+ *    failed epochs from before the grace, and the first failed epoch after it
+ *    is number result + 1. Epochs counted AFTER the grace are taken off again
+ *    (after = the settled epochs that start at or after grace_until); while H
+ *    is below the end the epoch before the grace may still be missing and is
+ *    counted as failed (+1). This branch is the old function unchanged.
+ *  - NEW rule (build conditions §2): a counter of 0 stays 0 in grace; a
+ *    counter above 0 goes on, one per failed epoch. So the counter AT THE END
+ *    of the grace is the row's counter plus the epochs of the grace that are
+ *    not settled in the row yet, if all of them failed (the same assumption
+ *    the old branch makes for its +1: the answer must never promise more time
+ *    than there is):
+ *      row = c at H, the epochs that start in [H - E, g) are unsettled (g =
+ *      grace_until); u of them lie inside the grace:
+ *        H <  g:        u = ceil((g - H) / E) + 1
+ *        g <= H < g+E:  u = 1   (the epoch that starts at H - E)
+ *        H >= g + E:    u = 0
+ *      c_end = c - after + u   when c - after > 0, and 0 when c - after == 0
+ *      (the counter was 0 when the grace ended and stays 0 through it);
+ *      before the grace is over (H < g) there is nothing counted after it
+ *      (after = 0) and c_end = c + u when c > 0, 0 when c == 0.
+ *    A counter of 0 in grace stays 0 EVEN IF the epoch just before the grace
+ *    (not settled in a row taken at the very first boundary of the grace)
+ *    failed: then the chain counts one more from its next row on; this
+ *    function only knows the row it is given, and the window uses its result
+ *    only after the grace is over, when that epoch is settled.
+ *    The result is NOT capped at the chain's highest value (limit + 11): at or
+ *    above the limit the node is skipped and no time is left either way. */
 uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
-                           uint64_t grace_until);
+                           uint64_t grace_until, int rule_new);
 
 /* ── the chain's pace (decision 2026-12-25) ──────────────────────────── */
 

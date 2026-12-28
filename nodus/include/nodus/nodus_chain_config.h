@@ -395,6 +395,22 @@ typedef struct {
                                    * CHAIN_CONFIG exec from
                                    * ctx.ruleset_gen_gov_voted (engine
                                    * env_ruleset_gen_gov_voted)           */
+    uint8_t  storage_limit_defined; /* storage-offline rule (plan docs/
+                                   * plans/approved/2026-12-25-storage-
+                                   * offline.md §5.6): setting 28 is
+                                   * DEFINED at the height of the block
+                                   * that is judged — a committed row of
+                                   * 28 with a value in [3, 72] has
+                                   * effective_block <= that height
+                                   * (nodus_chain_config_storage_limit_
+                                   * defined). Filled ONLY on the
+                                   * GOV_PROPOSE path (exec_one_env →
+                                   * ctx.storage_limit_defined) and read
+                                   * only by param 28's case below; the
+                                   * committee-approved CHAIN_CONFIG path
+                                   * (0x71 responder, CHAIN_CONFIG exec)
+                                   * leaves it 0, so it refuses 28 at
+                                   * every height                         */
     uint32_t judging_generation;  /* the SYSTEM runtime judging the vote
                                    * (0 = synthetic / unresolved)         */
     /* red-team 1 F5: the chain's FIRST block height, derived from the
@@ -487,6 +503,11 @@ typedef struct {
  *     !`hf2_active`, (c) `judging_generation` is not NODUS_RT_GEN_GOV_BASE
  *     (exactly 7), (d) effective == 0 or effective - 1 is an epoch
  *     boundary, or (e) effective itself is an epoch boundary;
+ *   - param 28 STORAGE_FAIL_LIMIT (storage-offline rule, plan §5.6):
+ *     refused unless `storage_limit_defined` — a fact only the GOV_PROPOSE
+ *     path fills. No other fact is read; the range [3, 72] is a scalar
+ *     rule. The committee-approved path never fills it, so it refuses 28
+ *     below generation 8 (where its transition gate is off) as well;
  *   - param 25 STORAGE_COPIES (HF-9, plan §7.1): refused unless
  *     `judging_generation` >= NODUS_RT_GEN_TRIE (6). No single-use rule,
  *     no other fact read; the range [4, 16] is a scalar rule.
@@ -541,15 +562,62 @@ int nodus_cc_id_agnostic_rules(uint64_t effective_block_height);
 /**
  * Is `param_id` DEFINED by rule-set `generation`? 1 when generation >= 8,
  * the id is not retired (1, 2, 3, 16) and param_id <= the generation's
- * highest id (dnac_cfg_gen_highest_id: 8 -> 27); else 0. Pure.
+ * highest id (dnac_cfg_gen_highest_id: 8 -> 27); else 0. Pure. Id 28
+ * (STORAGE_FAIL_LIMIT) is KNOWN to this build (DNAC_CFG_PARAM_MAX_ID) but
+ * NOT defined by generation 8, so this answers 0 for it: its first vote is
+ * judged as an undefined id (id-agnostic rule, single use, wait 17280, the
+ * value not looked at, chain-rule class) by every build, old or new.
  */
 int nodus_cc_id_defined(uint8_t param_id, uint32_t generation);
+
+/**
+ * Storage-offline rule, plan docs/plans/approved/2026-12-25-storage-offline.md
+ * §5.6 and build conditions (docs/plans/2026-12-25-storage-offline-build-
+ * conditions.md §3 "Package 5"): is `param_id` defined for the block that is
+ * judged, counting the one fact beside the generation? 1 when
+ * nodus_cc_id_defined(param_id, generation) is 1, or when param_id is 28
+ * (STORAGE_FAIL_LIMIT), generation >= 8 and `storage_limit_defined` (the
+ * fact of nodus_chain_config_storage_limit_defined at THE HEIGHT OF THAT
+ * BLOCK) is non-zero; else 0. nodus_cc_id_defined and the static class table
+ * stay as they are: every verdict on 28 before its first row is in effect is
+ * the undefined id's, on every build. Pure.
+ */
+int nodus_cc_id_defined_at(uint8_t param_id, uint32_t generation,
+                           uint8_t storage_limit_defined);
+
+/**
+ * The pass class of `param_id` for the block that is judged: the static
+ * table (dnac_cfg_gov_class) except param 28 once defined
+ * (nodus_cc_id_defined_at's fact, generation 8 or above implied by the
+ * caller), which counts as a settings value (yes > no). Returns the
+ * dnac_gov_class_t value (0 refused, 1 chain rule, 2 settings). Pure.
+ */
+int nodus_cc_gov_class_at(uint8_t param_id, uint8_t storage_limit_defined);
+
+/**
+ * The fact "setting 28 is defined at `height`": a committed
+ * chain_config_history row of param 28 with a value in [3, 72] has
+ * effective_block <= `height`, where `height` is the height of the block
+ * that is being judged (never height + 1). It is the SAME read as the
+ * storage rule's (nodus_witness_storage_rule_at: the latest row of 28 with
+ * effective_block <= height, its value in range), so "defined" and "the new
+ * rule is in force" cannot differ. Once true it stays true for every later
+ * height (rows are never removed). Reads committed rows through
+ * nodus_chain_config_get_u64; a read fault is a node fault, never
+ * "undefined" and never "defined".
+ * @return 0 (*defined_out = 0/1) / -1 read fault.
+ */
+int nodus_chain_config_storage_limit_defined(nodus_witness_t *w,
+                                             uint64_t height,
+                                             uint8_t *defined_out);
 
 /**
  * GOV_PROPOSE admission rules in the plan's order (step 1a (iii)): (1) the
  * id-independent bounds; (2) id 0, the retired ids and the economic band
  * 200-202 refused; for an id DEFINED by facts->judging_generation (the
- * block-START generation) the full scalar rules, the V2 active-set ceiling
+ * block-START generation; param 28 also once facts->storage_limit_defined,
+ * nodus_cc_id_defined_at: its value is then judged [3, 72] and `id_history_
+ * rows` is not looked at) the full scalar rules, the V2 active-set ceiling
  * and the stateful rules over `facts`; for an id NOT defined by it the
  * id-agnostic rule (3) and (4) single use — refused when
  * `id_history_rows` (the number of committed chain_config_history rows of

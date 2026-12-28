@@ -781,6 +781,18 @@ typedef struct {
      * One consumer: the SYSTEM CHAIN_CONFIG exec, the param-27 single-use
      * rule (a). */
     uint8_t        ruleset_gen_gov_voted;
+    /* Storage-offline rule (plan docs/plans/approved/2026-12-25-storage-
+     * offline.md §5.6): 1 when setting 28 is DEFINED at `global_height` —
+     * a committed row of param 28 with a value in [3, 72] has effective_
+     * block <= global_height (nodus_chain_config_storage_limit_defined,
+     * read by the ENGINE in exec_one_env at the height of the block being
+     * judged; an unreadable row is a node FAULT, never a default); else 0.
+     * Read only from generation 8 (the vote mechanism's) and left 0 on the
+     * authorization-stage ctx (no auth hook reads it). One consumer: the
+     * GOV_PROPOSE exec, which hands it to nodus_gov_propose_rules. The
+     * CHAIN_CONFIG exec ignores it, so the committee-approved path refuses
+     * 28 at every height. UNMETERED. */
+    uint8_t        storage_limit_defined;
     /* HF-11 (plan §2.5 step 5): the effective height A(HF-11) of the
      * committed param-27 row, else 0 — read by the ENGINE (nodus_witness_
      * v2_apply.c env_gov_activation, an unreadable row is a node FAULT,

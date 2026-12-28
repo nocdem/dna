@@ -7,7 +7,10 @@
  * The three window boundaries are X0 = S - 2E, X1 = S - E, X2 = S. For
  * every published segment k the holders at Xi are
  *   dna_v2_segment_holders_hrw(assign_key(root(k)), set(Xi).fps,
- *                              set(Xi).fail_streak, |set(Xi)|, R(Xi))
+ *                              set(Xi).fail_streak, |set(Xi)|, L(Xi), R(Xi))
+ * where L(Xi) is the limit of the storage rule AT Xi (chain setting 28,
+ * nodus_witness_storage_rule_at; 3 under the old rule), stored per window
+ * boundary exactly like R(Xi)
  * - the function the chain's boundary calls for full scoring
  * (nodus_witness_v2_storage.c st_assign_boundary) - for segments with
  * published_height <= Xi, none otherwise. Score and order come only from
@@ -41,6 +44,7 @@ typedef struct {
     nodus_witness_t     *w;
     uint64_t             X[RB_WIN];
     uint32_t             R[RB_WIN];
+    uint32_t             L[RB_WIN];             /* fail limit at Xi        */
     nodus_storage_set_t *set[RB_WIN];
     /* member_epoch inputs for X1 and X2, indexed by member of set(Xi) */
     uint64_t            *held[RB_WIN];
@@ -114,8 +118,8 @@ static int rb_holders(const rb_t *r, int i, uint64_t pub,
     size_t idx[RB_CAP], nh = 0;
     const nodus_storage_set_t *s = r->set[i];
     if (dna_v2_segment_holders_hrw(a_key, (const uint8_t (*)[64])s->fps,
-                                   s->fail_streak, s->count, r->R[i], idx,
-                                   &nh) != 0)
+                                   s->fail_streak, s->count, r->L[i],
+                                   r->R[i], idx, &nh) != 0)
         return -1;
     for (size_t j = 0; j < nh; j++) {
         out->fp[j] = s->fps[idx[j]];
@@ -218,7 +222,7 @@ static int rb_held_basis_state(rb_t *r) {
             &st, NULL) != SQLITE_OK)
         return -1;
     for (uint32_t m = 0; m < s->count && ret == 0; m++) {
-        if (s->fail_streak[m] >= DNA_V2_STORAGE_FAIL_LIMIT) continue;
+        if (s->fail_streak[m] >= r->L[2]) continue;   /* the limit at S */
         sqlite3_reset(st);
         sqlite3_bind_blob(st, 1, s->fps[m], 64, SQLITE_STATIC);
         if (sqlite3_step(st) != SQLITE_DONE) ret = -1;
@@ -321,6 +325,12 @@ int nodus_witness_ss_storage_rebuild(nodus_witness_t *w, uint64_t S) {
         }
         if (nodus_witness_storage_copies_at(w, r->X[i], &r->R[i]) != 0)
             goto done;
+        {
+            nodus_storage_rule_t rule;
+            if (nodus_witness_storage_rule_at(w, r->X[i], &rule) != 0)
+                goto done;
+            r->L[i] = rule.fail_limit;
+        }
     }
     if (rb_targets_empty(w->db) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the storage-assignment tables are not "

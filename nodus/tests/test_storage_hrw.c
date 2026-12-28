@@ -344,6 +344,11 @@ typedef struct {
 
 static uint64_t g_pub[NSEG + 1];          /* published_height of segment k  */
 static unsigned g_nseg;                   /* segments 1..g_nseg exist       */
+/* the fail limit the model expects at the boundary under test: 3 = the old
+ * rule (no row of param 28, or a value outside 3..72); the limit scenario
+ * sets it by hand and the test checks the node's own reading of param 28
+ * against it */
+static uint32_t g_L = DNA_V2_STORAGE_FAIL_LIMIT;
 
 static void sort_fps(uint8_t (*l)[64], size_t n) {
     for (size_t i = 1; i < n; i++)
@@ -370,8 +375,8 @@ static int rel_hrw(const nodus_storage_set_t *set, size_t R, rel_t *out) {
         seg_root(k, root);
         if (dna_v2_segment_assign_key(root, a) != 0 ||
             dna_v2_segment_holders_hrw(a, (const uint8_t (*)[64])set->fps,
-                                       set->fail_streak, set->count, R, idx,
-                                       &nh) != 0)
+                                       set->fail_streak, set->count, g_L, R,
+                                       idx, &nh) != 0)
             return -1;
         out->n[k] = nh;
         for (size_t i = 0; i < nh; i++) memcpy(out->fp[k][i], set->fps[idx[i]], 64);
@@ -500,7 +505,7 @@ static int check_rows_held_state(nodus_witness_t *w, uint64_t B, size_t R,
     long long nb = q1(w, "SELECT COUNT(*) FROM v2_storage_assign_basis");
     long long ne = 0;
     for (uint32_t i = 0; i < set->count; i++) {
-        if (set->fail_streak[i] >= DNA_V2_STORAGE_FAIL_LIMIT) continue;
+        if (set->fail_streak[i] >= g_L) continue;
         ne++;
         sqlite3_stmt *st = NULL;
         CHECK(sqlite3_prepare_v2(w->db, "SELECT COUNT(*) FROM "
@@ -575,9 +580,17 @@ static int boundary(nodus_witness_t *w, uint64_t B, size_t R,
     nodus_storage_boundary_t out;
     memset(&out, 0, sizeof(out));
     out.n_published = n_new_seg;
+    /* the node's own reading of param 28 at B must be the limit this test
+     * expects (written by hand in g_L); the freeze gets the node's value,
+     * as nodus_witness_storage_boundary_apply passes it */
+    nodus_storage_rule_t rl;
+    CHECK(nodus_witness_storage_rule_at(w, B, &rl) == 0 &&
+          rl.fail_limit == g_L,
+          "the rule at B carries the limit the case expects");
     CHECK(sqlx(w, "BEGIN IMMEDIATE") == 0, "begin");
-    const int rc = nodus_witness_storage_freeze_gen6(
-                       w, B, (uint32_t)R, DNA_V2_STORAGE_SET_LIMIT_GEN6, &out);
+    const int rc = nodus_witness_storage_freeze_gen6_rule(
+                       w, B, (uint32_t)R, rl.fail_limit,
+                       DNA_V2_STORAGE_SET_LIMIT_GEN6, &out);
     CHECK(rc == 0, "the generation-6 freeze applies");
     CHECK(sqlx(w, "COMMIT") == 0, "commit");
     nodus_storage_set_t *set = calloc(1, sizeof(*set));
@@ -856,6 +869,59 @@ static int t_main_chain(void) {
     CHECK(cc_row(w, DNAC_CFG_STORAGE_COPIES, 4, B, 7) == 0, "param 25 = 4");
     CHECK(boundary(w, B, 4, 0, prev, 0, cur, 1, "R 16 -> 4 (event)") == 0,
           "r 16 down");
+    memcpy(prev, cur, sizeof(*prev));
+
+    /* THE FAIL LIMIT through param 28 rows (storage-offline rule): M5 sits
+     * at fail_streak 5 and M6 at 30. No row (and a value outside 3..72) is
+     * the old rule: limit 3, both out; a row of 6 lets M5 (5 < 6) back; 72
+     * lets M6 (30 < 72) back; 24 takes M6 out again (30 >= 24) and keeps
+     * M5; a row of 2, then one of 73, is the OLD rule again (limit 3): both
+     * out. Each step is asserted to change a holder; the node's reading of
+     * the row (rule_at) is checked against the hand-written limit inside
+     * boundary(), and the rule one block before a row's effective block is
+     * the previous one. */
+    CHECK(reg_put(w, 5, 1, 5) == 0 && reg_put(w, 6, 1, 30) == 0,
+          "M5 at 5, M6 at 30");
+    g_L = 3;
+    B += E_LEN;
+    CHECK(boundary(w, B, 4, 0, prev, 0, cur, 1,
+                   "limit 3 (no row): M5 at 5 and M6 at 30 are out") == 0,
+          "limit old");
+    memcpy(prev, cur, sizeof(*prev));
+    {
+        const struct { uint64_t value; uint32_t want; unsigned nonce;
+                       const char *label; } steps[] = {
+            {  6,  6, 8,  "param 28 = 6: M5 (5) back" },
+            { 72, 72, 9,  "param 28 = 72: M6 (30) back" },
+            { 24, 24, 10, "param 28 = 24: M6 out again, M5 stays" },
+            {  2,  3, 11, "param 28 = 2 (out of range): the old rule, both out" },
+            { 73,  3, 12, "param 28 = 73 (out of range): the old rule, both out" },
+        };
+        for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+            B += E_LEN;
+            CHECK(cc_row(w, DNAC_CFG_STORAGE_FAIL_LIMIT, steps[s].value, B,
+                         steps[s].nonce) == 0, "param 28 row");
+            nodus_storage_rule_t before, at;
+            CHECK(nodus_witness_storage_rule_at(w, B - 1, &before) == 0 &&
+                  nodus_witness_storage_rule_at(w, B, &at) == 0 &&
+                  before.fail_limit == g_L && at.fail_limit == steps[s].want &&
+                  at.paid_in_grace == (steps[s].want == 3 ? 0 : 1),
+                  "rule_at: the previous rule one block before the row, the "
+                  "new one at its effective block");
+            g_L = steps[s].want;
+            /* an out-of-range row after an out-of-range row changes no
+             * holder; every other step changes at least one */
+            CHECK(boundary(w, B, 4, 0, prev, 0, cur,
+                           s == 4 ? 0 : 1, steps[s].label) == 0, "limit step");
+            memcpy(prev, cur, sizeof(*prev));
+        }
+    }
+    CHECK(reg_put(w, 5, 1, 0) == 0 && reg_put(w, 6, 1, 0) == 0,
+          "M5 and M6 recover");
+    B += E_LEN;
+    CHECK(boundary(w, B, 4, 0, prev, 0, cur, 1,
+                   "M5 and M6 at 0 return under the old rule") == 0,
+          "limit recovery");
 
     /* PRUNE through the real step 2 (Sol round 3 row 6): member_epoch is
      * pruned with the set members - rows of epochs below B - 2E go, the
@@ -1143,7 +1209,8 @@ static int t_cap_1024(void) {
         seg_root(1, root);
         CHECK(dna_v2_segment_assign_key(root, a) == 0 &&
               dna_v2_segment_holders_hrw(a, (const uint8_t (*)[64])set->fps,
-                                         set->fail_streak, set->count, 4,
+                                         set->fail_streak, set->count,
+                                         DNA_V2_STORAGE_FAIL_LIMIT, 4,
                                          idx, &nh) == 0 && nh == 4,
               "model");
         uint8_t rows[RMAX][64];

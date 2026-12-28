@@ -248,13 +248,176 @@ sudo nodus-cli -i /var/lib/nodus/identity -s 127.0.0.1 storage status
 - **The grace period — no pay for a while.** A new node is given older segments it must fetch
   from other nodes. It gets one epoch per such segment to do that, and earns nothing until the
   grace is over (`storage status` says `IN GRACE` and how many epochs are left). Six segments
-  ≈ six hours. Keep the node running: it fetches the files during this time.
+  ≈ six hours. Keep the node running: it fetches the files during this time. This is the rule
+  while chain setting 28 has no row in effect; from the first height at which it has one, a
+  node in grace is asked like every other node and an epoch it answers correctly is paid
+  ([7.1](#71-a-node-that-is-switched-off--the-rule-of-chain-setting-28)).
 - **Earning.** After the grace, each good epoch counts. Rewards accrue to the owner and are
   paid on paydays (every 17 280 blocks).
 - **When something is wrong.** A failed epoch raises `fail_streak`. After 3 failed epochs in a
   row the node is skipped; it comes back by itself after 12 epochs, or at once after a good
   epoch. Usual causes: TCP 4004 not reachable, the node not connected to the witnesses, the
-  clock off, or the node behind the chain.
+  clock off, or the node behind the chain. The number 3 and the way back are the rule while
+  chain setting 28 has no row in effect; [7.1](#71-a-node-that-is-switched-off--the-rule-of-chain-setting-28)
+  says what applies from the height at which it has one.
+
+### 7.1 A node that is switched off — the rule of chain setting 28
+
+**Status: built into the node program, not in force.** The rule below applies from the first
+height at which a row of chain setting 28 (`STORAGE_FAIL_LIMIT`) with a value from 3 to 72 is in
+effect. No vote on setting 28 has been held and no height is chosen; the value and the height are
+the operator's decisions ([`DEPLOY_RUNBOOK.md` §2.2](DEPLOY_RUNBOOK.md) "Setting 28
+`STORAGE_FAIL_LIMIT`"). Until a row is in effect, and on a chain that never gets one, every
+statement in this page about "3 failed epochs", about twelve epochs of waiting and about a node in
+grace earning nothing is exactly how the chain behaves. A row whose value lies outside 3 to 72 has
+no effect at all. A row with the value 3 is the new rule with the limit 3, not the old rule.
+Governing records: `docs/plans/decisions/2026-12-25-storage-offline-rule.md` (with its "Added
+2026-12-28"), `2026-12-25-storage-offline-limit-24.md` and
+`2026-12-25-kurultay-62-storage-offline-summary.md`. The operator named 24 as the value to put to
+the vote; the number that counts is the one in the chain's row, and it is never compiled into the
+program. In what follows **L** is that number and one **epoch** is 720 blocks.
+
+**What changes, in four points.**
+
+1. **The limit.** A node is skipped (its files are given to other nodes) after **L** failed epochs
+   in a row, not 3. An epoch is settled two epochs after it starts, so the files move
+   **L + 1 epochs after the first failed epoch started, at the earliest.** "At the earliest" is
+   literal: a node that was given older files and is still in grace with a counter of 0 is not
+   counted until that grace is over.
+2. **The way back is seen, not timed.** A skipped node does not come back after a fixed number of
+   epochs. Its counter goes up by 1 at every settled epoch up to **L + 11** and waits there. Only
+   an epoch in which the witnesses saw the node again sets the counter to 0, and the node is
+   placed again at the same boundary. The epoch that brings the counter to L + 11 does not reset
+   it itself.
+3. **A node in grace is asked and paid.** Under the old rule a node in grace is not asked, earns
+   nothing and its counter does not move. Under the new rule it is asked about all the files it
+   has to hold, like every other node: an epoch it answers correctly is paid its share and sets the
+   counter to 0; an epoch it fails earns nothing and its blocks are not counted in the pool's
+   total; a counter of 0 stays 0 while the node is in grace, a counter above 0 goes on exactly as
+   outside grace; an epoch without evidence leaves the counter alone.
+4. **Placement.** The limit that decides who is placed for files at a boundary is the one in effect
+   at that boundary. Everything about one epoch (who is asked, over which files, the verdict, the
+   share, the counter) follows the limit in effect at the epoch's start.
+
+**What one settled epoch does to the counter** (the table the program is built from; "holds" means
+the node has files to hold in that epoch; `STEP` is: counter + 1 up to L + 11, and a counter above
+L + 11, possible after a vote that lowers L, comes down to L + 11):
+
+| The node | Verdict | Paid | In the pool's total | Counter afterwards |
+|---|---|---|---|---|
+| holds, not in grace | OK | its share | yes | 0 |
+| holds, not in grace | not OK | no | yes | STEP |
+| holds, not in grace | no evidence | no | yes | unchanged |
+| holds, in grace | OK | its share | yes | 0 |
+| holds, in grace | not OK | no | no | 0 stays 0, above 0: STEP |
+| holds, in grace | no evidence | no | no | unchanged |
+| holds nothing, counter at or above L | seen (it answered "nothing to answer for" in time) | no | no | up to L + 10: counter + 1; at L + 11 or more: 0 |
+| holds nothing, counter at or above L | not seen | no | no | STEP |
+| holds nothing, counter at or above L | no evidence | no | no | unchanged |
+| holds nothing, counter below L | any | no | no | unchanged |
+
+If too few validators report an epoch (the reporting seats must hold more than half of the total
+voting power), nothing moves for that epoch, as before.
+
+**How a skipped node is asked whether it is there.** A skipped node holds no files, so there is
+nothing to sample. When it opens an epoch, a validator asks a member for its files if it has files to
+hold, and asks the **presence question** if its counter in the frozen set of that epoch is at or
+above L and it has no files to hold. The question has the same bytes as every other question; the
+node answers "nothing to answer for" (code 9), but only after it has checked that the question is
+meant for it, belongs to this chain and names the list of this epoch with the right hash. For this
+question alone an in-time answer of that kind from the node's registered key gives the bit 1; the
+answer "here are the samples" never does. For a files question it is the other way round: only valid
+samples give the bit 1, so a node that holds files and answers "nothing to answer for" gets bit 0.
+The bit goes through the same closed-port condition as every other bit, so a node whose port is
+closed is not seen. A node whose counter in the frozen set of an epoch was still below L is not asked
+in that epoch: its bit is 0 and its counter goes on toward L + 11.
+
+**When files move and when they come back, for a port that closes at the start of epoch 0.** The
+files move at epoch L + 1 (counted from the start of epoch 0). From then on the node has no files and
+no pay. If the port is open again by epoch L + 11, the node is placed again at epoch L + 13: it was
+**12 epochs without files**. If the port is opened later, the node stays without files until the
+first epoch in which it was seen has been settled, which is two epochs after that epoch started:
+**longer than 12 epochs, and gone at L + 1 either way.** One case is shorter: a node is still asked
+for its old files in the epoch in which they moved. If it is back and answers correctly for them in
+that epoch (L + 1) or in the one before (L), its counter goes to 0 when that epoch is settled and it
+is placed again at epoch L + 3 or L + 2: one or two epochs without files. After it is placed again it takes over
+older files and gets grace, in which it is paid when its answers are correct. Example, as
+arithmetic and not as a statement about the chain: with L = 24 the files move 25 epochs after the
+first failed epoch started and the node is without files for 12 epochs; at about 56 minutes an
+epoch (4.7 s a block) that is about 23 hours and about 11 hours, and on a quiet chain
+(64.6 s a block, about 13 hours an epoch) about 13 days and about 6.5 days. The window of the
+Windows program shows these times from the chain's measured pace, never a fixed one.
+
+**What a later vote on L does to counters that are already stored.** The counters are not changed by
+a vote; they are compared with the new L. Because the placement at a boundary reads the limit at that
+boundary and the settlement of an epoch reads the limit at that epoch's start, for the two
+boundaries after the new limit takes effect counters are still stepped by the old L while placement
+already uses the new one. Derived from `nodus_storage_fail_streak_step`
+(`nodus/src/storage/nodus_storage_pure.c`):
+
+- *Lowering* L: a node whose counter is at or above the new L is skipped at the first boundary at
+  which the new L is in effect, and its files move. A counter above the new L + 11 comes down to
+  the new L + 11 at its next step if the node is not seen, and is set to 0 if the node is seen. A
+  node that is not seen stays parked at the new L + 11.
+- *Raising* L by less than 12: a node parked at the old L + 11 has a counter that is still at or
+  above the new L. It stays skipped, keeps counting up to the new L + 11 and is placed again only
+  by an epoch in which it was seen after its counter has reached the new L + 11.
+- *Raising* L by 12 or more: the parked counter (old L + 11) is below the new L, so the node is
+  placed again at the first boundary without having been seen, takes over older files and gets
+  grace. No file is lost: other nodes keep them meanwhile.
+- The first row ever in effect is a change of this kind from the old rule: counters between 3 and 14
+  that meant "skipped" before now mean "that many failures out of L". Members below L are placed
+  again at the first boundary where the rule is in effect and take over files (see the procedure in
+  `DEPLOY_RUNBOOK.md`).
+
+**What the operator of a node reads.** `nodus-cli status` and `nodus-cli storage status` print the
+row. Without the rule the lines are as in §7. From the height at which the rule is in effect the
+chain's answer carries the limit (the optional key `fl` of `dnac_storage_status`, present only
+while a row is in effect at the epoch's start), and the output changes:
+
+- `fail limit  <L> epochs (STORAGE_FAIL_LIMIT)` in `status`; `STORAGE_FAIL_LIMIT in effect: <L>
+  epochs` in `storage status`.
+- `fail_streak` at or above L is marked "skipped for segment placement until the validators have
+  seen it again".
+- `grace_until` while in grace says that the node is asked like any node and that a correct answer
+  is paid (instead of "not probed, earns nothing"); `storage status` adds the counter rule for
+  grace, except for a skipped node without files (counter at or above L, no segments), for which it
+  prints no "IN GRACE" note: such a node is only asked whether it is there.
+- An older `nodus-cli` ignores the `fl` key and prints today's lines.
+
+**What the light program's window says before and after.** Before the rule is in force (no `rule_new`
+in the status file) the window keeps every sentence of §"The window" below word for word. When the
+program's own verified set shows the rule in effect, the sentences below change; the Windows window
+changes them as pictures that the operator reviews before the program is published, so they are
+proposals until then.
+
+| Screen | Before | After |
+|---|---|---|
+| Skipped, what to do | "Keep the port open and the computer on, and wait." | "Keep the port open and the computer on; it gets its place back by itself." |
+| Getting files, pay | "Pay starts in about X." (X from the chain's grace) | "Pay starts when your files are here. You may switch the computer off; it goes on where it stopped." |
+| Port closed, files still here | "Open the port again within X, or your files go to other nodes and you wait Y for the next pay." | "Open the port again within X, or your files go to other nodes and it can take Y or more until you are paid again." |
+| Port closed, files probably going | "… Open the port as soon as you can: then you wait Y for the next pay." | "… Open the port as soon as you can. When they are gone, it can take Y or more until you are paid again." |
+| Port closed, node skipped | "… then you wait up to Y for the next pay." | "… then your node gets its place back within Y." |
+| Port closed, in grace | "The waiting time before the first pay for your files ends in X. …" | One sentence whatever the counter is: "Open the port as soon as you can: nothing is paid while it is closed, and your files go to other nodes if it stays closed." (it says only what is true for a counter of 0 and above 0 alike) |
+
+Here X is the time left that is sure: (2L − 1) half epochs after the port closed (2.5 epochs at
+L = 3, 23.5 at L = 24) minus the time the port has been closed; it is rounded down, and
+beyond two days written as whole days. Y is the time without files: 12 epochs under the new rule
+(the short case of 7.1 is why the window says "can take"),
+whatever L is and however many files the node had (under the old rule 4 + 12 epochs plus one epoch
+for every older file). The hours come from the chain's measured pace and are left out while it is
+not known. Source: `nodus/tools/nodus_storage_view.c` (`node_view`, `nsv_closed_cost`,
+`nsv_sure_keep_s`), `nodus/tools/nodus_light_storage_cmd.c` (`nlcmd_state_sentence`).
+
+**A program that does not know the setting.** `nodus-light storage` stops with "Update required" when
+a chain setting it does not know is in effect at its boundary (`NODUS_SA_UNKNOWN_SETTING`): it
+cannot judge the rules of that epoch, as a full node stops at the block before. A row that takes effect
+later changes nothing yet. This holds for every later setting too, and applies with the program
+itself, not only after a vote on 28. A light program built before this change does not stop on an
+unknown setting (inference from its source, not a recorded run): until it is updated it can compute
+another file list than the validators while a member has a counter from 3 to L − 1, fails questions
+and earns little, but deletes nothing it needs (leaving members out only adds files to its own
+list).
 
 ## 8. Leaving
 
@@ -327,7 +490,7 @@ node: the owner's wallet receives the reward.
 | Port forwarding | In your router, forward **TCP port 4004** to this computer. The program cannot do it for you (no automatic router setup). Without it nobody can reach the computer and `check` fails. |
 | Windows firewall | Allow `nodus-light` through it, for incoming connections on port 4004. |
 | A computer that stays on | It must be on, awake and connected to the internet whenever the network asks. Switch sleep and hibernation off. A question that finds the computer asleep counts as not answered. |
-| Free disk space | One folder holds everything. It keeps the 7 newest periods (one segment file each, about 0.7 GB per file in October 2026, growing with the block size) and every older segment the chain assigns to this node. A segment is assigned to R of the storage nodes (default 4), so the number of assigned older files is about (published segments × R) ÷ (storage nodes). Arithmetic example, not live figures: 80 segments, R = 4, 6 storage nodes give about 53 files. The share falls as more storage nodes join. `status` shows "Files held: x of y assigned" and "Recent periods held: x of 7". |
+| Free disk space | One folder holds everything. It keeps the 7 newest periods (one segment file each, about 0.7 GB per file in October 2026, growing with the block size) and every older segment the chain assigns to this node. A segment is assigned to R of the storage nodes (default 4), so the number of assigned older files is about (published segments × R) ÷ (storage nodes). Arithmetic example, not live figures: 80 segments, R = 4, 6 storage nodes give about 53 files. The share falls as more storage nodes join. `status` shows "Files held: x of y assigned" and "Recent periods held: x of 7". The program asks for **150 GB** free at its first start ("The free disk space it asks for" below). |
 | Internet traffic | The first download of the assigned files, then the new blocks every day. Since the decision of 2026-12-25 the program takes ONE state proof per epoch (not one per new header): it learns that a new epoch has begun from the block height the validators announce (a short question to each validator: once a minute while the next epoch is far away, every 10 seconds within 15 blocks of it, every 2 seconds within 3 blocks of it), then asks for one proof at once and verifies it with the signed header of the next block. Once in a while it also asks one node whether the registration of this computer has changed. How long the start takes depends on your line and on the nodes that serve you. |
 | The clock | Windows time synchronisation on. A validator's question carries a deadline 10 seconds ahead. |
 | A wallet | The **owner** wallet in [Nodus Connect](https://connect.nodusnetwork.io) holds the bond (the number the page shows) plus a fee. The bond is not spent; you get it back when you leave. The bond and the rewards belong to the owner wallet, never to the program. |
@@ -423,6 +586,8 @@ chain's measured pace, and left out while that is not known). Nothing to do." / 
 the computer on and the port open." / "Port closed: other computers cannot reach yours. In your
 router, forward TCP port 4004 …" / "Skipped: this node failed the network's checks several times
 in a row, so it gets no files and no pay for now … Keep the port open and wait; your files stay."
+(from the height at which the rule of chain setting 28 is in effect, the end reads "Keep the port
+open and the computer on; it gets its place back by itself. Your files stay.", 7.1)
 / "Update required: the Nodus network has changed. Install the newest nodus-light." / "No
 connection to the Nodus network … the program keeps trying." / "Disk trouble: the disk is full or
 cannot be written. Free some space; files that are complete stay." / "Locked: the program found a
@@ -434,7 +599,8 @@ conflict between Nodus computers and serves nothing …" (stop the program and l
 `nodus-storage.exe` is the same node with a window, for a user who does not use a command line
 (source built, not published, no run on Windows recorded). The folder is
 `%USERPROFILE%\Nodus Storage`. The window walks through the steps in order: the four things you
-need (the bond of 100 000 NODUS, 50 GB free on the drive, your router, a computer that stays on);
+need (the bond of 100 000 NODUS, 150 GB free on the drive with the line "The files grow by about 0.5
+to 0.8 GB a day.", your router, a computer that stays on);
 copy the folder `identity` to a USB stick and tick the box (the program does not go on before);
 open the port (it shows the four values for the router, this computer's address and the router's
 page, and asks every Nodus node it is connected to to connect back, four of which must agree on
@@ -486,6 +652,17 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   the released states. "Check again" on a running node stops the node for the
   check (the check and the running node hold the same lock) and starts it again; the running node
   finds an open port by itself.
+  **Under the rule of chain setting 28** (7.1; the program picks it when its own verified set shows a
+  row in effect, `rule_new` and `fail_limit` in the status file; without it every number above
+  stays) the limit is L, not 3. What is SURE after the port closed is (2L − 1) / 2 epochs (23.5 at
+  L = 24), the files move at the earliest L + 1 epochs after the first failed epoch started (so the
+  window says "within X" for the sure time and "or more" for the time without files), and the
+  way back is not "4 + 12 epochs plus one epoch for every file": a node in grace is asked and paid, so
+  the window names only the time without files, **12 epochs** ("it can take 12 epochs or more until you are paid again"
+  before the files are gone, "gets its place back within 12 epochs" once the node is skipped and the
+  port is opened). A counter of 0 in grace stays 0 and a counter above 0 goes on; the window computes
+  the counter at the end of the grace from the stored one (`nlcmd_grace_fails`, with the new rule's
+  branch) for the 2.5-epoch (new: (2L − 1)/2) start after the grace.
 - **When the node runs.** One rule (`nsv_node_should_start` in `tools/nodus_storage_view.c`,
   tested on Linux), asked after every finished job and once a second: the computer is set up, it is
   registered or a consent was signed (remembered until the wallet has registered it, so a program
@@ -559,6 +736,32 @@ node is in grace (its own verified row of the storage set carries `grace_until`,
 the last verified block) x the measured block time, and it says nothing about pay when the grace is over,
 is not known, or the pace is not known yet.
 
+**Under the rule of chain setting 28** (7.1) the wait is gone. A node that is given older files is asked
+over them like every other node, from its first epoch in grace on, and an epoch it answers correctly
+is paid its share. Pay therefore starts when the files are here (the chain asks only about files the
+node has to hold; a validator that asked before a file arrived marks that epoch as failed and does
+not ask again in it), and the window says "Pay starts when your files are here. You may switch the
+computer off; it goes on where it stopped." and names no time. The paragraph above is the rule
+while no row of setting 28 is in effect.
+
+### The free disk space it asks for
+
+The program checks the free space of its drive at the first start and the window's first screen shows
+it: **150 GB** (`NSV_NEED_FREE_GB` in `nodus/tools/nodus_storage_view.h`; the installer on Linux has
+the same number in `NEED_FREE_GB`). It was 50 GB before. This does not depend on the rule of chain
+setting 28 and applies with the program. The number comes from this computation, which is repeated
+at every release of the program: needed = (published files + 97) × average file size × min(1, 4 / M)
++ 1 GB, rounded up to the next 50 GB. One file is 24 epochs of blocks (17 280 blocks, about 0.75
+GB, so about 0.5 to 0.8 GB of new files a day); 4 is the number of copies of a file (chain setting
+25) and M is the number of members that hold files plus this computer (with M = 4 every member
+keeps every file); 97 is the number of files published in 90 days, and **the 90 days are an
+assumption of the plan, not a measurement**; 1 GB is the file being built. With 83 published files
+and M = 4 (the plan's inputs): (83 + 97) × 0.75 + 1 = 136, rounded up to 150; from 102 published
+files the same rule gives 200, so the number is looked at again at every release. If the disk fills
+up anyway the node keeps what is complete, takes nothing new and fails more questions. The full
+node's 150 GB in the table at the top of this page is a different number (50 GB for the node and 100
+GB for its segment files, operator 2026-10-15) and is not changed.
+
 When the disk is full the window says what the node does: the files that are complete go on
 working, new ones cannot be stored, and a node is not paid for a file it was given and does not
 hold; it shows the free space of the drive.
@@ -585,6 +788,14 @@ network. (The validators do this from the node release that carries the payment 
 [runbook §2.6 item 7](DEPLOY_RUNBOOK.md) "The payment release"; before it a node with a closed
 port could still be counted.) Keep the port open.
 
+The table is the rule while no row of chain setting 28 is in effect. From the height at which one is
+(7.1) with the limit L instead of 3: "L epochs in a row" fail; the files move at the earliest L + 1
+epochs after the first failed epoch started; the node is then without files for 12 epochs if the port
+is open by epoch L + 11, and for longer while it is not seen; a node given older files is asked and
+paid in its grace, so "every older file it is then given has one epoch of grace without pay" no longer
+holds and the hours for "pay starts again" are the 12 epochs without files, not 4 + 12 + the number of
+files.
+
 ### Stopping, leaving and the files
 
 - **Stopping the program is not leaving.** The bond stays locked and the node fails its checks
@@ -598,7 +809,10 @@ port could still be counted.) Keep the port open.
   after its exit on.
 - While the node works it deletes a segment file only when the chain has published it, it is no
   longer assigned to this node, it is not among the 7 newest period files, and the node's own
-  row is in the verified storage set and is not skipped. A skipped node keeps all its files.
+  row is in the verified storage set and is not skipped (its counter is below the limit of the
+  storage rule at the boundary of that set: 3, or the value of chain setting 28 once a row is in effect,
+  read from the verified chain-config rows and handed to the deletion decision, never compiled in;
+  a limit outside 3 to 72 deletes nothing). A skipped node keeps all its files.
 
 ### The key folder and its backup
 
@@ -635,8 +849,10 @@ codes. On Linux it runs as a systemd service, and a short helper command does th
 It is for Debian and Ubuntu on x86-64 (another machine type is refused with "not tested yet").
 The needs (public IPv4 address, TCP port 4004 forwarded in the router, a computer that stays on,
 a synchronised clock, a wallet in Nodus Connect) are those of the table "What you need" above;
-the free disk space it warns about is 50 GB (`NSV_NEED_FREE_GB`, the same number the Windows
-window shows). The CPU check of the full node's installer (AVX, BMI2, ADX) does not apply: it
+the free disk space it warns about is 150 GB (`NEED_FREE_GB` in `website/install-light.sh`, the
+same number as `NSV_NEED_FREE_GB`, the number the Windows window shows;
+`nodus/tests/scripts/test_install_light.sh` compares the two; "The free disk space it asks for"
+above). The CPU check of the full node's installer (AVX, BMI2, ADX) does not apply: it
 belongs to the node's self-test of its EVM at start (`nodus_witness.c`,
 `evm_precompile_selftest_report`), and `nodus-light` does not run it. Read from a Release build of
 `nodus-light` (nm and objdump, not run; 2026-12-25): it links none of the mcl or blst code and

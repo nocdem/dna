@@ -330,7 +330,9 @@ typedef enum {
                               * does not take a new registration yet        */
     NLS_ST_RELEASED_OUT,     /* RELEASED, in neither set, and the chain takes
                               * a new registration                          */
-    NLS_ST_SKIPPED,          /* own row in set(H) with fail_streak >= 3     */
+    NLS_ST_SKIPPED,          /* own row in set(H) with fail_streak >= the
+                              * limit of the storage rule at that boundary
+                              * (chain setting 28; 3 under the old rule)   */
     NLS_ST_STATUS_UNKNOWN,   /* the server left our registry row out        */
     NLS_ST_DISK,             /* storage.db cannot be opened: no role        */
     NLS_ST_OTHER_CHAIN,      /* the directory belongs to another chain      */

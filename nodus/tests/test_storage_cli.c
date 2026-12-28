@@ -647,6 +647,8 @@ typedef struct {
     const char *dup;             /* a key emitted twice                  */
     int row;                     /* -1 follow found, 0 none, 1 all       */
     int found_uint;              /* "found" encoded as an integer        */
+    int have_fl;                 /* emit the optional "fl" (storage-offline rule) */
+    uint64_t fl;                 /* its value                            */
 } sr_t;
 
 static char g_payee[129];
@@ -725,6 +727,7 @@ static size_t sr_emit(const sr_t *s, cbor_encoder_t *enc) {
                     cbor_encode_uint(enc, s->segs[i]);
             }
         }
+        if (s->have_fl) SR_U("fl", s->fl)
 #undef SR_U
 #undef SR_B
     }
@@ -835,6 +838,39 @@ static int t_status_decoder(void) {
     CHECK(sr_decode(&s, &o) == -1, "segment 0 refused");
     sr_member(&s); s.found_uint = 1;
     CHECK(sr_decode(&s, &o) == -1, "\"found\" as an integer refused");
+
+    /* "fl": the limit of chain setting 28 in effect at "es" (storage-offline
+     * rule), an OPTIONAL key outside both required masks: an answer of a node
+     * before that rule has none (the old rule), a node with the rule sends it */
+    sr_member(&s);
+    CHECK(sr_decode(&s, &o) == 0 && o.fail_limit == 0,
+          "no \"fl\": the old rule, fail_limit 0");
+    {
+        static const uint64_t ok_fl[] = { 3, 4, 24, 72 };
+        for (size_t i = 0; i < sizeof(ok_fl) / sizeof(ok_fl[0]); i++) {
+            sr_member(&s); s.have_fl = 1; s.fl = ok_fl[i];
+            CHECK(sr_decode(&s, &o) == 0 && o.fail_limit == ok_fl[i] &&
+                  o.grace_until == 2160 && o.n_listed == 2 && o.segments[1] == 7,
+                  "\"fl\" in 3..72 decodes and every other field is untouched");
+        }
+    }
+    sr_member(&s); s.have_fl = 1; s.fl = 24; s.found = 0; s.row = 0;
+    s.set = 0; s.sc = 0; s.mem = 0; s.ns = 0; s.nsegs = 0;
+    CHECK(sr_decode(&s, &o) == 0 && !o.found && o.fail_limit == 24,
+          "\"fl\" on a node that is not registered: the rule at its boundary");
+    {
+        static const uint64_t bad_fl[] = { 0, 1, 2, 73, 255, 1000000 };
+        for (size_t i = 0; i < sizeof(bad_fl) / sizeof(bad_fl[0]); i++) {
+            sr_member(&s); s.have_fl = 1; s.fl = bad_fl[i];
+            CHECK(sr_decode(&s, &o) == -1, "\"fl\" outside 3..72 refused");
+        }
+    }
+    sr_member(&s); s.have_fl = 1; s.fl = 24; s.dup = "fl";
+    CHECK(sr_decode(&s, &o) == -1, "a duplicate \"fl\" refused");
+    sr_member(&s); s.have_fl = 1; s.fl = 24; s.es = 0; s.set = 0; s.sc = 0;
+    s.mem = 0; s.ns = 0; s.nsegs = 0;
+    CHECK(sr_decode(&s, &o) == -1,
+          "\"fl\" with no epoch boundary (es 0) refused: it names a rule at one");
     return 0;
 }
 

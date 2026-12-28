@@ -2155,6 +2155,14 @@ static int cc_param_name_to_id(const char *name, uint8_t *out_id) {
          * committee-approved path) */
         { "RULESET_GEN_GOV",      DNAC_CFG_RULESET_GEN_GOV },
         { "ruleset_gen_gov",      DNAC_CFG_RULESET_GEN_GOV },
+        /* Storage-offline rule (plan docs/plans/approved/2026-12-25-
+         * storage-offline.md §5) — param id 28, the number of failed
+         * storage epochs in a row after which a member is skipped,
+         * [3, 72]; generation 8 does not define it, so it is voted with
+         * `governance propose` as an undefined id (this name table serves
+         * both commands; the committee-approved path refuses it) */
+        { "STORAGE_FAIL_LIMIT",   DNAC_CFG_STORAGE_FAIL_LIMIT },
+        { "storage_fail_limit",   DNAC_CFG_STORAGE_FAIL_LIMIT },
     };
     for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
         if (strcmp(name, map[i].n) == 0) { *out_id = map[i].id; return 0; }
@@ -2459,6 +2467,14 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             "HF-2 must be active; neither --effective nor --effective - 1 "
             "an epoch boundary; vote wait %u blocks; this vote itself goes "
             "through chain-config propose)\n"
+            "  STORAGE_FAIL_LIMIT     [%u, %u]   "
+            "(storage-offline rule: after this many failed storage epochs "
+            "in a row a node is skipped; from the first row on, a node in "
+            "grace is asked and paid, and a skipped node waits at the "
+            "limit + 11 until it is seen again. Generation 8 does not "
+            "define this id: it is voted with `governance propose`, the "
+            "chain does not judge the value at the proposal, and a value "
+            "outside the range has no effect. vote wait %u blocks)\n"
             "From rule-set generation 8 a change of any other parameter is "
             "voted with `governance propose` (the validators' stake-weighted "
             "vote); this committee-approved path stays for a transition "
@@ -2498,6 +2514,9 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS,
             (unsigned)DNAC_EPOCH_LENGTH,
             (unsigned long long)DNAC_CFG_RULESET_GEN_GOV_D,
+            (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS,
+            (unsigned)DNAC_CFG_MIN_STORAGE_FAIL_LIMIT,
+            (unsigned)DNAC_CFG_MAX_STORAGE_FAIL_LIMIT,
             (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS);
         return 1;
     }
@@ -2512,7 +2531,7 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
                 "RULESET_GEN_ROLES | STAKE_MIN | POWER_CAP_BPS | "
                 "STORAGE_BOND | RULESET_GEN_ROOTS | MLDSA_ACTIVE | "
                 "RULESET_GEN_TRIE | STORAGE_COPIES | RULESET_GEN_SLASH | "
-                "RULESET_GEN_GOV "
+                "RULESET_GEN_GOV | STORAGE_FAIL_LIMIT "
                 "(the parameters the running consensus reads)\n",
                 param_name);
         return 1;
@@ -3276,6 +3295,25 @@ static int cmd_gov_propose(int argc, char **argv, int cmd_start) {
                 "chain refuses it at GOV_PROPOSE\n", (unsigned)param_id);
         goto done;
     }
+    /* STORAGE_FAIL_LIMIT (28): the chain does not judge the value of an
+     * undefined id at the proposal, and until a row with a value in range is
+     * in effect a second proposal is refused once a row exists; so a first
+     * value outside [3, 72] would use the id up for good and have no effect
+     * (plan 2026-12-25-storage-offline.md §1.5, §5.6). From the height at
+     * which a row in range is in effect the chain judges the value itself.
+     * The chain stays the authority; this tool refuses to send it. */
+    if (param_id == (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT &&
+        (new_value < (uint64_t)DNAC_CFG_MIN_STORAGE_FAIL_LIMIT ||
+         new_value > (uint64_t)DNAC_CFG_MAX_STORAGE_FAIL_LIMIT)) {
+        fprintf(stderr, "STORAGE_FAIL_LIMIT must be in [%u, %u] (got "
+                "%llu): the chain does not look at the value of the first "
+                "vote on id 28; a first value outside the range would have "
+                "no effect and no later vote on id 28 would be accepted\n",
+                (unsigned)DNAC_CFG_MIN_STORAGE_FAIL_LIMIT,
+                (unsigned)DNAC_CFG_MAX_STORAGE_FAIL_LIMIT,
+                (unsigned long long)new_value);
+        goto done;
+    }
     if (nodus_cc_id_defined(param_id, g.sys_rt->generation) &&
         param_id <= (uint8_t)DNAC_CFG_PARAM_MAX_ID) {
         if (nodus_chain_config_scalar_rules(param_id, new_value, signed_at,
@@ -3291,9 +3329,17 @@ static int cmd_gov_propose(int argc, char **argv, int cmd_start) {
                     "ceiling (%u)\n", (unsigned)NODUS_V2_ACTIVE_SET_MAX);
             goto done;
         }
+    } else if (param_id == (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT &&
+               nodus_cc_id_agnostic_rules(effective) != 0) {
+        /* the epoch rule binds id 28 only until a row in range is in effect
+         * (§5.6); this tool does not read which case it is, the node does */
+        fprintf(stderr, "NOTE: --effective %llu is an epoch boundary or the "
+                "block after one: the chain refuses that for the first vote "
+                "on STORAGE_FAIL_LIMIT and accepts it for later ones\n",
+                (unsigned long long)effective);
     } else if (nodus_cc_id_agnostic_rules(effective) != 0) {
         fprintf(stderr, "the id-agnostic epoch rule refuses --effective %llu "
-                "(0, an epoch boundary or the block before one)\n",
+                "(0, an epoch boundary or the block after one)\n",
                 (unsigned long long)effective);
         goto done;
     }
@@ -6648,17 +6694,42 @@ static void cli_storage_status_print(const char *fp_hex,
         /* the RPC's "payee" key holds the OWNER since HF-6 (design rev 6
          * §11.2): the reward and the released bond go there */
         printf("\n  owner: %s\n", s->payee);
+        /* the storage-offline rule (chain setting 28) is in effect at this
+         * epoch's boundary iff the answer carries its limit ("fl"); without
+         * it the sentences below are today's, word for word */
+        const int rule_new = s->fail_limit != 0;
+        /* a skipped node without files is asked only whether it is there, and
+         * that answer earns nothing: neither grace text is about it */
+        const int only_seen = rule_new && s->fail_streak >= s->fail_limit &&
+                              s->n_segments == 0;
         if (s->grace_until == 0)
             printf("  grace_until: 0 (never in grace)\n");
+        else if (only_seen)
+            printf("  grace_until: %llu — the node has no files now: it is "
+                   "asked only whether it is there, and earns nothing\n",
+                   (unsigned long long)s->grace_until);
+        else if (rule_new)
+            printf("  grace_until: %llu — an epoch starting below it is a "
+                   "grace epoch: the node fetches its new segments and is "
+                   "asked over its files like any other node; a correct "
+                   "answer is paid, a failed one earns nothing\n",
+                   (unsigned long long)s->grace_until);
         else
             printf("  grace_until: %llu — an epoch starting below it is a "
                    "grace epoch: the node fetches its new segments, is not "
                    "probed and earns nothing\n",
                    (unsigned long long)s->grace_until);
-        if (s->epoch_start != 0 && s->epoch_start < s->grace_until)
-            printf("  NOTE: IN GRACE this epoch (%llu < %llu) — not "
-                   "probed, earns nothing, fail_streak unchanged; %llu "
-                   "grace epoch(s) left, this one included\n",
+        if (s->epoch_start != 0 && s->epoch_start < s->grace_until && !only_seen)
+            printf(rule_new
+                   ? "  NOTE: IN GRACE this epoch (%llu < %llu) — asked "
+                     "like any node: a correct epoch is paid and sets "
+                     "fail_streak to 0; a failed one earns nothing and is "
+                     "not part of the pool's weight; fail_streak 0 stays 0, "
+                     "above 0 it goes on; %llu grace epoch(s) left, this one "
+                     "included\n"
+                   : "  NOTE: IN GRACE this epoch (%llu < %llu) — not "
+                     "probed, earns nothing, fail_streak unchanged; %llu "
+                     "grace epoch(s) left, this one included\n",
                    (unsigned long long)s->epoch_start,
                    (unsigned long long)s->grace_until,
                    (unsigned long long)(
@@ -6666,10 +6737,18 @@ static void cli_storage_status_print(const char *fp_hex,
                            (uint64_t)DNAC_EPOCH_LENGTH +
                        ((s->grace_until - s->epoch_start) %
                             (uint64_t)DNAC_EPOCH_LENGTH != 0)));
-        if (s->fail_streak >= DNA_V2_STORAGE_FAIL_LIMIT)
+        if (rule_new && s->fail_streak >= s->fail_limit)
+            printf("  NOTE: fail_streak >= %u (the limit, chain setting "
+                   "STORAGE_FAIL_LIMIT) — skipped for segment placement; it "
+                   "is placed again after an epoch in which the validators "
+                   "have seen it again\n", (unsigned)s->fail_limit);
+        else if (!rule_new && s->fail_streak >= DNA_V2_STORAGE_FAIL_LIMIT)
             printf("  NOTE: fail_streak >= %u — skipped for segment "
                    "placement until it recovers\n",
                    (unsigned)DNA_V2_STORAGE_FAIL_LIMIT);
+        if (rule_new)
+            printf("  STORAGE_FAIL_LIMIT in effect: %u epochs\n",
+                   (unsigned)s->fail_limit);
     }
     if (s->epoch_start == 0) {
         printf("  frozen storage set: none yet (no epoch boundary)\n");
@@ -8360,7 +8439,7 @@ static int cmd_hf9_shadow(const char *server_ip, uint16_t server_port,
     if (r.found) {
         printf("height=%llu\n", (unsigned long long)r.height);
         for (int i = 0; i < 8; i++) {
-            char key[8];
+            char key[16];
             snprintf(key, sizeof(key), "leg%d", i + 1);
             hf9_print_hex(key, r.leg[i]);
         }
@@ -9635,16 +9714,29 @@ static int cmd_status(const char *server_ip, uint16_t server_port,
             st_kv("  owner", NULL, "%s", ss.payee);
             /* STORAGE_NODE.md §7: a failed epoch raises fail_streak; at
              * DNA_V2_STORAGE_FAIL_LIMIT the node is skipped */
+            /* the storage-offline rule (chain setting 28) is in effect iff
+             * the answer carries its limit ("fl"); else today's words */
+            const uint32_t fail_limit = ss.fail_limit != 0
+                ? ss.fail_limit : (uint32_t)DNA_V2_STORAGE_FAIL_LIMIT;
             st_kv("  fail_streak", ss.fail_streak ? "WARN" : "OK", "%u%s",
                   (unsigned)ss.fail_streak,
-                  ss.fail_streak >= DNA_V2_STORAGE_FAIL_LIMIT
-                      ? " (skipped for segment placement until it recovers)"
+                  ss.fail_streak >= fail_limit
+                      ? (ss.fail_limit != 0
+                         ? " (skipped for segment placement until the "
+                           "validators have seen it again)"
+                         : " (skipped for segment placement until it recovers)")
                       : "");
+            if (ss.fail_limit != 0)
+                st_kv("  fail limit", NULL, "%u epochs (STORAGE_FAIL_LIMIT)",
+                      (unsigned)ss.fail_limit);
             if (ss.grace_until == 0)
                 st_kv("  grace_until", NULL, "0 (never in grace)");
             else if (ss.epoch_start != 0 && ss.epoch_start < ss.grace_until)
-                st_kv("  grace_until", NULL, "%llu — IN GRACE this epoch: "
-                      "fetching segments, not probed, earns nothing",
+                st_kv("  grace_until", NULL, ss.fail_limit != 0
+                      ? "%llu — IN GRACE this epoch: fetching segments, "
+                        "asked like any node; a correct answer is paid"
+                      : "%llu — IN GRACE this epoch: fetching segments, "
+                        "not probed, earns nothing",
                       (unsigned long long)ss.grace_until);
             else
                 st_kv("  grace_until", NULL, "%llu (grace over)",
@@ -13958,7 +14050,8 @@ static void usage(const char *prog) {
     fprintf(stderr, "                        STAKE_MIN | POWER_CAP_BPS | STORAGE_BOND |\n");
     fprintf(stderr, "                        RULESET_GEN_ROOTS | MLDSA_ACTIVE |\n");
     fprintf(stderr, "                        RULESET_GEN_TRIE | STORAGE_COPIES |\n");
-    fprintf(stderr, "                        RULESET_GEN_SLASH\n");
+    fprintf(stderr, "                        RULESET_GEN_SLASH | RULESET_GEN_GOV |\n");
+    fprintf(stderr, "                        STORAGE_FAIL_LIMIT\n");
     fprintf(stderr, "                        (the parameters the running consensus reads)\n");
     fprintf(stderr, "                  run without --value for per-param ranges\n");
     fprintf(stderr, "  storage consent (--owner <hex128> | --msig <descriptor>) --expiry <h> [--out <f>]\n");

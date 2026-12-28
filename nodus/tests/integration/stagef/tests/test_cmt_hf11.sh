@@ -14,8 +14,8 @@
 #     CYCLE  [PASS] at E = 15 / BPY 20 / grace 15/15 with the window-45 build
 #            (D8 0x31586f6ee7a6dd14), 01:49Z-03:31Z (1 h 42 min measured):
 #            proposals landed at 455, tally 500, effective 557 / 609; node 7
-#            (no id 28) stopped at 607 with UPDATE REQUIRED, the six agreed
-#            6/6, node 7 restarted on the id-28 build without a wipe and the
+#            (no id 29) stopped at 607 with UPDATE REQUIRED, the six agreed
+#            6/6, node 7 restarted on the id-29 build without a wipe and the
 #            full roots at 607-610 were identical on 7/7.
 #     MIXED  [PASS] at the same settings, 03:31Z-04:56Z: A7 = 367, the
 #            param-27 vote landed at 369 (node 7 frozen there), the six
@@ -44,7 +44,7 @@
 #   above): about 450 blocks to reach the generation-8
 #   edge (test_cmt_hf10.sh's ~500 for generation 7, plus one vote), then
 #   ~50 (proposals + votes landing) + 45 (the window) + ~40 (the effective-
-#   height margin) + ~50 (the id-28 stop, restart and catch-up) = ~185 more:
+#   height margin) + ~50 (the id-29 stop, restart and catch-up) = ~185 more:
 #   about 650 blocks. At 4 s per pumped block (timeout_commit 4 000 ms,
 #   stagef_env.sh) that is ~0.7 h; at the ~6.1 s per pumped block the README row
 #   of test_cmt_hf10.sh records (3 780 blocks in 6 h 24 min) about 1.1 h. The
@@ -55,7 +55,7 @@
 #   STAGEF_HF11_FULL_WINDOW=1.
 #   The scenario has three parts:
 #     CYCLE  the DEFAULT at E = 15 with the window-45 build: the edge and the
-#            whole cycle (steps 0-5 below). Needs the id-28 binary and a
+#            whole cycle (steps 0-5 below). Needs the id-29 binary and a
 #            bring-up on it (BINARIES).
 #     EDGE   at E = 720 (production constants) or STAGEF_HF11_EDGE_ONLY=1: the
 #            generation-8 edge only, on the ordinary build.
@@ -67,14 +67,14 @@
 #
 # BINARIES — exactly how the harness gets each
 #   NEW  = STAGEF_NODUS_BIN / STAGEF_NODUSCLI_BIN: the HF-11 build (this tree).
-#   ID28 = STAGEF_NODUS_BIN_ID28 (CYCLE only): `nodus-server-id28`, built by
-#          the same tree:  make nodus-server-id28   (nodus/CMakeLists.txt,
-#          the EVM-only block, beside test_gov_vote_id28). It is the ordinary
-#          nodus-server with the TEST-ONLY compile flag DNAC_TEST_KNOWS_ID_28
-#          on its chain-config object: its parameter-id space ends at 28
-#          instead of 27 and NOTHING ELSE differs (no rule, value or case for
-#          id 28; D8 and the ruleset hashes are the ordinary build's). The
-#          fleet that "knows id 28" is built from it; the ordinary NEW build is
+#   ID29 = STAGEF_NODUS_BIN_ID29 (CYCLE only): `nodus-server-id29`, built by
+#          the same tree:  make nodus-server-id29   (nodus/CMakeLists.txt,
+#          the EVM-only block, beside test_gov_vote_id29). It is the ordinary
+#          nodus-server with the TEST-ONLY compile flag DNAC_TEST_KNOWS_ID_29
+#          on its chain-config object: its parameter-id space ends at 29
+#          instead of 28 and NOTHING ELSE differs (no rule, value or case for
+#          id 29; D8 and the ruleset hashes are the ordinary build's). The
+#          fleet that "knows id 29" is built from it; the ordinary NEW build is
 #          the node that lacks it. Never deployed.
 #   G7   = STAGEF_NODUS_BIN_G7 (MIXED only): a nodus-server built from the
 #          commit the HF-11 work branched from, 3ee8dadff95bd6af8d41fe3aeac6c31c1c461fc8
@@ -87,8 +87,8 @@
 #            cmake -S <G7_TREE>/nodus -B <G7_TREE>/nodus/build-sg -DCMAKE_C_FLAGS="$SG"
 #            make -C <G7_TREE>/nodus/build-sg -j"$(nproc)" nodus-server
 #            export STAGEF_NODUS_BIN_G7=<G7_TREE>/nodus/build-sg/nodus-server
-#   CYCLE: bring the cluster up with  STAGEF_NODUS_BIN=$STAGEF_NODUS_BIN_ID28
-#          (all seven nodes start as the id-28 build); this script restarts
+#   CYCLE: bring the cluster up with  STAGEF_NODUS_BIN=$STAGEF_NODUS_BIN_ID29
+#          (all seven nodes start as the id-29 build); this script restarts
 #          node LAGGER (7) on STAGEF_NODUS_BIN (the ordinary build) before the
 #          proposals — an S22 database opens under both.
 #   MIXED: bring the cluster up with  STAGEF_NODUS_BIN=$STAGEF_NODUS_BIN_G7
@@ -107,14 +107,14 @@
 #                   "Quick start"), on nodus-server AND nodus-cli of ONE build.
 #                   EDGE production-constant run: no EPOCH / BPY flag, SAFETY
 #                   15, ERGONOMIC 720 (as test_cmt_hf10.sh). CYCLE: the short
-#                   run only (SKIP at E = 720: its id-28 arithmetic and pump
+#                   run only (SKIP at E = 720: its id-29 arithmetic and pump
 #                   length are laid out for E = 15). NODUS_EVM_ENABLED (the
-#                   generation-8 runtime table and nodus-server-id28 are
+#                   generation-8 runtime table and nodus-server-id29 are
 #                   EVM-only).
 #   environment   : STAGEF_EPOCH_LENGTH STAGEF_BLOCKS_PER_YEAR
 #                   STAGEF_CC_GRACE_SAFETY STAGEF_CC_GRACE_ERGONOMIC
 #                   STAGEF_NODUS_BIN STAGEF_NODUSCLI_BIN (bring-up and here),
-#                   STAGEF_NODUS_BIN_ID28 / STAGEF_NODUS_BIN_G7 (above),
+#                   STAGEF_NODUS_BIN_ID29 / STAGEF_NODUS_BIN_G7 (above),
 #                   STAGEF_HF11_MIXED (a separate bring-up), STAGEF_HF11_EDGE_ONLY
 #                   (the EDGE part alone at E = 15), STAGEF_HF11_FULL_WINDOW
 #                   (CYCLE at the production window 17 280, E = 15 only).
@@ -146,7 +146,7 @@
 #      pass the generation-8 edge, identical full roots at A-1, A, A+1 on 6/6.
 #   3. CYCLE (the default at E=15, window 45): after A, node LAGGER restarted on the
 #      ordinary build; node 1 proposes param 5 (GAS_PRICE_RAW_PER_UNIT, settings
-#      class) and node 2 proposes param 28 (the test id, chain-rule class, the
+#      class) and node 2 proposes param 29 (the test id, chain-rule class, the
 #      id-agnostic rule: effective not 0 / boundary / boundary + 1) in
 #      the SAME window (one open proposal per proposer, so they overlap); the
 #      two proposals are 2 rows in v2_gov_proposals, status OPEN, identical on
@@ -155,25 +155,25 @@
 #      each vote row identical on 7/7; the window crosses at least one epoch
 #      boundary (asserted from the heights, E = 15); at T = P + 17 280 both
 #      proposals are PASSED on 7/7 (status 3) and chain_config_history rows
-#      (5, eff5) and (28, eff28) with commit_block = T exist and are
-#      byte-identical on 7/7 (the ordinary node lacking id 28 judged the
+#      (5, eff5) and (29, eff29) with commit_block = T exist and are
+#      byte-identical on 7/7 (the ordinary node lacking id 29 judged the
 #      tally identically: the id-agnostic rule); v2_gov_* legs equal on 7/7.
 #   4. CYCLE, the lagging-binary stop: node LAGGER (ordinary build, does not
-#      know id 28) stops with a node fault while applying A28-1 (A28 = eff28)
+#      know id 29) stops with a node fault while applying A29-1 (A29 = eff29)
 #      and does NOT commit it: its log has "UPDATE REQUIRED - a committed
-#      chain_config row for parameter id 28 (effective <A28>)", its stored tip
-#      stays <= A28-2 across >= 5 fleet blocks; the six id-28 nodes pass A28
-#      and agree 6/6 (full roots at A28-2 .. A28+1). RECOVERY: node LAGGER is
-#      stopped and restarted on the id-28 build, NO WIPE; it catches up through
-#      A28 to the fleet tip and the full roots at A28-2 .. A28+1 and its tip
-#      are identical 7/7 (CMT_REPLAY_LAST_BLOCK_REAL_APP re-executed A28-1).
+#      chain_config row for parameter id 29 (effective <A29>)", its stored tip
+#      stays <= A29-2 across >= 5 fleet blocks; the six id-29 nodes pass A29
+#      and agree 6/6 (full roots at A29-2 .. A29+1). RECOVERY: node LAGGER is
+#      stopped and restarted on the id-29 build, NO WIPE; it catches up through
+#      A29 to the fleet tip and the full roots at A29-2 .. A29+1 and its tip
+#      are identical 7/7 (CMT_REPLAY_LAST_BLOCK_REAL_APP re-executed A29-1).
 #   5. No node log holds CMT_FAULT outside node LAGGER's expected stop.
 #
 # WHAT IT LEAVES BEHIND: $BASE_DIR/hf11/ (propose / vote / status logs); the
 #   cluster stays up for stagef_down.sh. After EDGE: generation 8 in force, no
 #   proposal. After CYCLE: param 5 = 7 effective at eff5 (gas price), a
-#   param-28 row, generation 8 — not reusable for another scenario; node 7
-#   keeps the id-28 binary. After MIXED: node 7 forked (frozen); the cluster is
+#   param-29 row, generation 8 — not reusable for another scenario; node 7
+#   keeps the id-29 binary. After MIXED: node 7 forked (frozen); the cluster is
 #   not reusable.
 #
 # HOW IT CAN LIE (false-pass modes)
@@ -186,7 +186,7 @@
 #     twice with >= 5 fleet blocks between; a node that merely stalled for
 #     another reason would pass it, which is why the log line and the missing
 #     row are required as well.
-#   - The id-28 build differs from the ordinary build only in CC_PARAM_MAX_ID
+#   - The id-29 build differs from the ordinary build only in CC_PARAM_MAX_ID
 #     (nodus_witness_chain_config.c); a defect in a path that id does not touch
 #     is invisible to the comparison.
 #   - When the CYCLE part did not run (E = 720, STAGEF_HF11_EDGE_ONLY, or the production window without STAGEF_HF11_FULL_WINDOW) its clauses did not run: rc 99.
@@ -214,7 +214,7 @@ die() { echo "[FAIL] $*" >&2; exit 1; }
 S_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SRV="$STAGEF_NODUS_BIN"
 CLI="$STAGEF_NODUSCLI_BIN"
-SRV_ID28="${STAGEF_NODUS_BIN_ID28:-}"
+SRV_ID29="${STAGEF_NODUS_BIN_ID29:-}"
 SRV_G7="${STAGEF_NODUS_BIN_G7:-}"
 MIXED="${STAGEF_HF11_MIXED:-0}"
 EDGE_ONLY="${STAGEF_HF11_EDGE_ONLY:-0}"
@@ -223,7 +223,7 @@ CYCLE=0                    # decided below, once the build's voting window is kn
 PARAM_HF2=7; PARAM_HF3=8; PARAM_GEN2=9; PARAM_EVM=14; PARAM_HF6=18
 PARAM_HF7=22; PARAM_TRIE=24; PARAM_SLASH=26; PARAM_GOV=27
 PARAM_GAS=5                # settings class
-PARAM_TEST28=28            # the test-only id (chain-rule class by default)
+PARAM_TEST29=29            # the test-only id (chain-rule class by default; 28 is the storage-offline setting, known to every build)
 GEN_2=2; GEN_EVM=3; GEN_4=4; GEN_5=5; GEN_6=6; GEN_7=7; GEN_8=8
 GRACE_MARGIN=5; WINDOW_MARGIN=5; CC_GUARD_GAP=4; PUMP_STOP_GAP=7
 A_MARGIN=20; A_ROOM=8
@@ -287,14 +287,14 @@ if [ "$MIXED" = 0 ] && [ "$EDGE_ONLY" = 0 ] && [ "$E" = "$E_SHORT" ]; then
     if [ "$WINDOW" -le 100 ] || [ "$FULL_WINDOW" = 1 ]; then CYCLE=1; fi
 fi
 if [ "$CYCLE" = 1 ]; then
-    if [ -z "$SRV_ID28" ] || [ ! -x "$SRV_ID28" ]; then
-        echo "[SKIP] STAGEF_NODUS_BIN_ID28 is unset or not executable ('$SRV_ID28') — the cycle part (the default at E=15, window $WINDOW) needs nodus-server-id28:"
-        echo "       make -C <tree>/nodus/build nodus-server-id28   (built in the EVM-only block of nodus/CMakeLists.txt);"
+    if [ -z "$SRV_ID29" ] || [ ! -x "$SRV_ID29" ]; then
+        echo "[SKIP] STAGEF_NODUS_BIN_ID29 is unset or not executable ('$SRV_ID29') — the cycle part (the default at E=15, window $WINDOW) needs nodus-server-id29:"
+        echo "       make -C <tree>/nodus/build nodus-server-id29   (built in the EVM-only block of nodus/CMakeLists.txt);"
         echo "       or run the EDGE part alone with STAGEF_HF11_EDGE_ONLY=1 on an ordinary bring-up"
         exit 99
     fi
-    if [ "$(readlink -f "$SRV_ID28")" = "$(readlink -f "$SRV")" ]; then
-        echo "[SKIP] STAGEF_NODUS_BIN_ID28 and STAGEF_NODUS_BIN are one binary — the lagging-binary stop needs two"
+    if [ "$(readlink -f "$SRV_ID29")" = "$(readlink -f "$SRV")" ]; then
+        echo "[SKIP] STAGEF_NODUS_BIN_ID29 and STAGEF_NODUS_BIN are one binary — the lagging-binary stop needs two"
         exit 99
     fi
 fi
@@ -630,14 +630,14 @@ stagef_cmt_pump_ready "$(db_of 1)" || die "the CLI-SPEND pump is not usable on t
 # A fresh bring-up already holds the genesis document's height-0 rows (W-C: params 5 and 6 at
 # effective 0, commit 0 — README "Final pre-testnet wipe W-C"); "fresh" means no row COMMITTED on
 # this chain (commit_block > 0) for a parameter this scenario votes or proposes.
-for p in "$PARAM_HF2" "$PARAM_HF3" "$PARAM_GEN2" "$PARAM_EVM" "$PARAM_HF6" "$PARAM_HF7" "$PARAM_TRIE" "$PARAM_SLASH" "$PARAM_GOV" "$PARAM_GAS" "$PARAM_TEST28"; do
+for p in "$PARAM_HF2" "$PARAM_HF3" "$PARAM_GEN2" "$PARAM_EVM" "$PARAM_HF6" "$PARAM_HF7" "$PARAM_TRIE" "$PARAM_SLASH" "$PARAM_GOV" "$PARAM_GAS" "$PARAM_TEST29"; do
     [ "$(sqlite3 "$ref_db0" "SELECT COUNT(*) FROM chain_config_history WHERE param_id = $p AND commit_block > 0;" 2>/dev/null || echo ERR)" = 0 ] \
         || die "node1 already holds a committed param-$p row — this scenario needs a fresh bring-up"
 done
 if [ "$MIXED" = 1 ]; then
     for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV_G7" || die "node$n is not running STAGEF_NODUS_BIN_G7 ($(readlink -f "$SRV_G7")) — bring the cluster up with it (header)"; done
 elif [ "$CYCLE" = 1 ]; then
-    for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV_ID28" || die "node$n is not running STAGEF_NODUS_BIN_ID28 ($(readlink -f "$SRV_ID28")) — bring the cluster up with it (header)"; done
+    for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV_ID29" || die "node$n is not running STAGEF_NODUS_BIN_ID29 ($(readlink -f "$SRV_ID29")) — bring the cluster up with it (header)"; done
 else
     for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV" || die "node$n is not running STAGEF_NODUS_BIN ($(readlink -f "$SRV")) — bring the cluster up with it"; done
 fi
@@ -775,39 +775,39 @@ if [ "$CYCLE" != 1 ]; then
     stagef_sentinel ASSERT_RUN
     echo ""
     echo "[MISSING COVERAGE] the propose -> vote -> tally -> effect cycle, a seat that stops voting, a window crossing epoch boundaries and the lagging-binary stop at A-1 of the test id were NOT RUN:"
-    echo "       they run by default at E=15 with the window-45 build on a bring-up with the id-28 binary (header); here E=$E, voting window $WINDOW blocks, STAGEF_HF11_EDGE_ONLY=$EDGE_ONLY. With the production window one window alone is >= $(( 17280 * 4 / 3600 )) h of pumping (computed; STAGEF_HF11_FULL_WINDOW=1). The EDGE part passed (7/7 at A=$A)."
+    echo "       they run by default at E=15 with the window-45 build on a bring-up with the id-29 binary (header); here E=$E, voting window $WINDOW blocks, STAGEF_HF11_EDGE_ONLY=$EDGE_ONLY. With the production window one window alone is >= $(( 17280 * 4 / 3600 )) h of pumping (computed; STAGEF_HF11_FULL_WINDOW=1). The EDGE part passed (7/7 at A=$A)."
     echo "       The mixed-fleet part needs STAGEF_HF11_MIXED=1 and its own bring-up. Exiting 99 (skip): the plan's harness bullet has NOT passed."
     exit 99
 fi
 
 # ── 4. CYCLE: the lagging binary is the ordinary build; two proposals overlap one window ──
-restart_on "$LAGGER" "$SRV" "$SRV_ID28"
+restart_on "$LAGGER" "$SRV" "$SRV_ID29"
 tip_now 1; wait_height_s "$(db_of "$LAGGER")" "$TIPV" 3 || die "node$LAGGER did not catch up on the ordinary build (stuck at $WH_TIP)"
 pump_to $(( A + 3 * E )); wait_all $(( A + 3 * E ))
 cc_guard 1
 P_TIP="$CCG_TIP"
 # effective heights: >= T + 1 + grace for a proposal that lands at most ~100 blocks after P_TIP
 EFF5=$(clear_of_boundary $(( P_TIP + 1 + WINDOW + 1 + GRACE_ERG + 40 )))
-EFF28=$(clear_of_boundary $(( EFF5 + 3 * E + 7 )))
-[ "$EFF28" -gt "$EFF5" ] || die "internal: EFF28 $EFF28 not above EFF5 $EFF5"
+EFF29=$(clear_of_boundary $(( EFF5 + 3 * E + 7 )))
+[ "$EFF29" -gt "$EFF5" ] || die "internal: EFF29 $EFF29 not above EFF5 $EFF5"
 gov_cli 1 "$LOGD/gov_propose_5.log" propose --param-id "$PARAM_GAS" --value 7 --effective "$EFF5"
-gov_cli 2 "$LOGD/gov_propose_28.log" propose --param-id "$PARAM_TEST28" --value 1 --effective "$EFF28"
+gov_cli 2 "$LOGD/gov_propose_29.log" propose --param-id "$PARAM_TEST29" --value 1 --effective "$EFF29"
 KEY5=$(printf '%08x%016x' "$PARAM_GAS" "$EFF5" | tr 'a-f' 'A-F')
-KEY28=$(printf '%08x%016x' "$PARAM_TEST28" "$EFF28" | tr 'a-f' 'A-F')
-wait_row_s "$(db_of 1)" "SELECT CASE WHEN COUNT(*) = 2 THEN 1 ELSE 0 END FROM v2_gov_proposals WHERE hex(pkey) IN ('$KEY5', '$KEY28');" 3 20 >/dev/null || die "the two proposals did not both land within 20 heights"
+KEY29=$(printf '%08x%016x' "$PARAM_TEST29" "$EFF29" | tr 'a-f' 'A-F')
+wait_row_s "$(db_of 1)" "SELECT CASE WHEN COUNT(*) = 2 THEN 1 ELSE 0 END FROM v2_gov_proposals WHERE hex(pkey) IN ('$KEY5', '$KEY29');" 3 20 >/dev/null || die "the two proposals did not both land within 20 heights"
 wait_all "$WR_TIP"
 same_gov "proposals landed"
 [ "$(grep -c '^p|' <<< "$GOV_REF")" = 2 ] || die "expected exactly two proposal rows, got: $GOV_REF"
 PH5=$(sed -n "s/^p|$KEY5:[0-9]*:\\([0-9]*\\):.*/\\1/p" <<< "$GOV_REF")
-PH28=$(sed -n "s/^p|$KEY28:[0-9]*:\\([0-9]*\\):.*/\\1/p" <<< "$GOV_REF")
-[[ "$PH5" =~ ^[0-9]+$ && "$PH28" =~ ^[0-9]+$ ]] || die "could not read the proposal heights from: $GOV_REF"
-T5=$(( PH5 + WINDOW )); T28=$(( PH28 + WINDOW ))
-[ "$EFF5" -ge $(( T5 + 1 + GRACE_ERG )) ] && [ "$EFF28" -ge $(( T28 + 1 + GRACE_SAF )) ] || die "internal: an effective height is below its tally block's grace floor (T5 $T5, T28 $T28) — $MSG_LAYOUT"
-echo "[ok] CYCLE: proposals landed (param 5 at $PH5, param 28 at $PH28), tally blocks T5=$T5 T28=$T28, effective $EFF5 / $EFF28; the window crosses $(( (T28 - PH28) / E )) epoch boundaries"
+PH29=$(sed -n "s/^p|$KEY29:[0-9]*:\\([0-9]*\\):.*/\\1/p" <<< "$GOV_REF")
+[[ "$PH5" =~ ^[0-9]+$ && "$PH29" =~ ^[0-9]+$ ]] || die "could not read the proposal heights from: $GOV_REF"
+T5=$(( PH5 + WINDOW )); T29=$(( PH29 + WINDOW ))
+[ "$EFF5" -ge $(( T5 + 1 + GRACE_ERG )) ] && [ "$EFF29" -ge $(( T29 + 1 + GRACE_SAF )) ] || die "internal: an effective height is below its tally block's grace floor (T5 $T5, T29 $T29) — $MSG_LAYOUT"
+echo "[ok] CYCLE: proposals landed (param 5 at $PH5, param 29 at $PH29), tally blocks T5=$T5 T29=$T29, effective $EFF5 / $EFF29; the window crosses $(( (T29 - PH29) / E )) epoch boundaries"
 # votes: nodes 1-6 yes on both; node LAGGER never votes
 for n in $(seq 1 $(( N - 1 ))); do
     gov_cli "$n" "$LOGD/gov_vote_5_node$n.log" vote --param-id "$PARAM_GAS" --effective "$EFF5" --option yes
-    gov_cli "$n" "$LOGD/gov_vote_28_node$n.log" vote --param-id "$PARAM_TEST28" --effective "$EFF28" --option yes
+    gov_cli "$n" "$LOGD/gov_vote_29_node$n.log" vote --param-id "$PARAM_TEST29" --effective "$EFF29" --option yes
 done
 wait_row_s "$(db_of 1)" "SELECT CASE WHEN COUNT(*) = 12 THEN 1 ELSE 0 END FROM v2_gov_votes;" 3 20 >/dev/null || die "the twelve vote rows did not all land within 20 heights"
 wait_all "$WR_TIP"
@@ -818,11 +818,11 @@ sl="$LOGD/status_before_tally.log"
 cat "$sl"
 [ "$(grep -c '^proposal parameter=' "$sl")" = 2 ] || die "governance status does not list the two open proposals (see $sl)"
 # the long wait: by block distance only (progress-bounded), never a timeout
-T_LAST=$(( T5 > T28 ? T5 : T28 ))                  # the later of the two tally blocks
-echo "[info] pumping to max(T5, T28) + 1 = $(( T_LAST + 1 )): $(( T_LAST + 1 - $(tip_of 1) )) blocks (>= $(( (T_LAST + 1 - $(tip_of 1)) * 4 / 3600 )) h at 4 s/block — computed; the hf10 run's measured pace was about 6 s/block)"
+T_LAST=$(( T5 > T29 ? T5 : T29 ))                  # the later of the two tally blocks
+echo "[info] pumping to max(T5, T29) + 1 = $(( T_LAST + 1 )): $(( T_LAST + 1 - $(tip_of 1) )) blocks (>= $(( (T_LAST + 1 - $(tip_of 1)) * 4 / 3600 )) h at 4 s/block — computed; the hf10 run's measured pace was about 6 s/block)"
 pump_to $(( T_LAST + 1 )); wait_all $(( T_LAST + 1 ))
 # the tally
-for k in "$KEY5" "$KEY28"; do
+for k in "$KEY5" "$KEY29"; do
     for n in "${ALIVE[@]}"; do
         st=$(sqlite3 "$(db_of "$n")" "SELECT status FROM v2_gov_proposals WHERE hex(pkey) = '$k';" 2>/dev/null || echo ERR)
         [ "$st" = 3 ] || die "node$n: the proposal $k has status '$st' after its tally block, expected 3 (passed: participation 6/7, yes 6/7 of the power)"
@@ -831,44 +831,44 @@ done
 same_gov "after the tally"
 wait_cc_row "$PARAM_GAS" "$EFF5" 7 5
 [ "$CC_CB" = "$T5" ] || die "the param-5 row's commit_block is $CC_CB, expected the tally block $T5"
-wait_cc_row "$PARAM_TEST28" "$EFF28" 1 5
-[ "$CC_CB" = "$T28" ] || die "the param-28 row's commit_block is $CC_CB, expected the tally block $T28"
-for x in $(( T5 - 1 )) "$T5" $(( T5 + 1 )) $(( T28 - 1 )) "$T28" $(( T28 + 1 )); do same_at "$x" "tally-at-height-$x"; done
-echo "[ok] CYCLE: both proposals PASSED on 7/7 at their tally blocks with a silent seat; the history rows (5, $EFF5) and (28, $EFF28) are byte-identical on 7/7 — the ordinary build that lacks id 28 judged the tally identically"
+wait_cc_row "$PARAM_TEST29" "$EFF29" 1 5
+[ "$CC_CB" = "$T29" ] || die "the param-29 row's commit_block is $CC_CB, expected the tally block $T29"
+for x in $(( T5 - 1 )) "$T5" $(( T5 + 1 )) $(( T29 - 1 )) "$T29" $(( T29 + 1 )); do same_at "$x" "tally-at-height-$x"; done
+echo "[ok] CYCLE: both proposals PASSED on 7/7 at their tally blocks with a silent seat; the history rows (5, $EFF5) and (29, $EFF29) are byte-identical on 7/7 — the ordinary build that lacks id 29 judged the tally identically"
 for n in "${ALIVE[@]}"; do
     gl="$LOGD/status_node${n}_after_tally.log"
     "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$n")" governance status --status passed > "$gl" 2>&1 || die "governance status --status passed on node$n failed (see $gl)"
     [ "$(grep -c '^proposal parameter=.*status=passed' "$gl")" = 2 ] || die "node$n's governance status does not list the two PASSED proposals (see $gl)"
 done
 
-# ── 5. CYCLE: the lagging-binary stop at A28-1 and the restart recovery ──
+# ── 5. CYCLE: the lagging-binary stop at A29-1 and the restart recovery ──
 pump_to $(( EFF5 + 2 )); wait_all $(( EFF5 + 2 ))
-# node LAGGER lacks id 28: it must stop at A28-1 without committing it, the six continue
+# node LAGGER lacks id 29: it must stop at A29-1 without committing it, the six continue
 ALIVE_ALL=("${ALIVE[@]}")
 ALIVE=(); for n in $(seq 1 $(( N - 1 ))); do ALIVE+=("$n"); done
-pump_to $(( EFF28 + 3 )); wait_all $(( EFF28 + 3 ))
+pump_to $(( EFF29 + 3 )); wait_all $(( EFF29 + 3 ))
 lt1=$(tip_of "$LAGGER"); tip_now 1; ft1="$TIPV"
 pump_to $(( ft1 + 5 )); wait_all $(( ft1 + 5 ))
 lt2=$(tip_of "$LAGGER")
 [ "$lt1" = "$lt2" ] || die "node$LAGGER's tip moved ($lt1 -> $lt2) while the six advanced — it is not stopped"
-[ "$lt2" -le $(( EFF28 - 2 )) ] || die "node$LAGGER's stored tip is $lt2, past A28-2 = $(( EFF28 - 2 )) — it committed A28-1 (the stop must come BEFORE the commit)"
-grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST28 (effective $EFF28)" "$(node_log "$LAGGER")" \
-    || grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST28 (effective $EFF28)" "$(stagef_node_dir "$LAGGER")/nodus.log" \
-    || die "node$LAGGER's log carries no 'UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST28 (effective $EFF28)' line"
-for x in $(( EFF28 - 2 )) $(( EFF28 - 1 )) "$EFF28" $(( EFF28 + 1 )); do same_at "$x" "six-nodes-at-height-$x"; done
-echo "[ok] LAGGING BINARY: node$LAGGER (does not know id $PARAM_TEST28) stopped with its stored tip at $lt2 <= A28-2 = $(( EFF28 - 2 )), the UPDATE REQUIRED line logged, while the six passed A28=$EFF28 and agree 6/6"
-# recovery: restart on the id-28 build, no wipe
-restart_on "$LAGGER" "$SRV_ID28" "$SRV" 1
+[ "$lt2" -le $(( EFF29 - 2 )) ] || die "node$LAGGER's stored tip is $lt2, past A29-2 = $(( EFF29 - 2 )) — it committed A29-1 (the stop must come BEFORE the commit)"
+grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST29 (effective $EFF29)" "$(node_log "$LAGGER")" \
+    || grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST29 (effective $EFF29)" "$(stagef_node_dir "$LAGGER")/nodus.log" \
+    || die "node$LAGGER's log carries no 'UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM_TEST29 (effective $EFF29)' line"
+for x in $(( EFF29 - 2 )) $(( EFF29 - 1 )) "$EFF29" $(( EFF29 + 1 )); do same_at "$x" "six-nodes-at-height-$x"; done
+echo "[ok] LAGGING BINARY: node$LAGGER (does not know id $PARAM_TEST29) stopped with its stored tip at $lt2 <= A29-2 = $(( EFF29 - 2 )), the UPDATE REQUIRED line logged, while the six passed A29=$EFF29 and agree 6/6"
+# recovery: restart on the id-29 build, no wipe
+restart_on "$LAGGER" "$SRV_ID29" "$SRV" 1
 ALIVE=("${ALIVE_ALL[@]}")
 tip_now 1
-wait_height_s "$(db_of "$LAGGER")" "$TIPV" 3 || die "node$LAGGER did not catch up after the restart on the id-28 build (stuck at $WH_TIP)"
+wait_height_s "$(db_of "$LAGGER")" "$TIPV" 3 || die "node$LAGGER did not catch up after the restart on the id-29 build (stuck at $WH_TIP)"
 wait_all $(( TIPV + 1 ))
-for x in $(( EFF28 - 2 )) $(( EFF28 - 1 )) "$EFF28" $(( EFF28 + 1 )); do same_at "$x" "recovered-at-height-$x"; done
-echo "[ok] RECOVERY: node$LAGGER, restarted on the id-28 build with NO wipe, re-executed A28-1 and agrees 7/7 (full roots at A28-2 .. A28+1)"
+for x in $(( EFF29 - 2 )) $(( EFF29 - 1 )) "$EFF29" $(( EFF29 + 1 )); do same_at "$x" "recovered-at-height-$x"; done
+echo "[ok] RECOVERY: node$LAGGER, restarted on the id-29 build with NO wipe, re-executed A29-1 and agrees 7/7 (full roots at A29-2 .. A29+1)"
 for n in "${ALIVE[@]}"; do
     if [ "$n" != "$LAGGER" ] && grep -q 'CMT_FAULT' "$(node_log "$n")"; then die "node$n's log holds CMT_FAULT"; fi
 done
 stagef_sentinel ASSERT_RUN
 stagef_sentinel PASS
 echo ""
-echo "[PASS] HF-11: the generation-8 edge on 7/7; two overlapping proposals passed their window with one seat silent; the ordinary build stopped at A28-1 of an id it does not know and rejoined by restart. E=$E, SAFETY grace $GRACE_SAF — the logic, not the production grace; the voting window was $WINDOW blocks$([ "$WINDOW" = 17280 ] && echo ' (the production window)' || echo ' (the TEST window, its own D8)')."
+echo "[PASS] HF-11: the generation-8 edge on 7/7; two overlapping proposals passed their window with one seat silent; the ordinary build stopped at A29-1 of an id it does not know and rejoined by restart. E=$E, SAFETY grace $GRACE_SAF — the logic, not the production grace; the voting window was $WINDOW blocks$([ "$WINDOW" = 17280 ] && echo ' (the production window)' || echo ' (the TEST window, its own D8)')."

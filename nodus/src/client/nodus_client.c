@@ -6088,6 +6088,13 @@ static int st_status_map(cbor_decoder_t *d, size_t mc,
             }
             out->n_listed = it.count;
             have |= 128u;
+        } else if (KEY_EQ(k, "fl")) {
+            /* OPTIONAL: the limit of chain setting 28 in effect at "es"
+             * (storage-offline rule). Not part of either required mask: an
+             * older node never sends it. A value outside 3..72 is no limit
+             * any node could have in effect: the reply is refused. */
+            if (v3d_u64(&dec, 72, &v) != 0 || v < 3) goto bad;
+            out->fail_limit = (uint32_t)v;
         } else if (KEY_EQ(k, "st")) {
             if (v3d_u64(&dec, 3, &v) != 0 || v == 0) goto bad;
             out->status = (uint8_t)v;
@@ -6122,6 +6129,8 @@ static int st_status_map(cbor_decoder_t *d, size_t mc,
     /* found ⇔ the reply carries the whole row */
     if (out->found ? row != 127u : row != 0u) goto bad;
     if (out->epoch_start > out->committed_height) goto bad;
+    if (out->fail_limit != 0 && out->epoch_start == 0) goto bad;  /* "fl" names
+                                                   * the rule at a boundary */
     if (!out->set_exists && (out->set_count != 0 || out->member)) goto bad;
     if (out->member && !out->found) goto bad;   /* rows never vanish     */
     if (!out->member && out->n_segments != 0) goto bad;
@@ -6223,8 +6232,10 @@ int nodus_dnac_storage_by_owner_decode(const uint8_t *raw, size_t raw_len,
         if (!s->found) goto bad;                /* a listed row exists   */
         if (s->committed_height != out->committed_height) goto bad;
         if (s->epoch_start != f->epoch_start ||
-            s->set_exists != f->set_exists || s->set_count != f->set_count)
-            goto bad;                           /* one storage_set(H)    */
+            s->set_exists != f->set_exists || s->set_count != f->set_count ||
+            s->fail_limit != f->fail_limit)
+            goto bad;                           /* one storage_set(H), one
+                                                 * rule at its boundary   */
         if (owner_hex && strcmp(s->payee, owner_hex) != 0) goto bad;
     }
     return 0;

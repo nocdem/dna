@@ -179,6 +179,9 @@ typedef struct {
     int      asker_state[NM];/* 0 not asked, 1 proven ACTIVE, 2 unknown,
                               * 3 proven absent, 4 proven EXITING              */
     uint64_t grace;          /* own grace_until (in grace while > H)           */
+    uint32_t fail;           /* own fail_streak in set(H)                      */
+    uint32_t limit;          /* the value of chain setting 28 at H: 0 = no row,
+                              * the OLD rule (limit 3); 3..72 = the new rule   */
     unsigned seat_n;         /* seats of H + 2: this many of seat_idx; 0 = the
                               * members 0, 1, 2                                */
     unsigned seat_idx[4];
@@ -205,6 +208,11 @@ static nls_ctx_t *ctx_make(nls_t *hub, const cspec_t *s, uint64_t h) {
     sa->set_h.grace_until = calloc(NM, sizeof(uint64_t));
     memcpy(sa->set_h.fp, g_fp, (size_t)NM * 64);
     if (s->me < NM) sa->set_h.grace_until[s->me] = s->grace;
+    if (s->me < NM) sa->set_h.fail_streak[s->me] = s->fail;
+    /* the storage rule at H, as nodus_sa_build computes it from the chain
+     * config rows: no row = the old rule, else the value of setting 28 */
+    (void)nodus_storage_rule_of(s->limit != 0, s->limit, &sa->rule_h);
+    sa->rule_prev = sa->rule_h;
     sa->n_seg = NSEG;
     sa->seg = calloc(NSEG, sizeof(*sa->seg));
     sa->hn[0] = calloc(NSEG, 1);
@@ -823,6 +831,51 @@ static int group_delete(void) {
     }
     nls_ctx_release(c);
     nls_free(hub);
+
+    /* the limit is the chain's (setting 28), read from the context's rule at H:
+     * a node that still holds its place deletes, one that lost it keeps its
+     * files, whichever limit is in force. Counters from 3 to below the limit
+     * and at or above it; L = 24 beside the old rule and a row of 3. */
+    {
+        static const struct { uint32_t limit, fail; nodus_retain_why_t want;
+                              const char *what; } t[] = {
+            { 0, 2, NODUS_RETAIN_DELETE,  "old rule, counter 2: it is placed" },
+            { 0, 3, NODUS_RETAIN_SKIPPED, "old rule, counter 3: skipped, keeps" },
+            { 0, 5, NODUS_RETAIN_SKIPPED, "old rule, counter 5: skipped, keeps" },
+            { 3, 2, NODUS_RETAIN_DELETE,  "a row of 3, counter 2: placed" },
+            { 3, 3, NODUS_RETAIN_SKIPPED, "a row of 3, counter 3: skipped" },
+            { 24, 3, NODUS_RETAIN_DELETE,  "L = 24, counter 3: still placed, deletes" },
+            { 24, 5, NODUS_RETAIN_DELETE,  "L = 24, counter 5: still placed, deletes" },
+            { 24, 23, NODUS_RETAIN_DELETE, "L = 24, counter 23: one below, deletes" },
+            { 24, 24, NODUS_RETAIN_SKIPPED, "L = 24, counter 24: skipped, keeps" },
+            { 24, 35, NODUS_RETAIN_SKIPPED, "L = 24, counter 35 (L + 11): keeps" },
+            { 72, 71, NODUS_RETAIN_DELETE,  "L = 72, counter 71: deletes" },
+            { 72, 72, NODUS_RETAIN_SKIPPED, "L = 72, counter 72: keeps" },
+        };
+        uint64_t d3[10] = { 4, 5, 20, 21, 22, 23, 24, 25, 26, 27 };
+
+        for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+            nls_t *h2 = nls_new();
+            nls_ctx_t *c2;
+
+            memset(&s, 0, sizeof(s));
+            s.me = ME_I;
+            s.boundary = H;
+            s.seats_known = 1;
+            s.hold_n = 3;
+            s.fail = t[i].fail;
+            s.limit = t[i].limit;
+            c2 = ctx_make(h2, &s, H + 5);
+            (void)nls_publish(h2, c2);
+            c2 = nls_acquire(h2);
+            (void)nls_note_trusted(h2, H + 6);
+            snprintf(g_ctx, sizeof(g_ctx), "delete by the limit: %s", t[i].what);
+            CHECK(nlsh_delete_next(h2, c2, &caps, 1, d3, 10, NULL, 0,
+                                   g_fp[ME_I], &k) == t[i].want, t[i].what);
+            nls_ctx_release(c2);
+            nls_free(h2);
+        }
+    }
     return 0;
 }
 

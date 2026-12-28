@@ -137,7 +137,9 @@
  *               not at 14.9 s, its request goes to the peer added after.
  *  retention    the pure decision of 5.6 / 5.10: each condition of
  *               "Deletion" alone blocks it (not verified, height moved, no
- *               assignment, not in the set, fail_streak 3), the 7 newest
+ *               assignment, not in the set, fail_streak at the limit the
+ *               caller hands in: 3, 4, 24, 72 each with a counter below and
+ *               at / above it; limit 0, 2, 73: nothing deleted), the 7 newest
  *               complete files stay, the hold list stays, a number above the
  *               newest published segment stays, a busy file stays, the
  *               smallest other one goes; bad input; the count of `status`
@@ -1417,6 +1419,7 @@ static nodus_retain_in_t ret_base(const uint64_t *disk, size_t nd) {
     in.assigned = 1;
     in.own_in_set = 1;
     in.own_fail_streak = 0;
+    in.own_fail_limit = 3;       /* the old rule's limit; tests pass others */
     in.newest_published = 100;
     in.on_disk = disk;
     in.n_disk = nd;
@@ -1478,6 +1481,52 @@ static int t_retention(void) {
     CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_SKIPPED, "fail_streak 3: skipped, keeps its files");
     in.own_fail_streak = 1000;
     CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_SKIPPED, "and above");
+
+    /* the limit is the caller's (chain setting 28, storage-offline rule).
+     * Both wrong sides: a node that still holds its place must not delete, a
+     * node that lost it must. L = 24 beside 3 and the ends of the range 3..72;
+     * each with a counter from 3 to below L and one at or above L. */
+    {
+        static const struct { uint32_t limit, below, at; } c[] = {
+            { 3, 2, 3 }, { 4, 3, 4 }, { 24, 23, 24 }, { 72, 71, 72 }
+        };
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            in = ret_base(disk10, 10);
+            in.own_fail_limit = c[i].limit;
+            in.own_fail_streak = c[i].below;
+            CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_DELETE && k == 91,
+                  "below its limit: it holds its place and deletes");
+            in.own_fail_streak = c[i].at;
+            CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_SKIPPED,
+                  "at its limit: skipped, keeps its files");
+            in.own_fail_streak = c[i].at + 5;
+            CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_SKIPPED,
+                  "above its limit: skipped, keeps its files");
+        }
+        /* a counter of 3 .. 23 is the place of a node under L = 24, and a
+         * skipped one under the old limit 3: the SAME counter, the other
+         * limit, the other answer - so the wrong limit would show here */
+        in = ret_base(disk10, 10);
+        in.own_fail_streak = 5;
+        in.own_fail_limit = 24;
+        CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_DELETE,
+              "counter 5, limit 24: still placed, deletes");
+        in.own_fail_limit = 3;
+        CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_SKIPPED,
+              "counter 5, limit 3: skipped, keeps (a node never deletes by a "
+              "limit it was not given)");
+        /* a limit nobody could have read: no input at all, nothing deleted */
+        in = ret_base(disk10, 10);
+        in.own_fail_limit = 0;
+        CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_BAD_INPUT,
+              "limit 0 (a struct that was never filled): nothing is deleted");
+        in.own_fail_limit = 2;
+        CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_BAD_INPUT,
+              "limit 2: below the range, nothing is deleted");
+        in.own_fail_limit = 73;
+        CHECK(nodus_retain_next_delete(&in, &k) == NODUS_RETAIN_BAD_INPUT,
+              "limit 73: above the range, nothing is deleted");
+    }
 
     /* bad input */
     in = ret_base(disk10, 10);

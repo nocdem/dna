@@ -57,9 +57,10 @@ COMMIT_DIR="/usr/local/share/nodus-light"
 COMMIT_FILE="$COMMIT_DIR/install-commit"
 PORT=4004
 # Free disk space (GB) the node needs. Equal to NSV_NEED_FREE_GB in
-# nodus/tools/nodus_storage_view.h (the Windows window's number); the test
+# nodus/tools/nodus_storage_view.h (the Windows window's number; the derivation
+# of the number is there, storage-offline plan section 6); the test
 # nodus/tests/scripts/test_install_light.sh compares the two.
-NEED_FREE_GB=50
+NEED_FREE_GB=150
 # Machine types this installer accepts. One place: another type is added here
 # once the program has been built and run on it.
 SUPPORTED_ARCHES="x86_64"

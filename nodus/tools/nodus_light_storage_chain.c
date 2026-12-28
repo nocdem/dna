@@ -782,7 +782,9 @@ static nls_state_t own_state(const nodus_sa_ctx_t *c, const uint8_t me[64],
     if (fail_out) *fail_out = fs;
     if (r->row.status == DNA_V2_STORAGE_ACTIVE) {
         if (!in_h) return NLS_ST_WAITING;
-        return fs >= NODUS_RETAIN_SKIP_STREAK ? NLS_ST_SKIPPED : NLS_ST_ACTIVE;
+        /* skipped = the counter has reached the limit of the storage rule at
+         * the boundary of set(H) (chain setting 28; 3 under the old rule) */
+        return fs >= c->rule_h.fail_limit ? NLS_ST_SKIPPED : NLS_ST_ACTIVE;
     }
     /* outside set(H) too: a node that leaves before its first frozen set is
      * released at the next boundary, not yet */
@@ -1292,8 +1294,13 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
                 newer++;
                 break;
             case A_ROLE: {                /* proven, so no node can help     */
+                /* a chain setting this program does not know is in effect
+                 * (storage-offline plan 5.4 point 5): the same words as
+                 * "the network has a newer release" */
                 nls_state_t s = res->why == NODUS_SA_EPOCH_LENGTH_DIFFERS
-                          ? NLS_ST_EPOCH_DIFFERS : NLS_ST_ROLE_REFUSED;
+                          ? NLS_ST_EPOCH_DIFFERS
+                          : res->why == NODUS_SA_UNKNOWN_SETTING
+                          ? NLS_ST_UPDATE_REQUIRED : NLS_ST_ROLE_REFUSED;
                 st->failures++;
                 res->out = NLSC_OUT_ROLE;
                 status_set(st, hub, s, NULL, res, t0);

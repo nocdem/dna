@@ -176,6 +176,52 @@
  *   unchanged for every member (reading of "nothing moves for that
  *   epoch").
  *
+ * ── THE RULE OF SETTING 28 (STORAGE_FAIL_LIMIT; decisions 2026-12-25-
+ *    storage-offline-rule.md, 2026-12-25-storage-offline-limit-24.md;
+ *    build conditions docs/plans/2026-12-25-storage-offline-build-
+ *    conditions.md §2) ─────────────────────────────────────────────────
+ *   The text above (3 failed epochs → skipped, return after 12 epochs at
+ *   15, no pay and no probe in grace) is the OLD RULE. It governs every
+ *   height at which no row of param 28 with a value in [3, 72] and
+ *   effective_block <= X is in effect — a chain that never votes 28 runs
+ *   it forever, byte for byte (nodus_witness_storage_rule_at,
+ *   nodus_storage_rule_of). From the first such height the NEW rule at
+ *   L = the row's value governs; it changes four things:
+ *     K2   a member is skipped after L failed epochs in a row (counter
+ *          >= L), not 3: the eligible list of set(B) and the selector
+ *          take the limit of the rule AT B (placement, who holds files);
+ *     K5   a skipped member does not come back after a fixed 12 epochs:
+ *          its counter goes up by 1 at every settled epoch until it
+ *          WAITS at L + 11 (the epoch that brings it there does not itself
+ *          reset it), and only an epoch in which it was SEEN resets it to
+ *          0 (a counter above L + 11, after a vote that lowers L, comes
+ *          down to L + 11);
+ *     K9   a member in grace is asked over its hold list like any other:
+ *          an OK epoch is paid and the counter becomes 0; NOT OK leaves a
+ *          counter of 0 at 0 and steps a counter above 0 as outside
+ *          grace; no evidence leaves it; the member's weight is in W only
+ *          in an epoch in which its verdict is OK (W is summed behind the
+ *          verdicts); a member in grace is in the eligible list, so the
+ *          asking side and the answering side switch together;
+ *     K5a  the reset by an OK epoch holds in grace as well.
+ *   Everything about epoch (H, H+E] — who is asked, the verdict, the
+ *   weight, the counter step — follows the rule AT H (generations up to 5
+ *   and the generation-6 transition, replayed, always follow the old
+ *   rule); everything about who holds files at boundary B follows the rule
+ *   AT B. The settlement table, per member, is
+ *   nodus_storage_fail_streak_step (nodus_storage_pure.h).
+ *   A member that holds nothing (hold = 0) and has a counter >= L is
+ *   "seen" or "not seen" by an OK / NOT OK verdict over the question of
+ *   its presence. The evidence is the reporter's (package 4,
+ *   nodus_witness_storage_reporter.h "THE PRESENCE QUESTION"): a validator
+ *   asks such a member — its FROZEN counter in set(H) at or above L and
+ *   its hold list for H empty — and sets its bit to 1 only when the
+ *   member answers code 9 in time from its registered key. A member whose
+ *   frozen counter was below L when set(H) froze (it reached L through
+ *   the settlement of epoch H - E, after the freeze) is not asked: its bit
+ *   is 0, so its verdict is NOT OK (or NO EVIDENCE) and it steps toward
+ *   L + 11 as the table says. Under the old rule no such question exists.
+ *
  * @file nodus_witness_v2_storage.h
  */
 
@@ -244,6 +290,28 @@ int nodus_witness_storage_limits_at(nodus_witness_t *w, uint64_t epoch_start,
  *  is corrupt state. @return 0 / -1 (read fault or a value out of range). */
 int nodus_witness_storage_copies_at(nodus_witness_t *w, uint64_t boundary,
                                     uint32_t *copies_out);
+
+/** The storage rule in force at height X (header "THE RULE OF SETTING
+ *  28"): the latest row of chain_config param 28 (STORAGE_FAIL_LIMIT)
+ *  with effective_block <= X, through nodus_chain_config_get_u64 (0 found
+ *  / 1 none / -1 fault). No row, or a value outside [3, 72], is the OLD
+ *  rule; a value in range is the new rule at L = value
+ *  (nodus_storage_rule_of). A read fault (-1 of the reader) is a node
+ *  FAULT here, never a default. Pass the height the rule is read AT:
+ *  H for everything about epoch (H, H+E], the boundary B for who holds
+ *  files at B. @return 0 (*out set) / -1 fault (*out untouched). */
+int nodus_witness_storage_rule_at(nodus_witness_t *w, uint64_t X,
+                                  nodus_storage_rule_t *out);
+
+/** The rule that governs epoch (H, H+E] as the settlement and the eligible
+ *  list read it: the OLD rule below generation 6 (param 24 not in effect at
+ *  H), else nodus_witness_storage_rule_at(H). The reporter reads it once
+ *  when it opens epoch H to decide whether a member with an empty hold
+ *  list is asked the presence question (nodus_storage_presence_question).
+ *  @return 0 (*out set) / -1 fault (*out is the old rule: the caller asks
+ *  no presence question for that epoch). */
+int nodus_witness_storage_epoch_rule(nodus_witness_t *w, uint64_t H,
+                                     nodus_storage_rule_t *out);
 
 /** HF-9 plan §7.2 step 6 / §8.6 E-s1..E-s3, run by the generation-6 edge
  *  inside the edge block `h` (= A-1, not a boundary), after the capture
@@ -321,7 +389,18 @@ int nodus_witness_storage_boundary_apply(
  *  out->n_published segments were published at THIS boundary), applies the
  *  K9 grace from the assignment counts, writes the set rows and
  *  v2_storage_member_epoch(B). `R` = param 25 at B. Runs inside the
- *  caller's transaction. @return 0 / -2 FAULT. */
+ *  caller's transaction. @return 0 / -2 FAULT.
+ *
+ *  `fail_limit` = the limit of the rule at B (nodus_witness_storage_rule_at
+ *  (B).fail_limit; 3 for the old rule): a member whose frozen fail_streak
+ *  is >= it is not eligible for placement, in the eligible list that
+ *  builds the basis and in the selector. nodus_witness_storage_freeze_gen6
+ *  is the same call with the OLD rule's limit (3) — for callers that
+ *  predate setting 28; the boundary calls the _rule form. */
+int nodus_witness_storage_freeze_gen6_rule(nodus_witness_t *w, uint64_t B,
+                                           uint32_t R, uint32_t fail_limit,
+                                           uint32_t set_cap,
+                                           nodus_storage_boundary_t *out);
 int nodus_witness_storage_freeze_gen6(nodus_witness_t *w, uint64_t B,
                                       uint32_t R, uint32_t set_cap,
                                       nodus_storage_boundary_t *out);
@@ -453,25 +532,29 @@ int nodus_storage_grace_counts(uint64_t H, uint64_t E,
  * for a member — is declared in storage/nodus_storage_pure.h. */
 
 /** THE eligibility rule (pure; header "ELIGIBILITY"): segment k is
- *  eligible for member m of storage_set(H) in epoch (H, H+E] iff m is not
- *  in grace (nodus_storage_in_grace(H, grace_until) == 0) and (in_cur or
- *  in_prev), where in_cur = m ∈ holders(k, set(H)) and in_prev =
- *  published_height(k) <= H − E ∧ m ∈ holders(k, set(H−E)). The
+ *  eligible for member m of storage_set(H) in epoch (H, H+E] iff grace
+ *  does not remove m (nodus_storage_grace_gate(rule, H, grace_until) ==
+ *  0: not in grace, or the rule pays in grace) and (in_cur or in_prev),
+ *  where in_cur = m ∈ holders(k, set(H)) and in_prev = published_height(k)
+ *  <= H − E ∧ m ∈ holders(k, set(H−E)). `rule` = the rule at H. The
  *  settlement weights, the reporter's probe list and the probed node's
  *  answer all go through it (nodus_witness_storage_eligible_segments).
  *  @return 1 eligible / 0 not. */
-int nodus_storage_member_eligible(uint64_t H, uint64_t grace_until,
+int nodus_storage_member_eligible(const nodus_storage_rule_t *rule,
+                                  uint64_t H, uint64_t grace_until,
                                   int in_cur, int in_prev);
 
-/** fail_streak after one SETTLED epoch (pure; header "SETTLEMENT",
- *  bytes item 4 + K5 + K5a). `old` the live value, `had_eligible` 1 iff
- *  the member's weight in the epoch is > 0, `ok` the verdict. In order:
- *  had_eligible and OK → 0 whatever old (K5a); else old ≥ 3
- *  (DNA_V2_STORAGE_FAIL_LIMIT) → old + 1, or 0 when that would be
+/** fail_streak after one SETTLED epoch under the OLD rule (pure; header
+ *  "SETTLEMENT", bytes item 4 + K5 + K5a). `old` the live value,
+ *  `had_eligible` 1 iff the member's weight in the epoch is > 0, `ok` the
+ *  verdict. In order: had_eligible and OK → 0 whatever old (K5a); else
+ *  old ≥ 3 (DNA_V2_STORAGE_FAIL_LIMIT) → old + 1, or 0 when that would be
  *  NODUS_STORAGE_FAIL_RETURN or more; else had_eligible (NOT OK) →
  *  old + 1; else unchanged. Not called under a failed F1 floor (nothing
  *  moves), nor for a member in grace or with a NO_EVIDENCE verdict
- *  (unchanged); `ok` is 1 for OK, 0 for NOT_OK. */
+ *  (unchanged); `ok` is 1 for OK, 0 for NOT_OK. It is
+ *  nodus_storage_fail_streak_step with the old rule (nodus_storage_pure.h
+ *  holds the one implementation and the step of the new rule). */
 uint32_t nodus_storage_fail_streak_next(uint32_t old, int had_eligible,
                                         int ok);
 

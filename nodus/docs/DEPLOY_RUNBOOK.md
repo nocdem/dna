@@ -1711,7 +1711,11 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
    `<H>` is not 0, `<H>` and `<H> − 1` are not epoch boundaries (`<H> % 720 ∉ {0, 1}` in a production build). Retired ids
    (1, 2, 3, 16), id 0 and the genesis band 200-202 are refused. For a defined id the scalar and stateful rules of the
    committee-approved path apply (the same facts). Every parameter's `value` is the one its record names (a fork id: the vote
-   literal printed by the CLI usage and the startup line).
+   literal printed by the CLI usage and the startup line). Id 28 `STORAGE_FAIL_LIMIT` is the one id that
+   becomes "defined" by a fact instead of a generation (below, "Setting 28"): until a row with a value of
+   3 to 72 is in effect at the height of the block that is judged, it is judged as an undefined id (above:
+   value not judged, single use); from that height on its value is judged against [3, 72] and there is no
+   single-use rule.
 3. **Vote.** While `P < h ≤ T` each validator seated in the governing committee at the vote's block votes ONCE per proposal:
    `nodus-cli -i <node identity dir> governance vote --param <NAME> | --param-id <N> --effective <H> --option yes|no|abstain|no-with-veto`.
    A vote cannot be changed; delegators do not vote (their validator's power counts). Watch the count with
@@ -1721,7 +1725,10 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
 4. **Tally at the end of block T.** Participation (yes + no + abstain + veto) of at least 1/3 of the governing committee's
    power; no-with-veto at most 1/3 of the power that voted; then, by class — chain-rule (ids 7, 8, 9, 14, 17, 18, 22, 23, 24,
    26, 27 and every id not listed, including a later fork's): `3 · yes ≥ 2 · (yes + no + veto)`; settings (4, 5, 6, 10-13, 15,
-   19-21, 25): `yes > no + veto` (abstain is outside both). A passing proposal is re-judged at T (grace floor, bound `B`,
+   19-21, 25): `yes > no + veto` (abstain is outside both). Id 28 is chain-rule in the static table
+   (`dnac_cfg_gov_class`), which stays so, and is counted as a settings value only at a count block at whose
+   height a row of 28 with a value of 3 to 72 is in effect (`nodus_cc_gov_class_at`; "more yes than no" in
+   the plan's words is `yes > no + veto` in the code). A passing proposal is re-judged at T (grace floor, bound `B`,
    single use against the rows written earlier in the same phase, the key free) and, if it still holds, its
    `chain_config_history` row is written with `commit_block = T` — identical on every node; otherwise the proposal's status is
    FAILED (`governance status` shows `passed` / `rejected` / `failed`) and history is untouched. A proposal that does not pass
@@ -1744,13 +1751,148 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
 7. **The committee-approved path after A(HF-11).** `chain-config propose` (CHAIN_CONFIG with seat approvals) stays for 241 920
    blocks after A(HF-11), only for ids ≤ 27 (the ids the generation defines — a later fork's id can come only through
    `governance propose`) and with the bound `B` applied; after that the chain refuses it and the 0x71 responder stops signing.
+   Id 28 is above the ids generation 8 defines (27): the committee-approved path refuses it at every
+   height, whatever row exists.
    `chain-config propose` run against a generation-8 node prints that the vote path is `governance propose`.
 8. **What this section does not cover.** A production window is 17 280 blocks; no production build carries another (a
    production-epoch build refuses to compile with one). The harness runs the full cycle in a short-epoch TEST build that
    adds `-DDNAC_GOV_WINDOW_BLOCKS=45` (its own D8 literal, derived by the independent oracle): `test_cmt_hf11.sh`, written,
    not yet run. The production window itself is exercised only by the unit tests and, at E = 15, behind
-   `STAGEF_HF11_FULL_WINDOW=1` (at least 19.2 h, computed). An id-28 harness binary (`nodus-server-id28`, TEST-ONLY)
-   stands in for "a binary that knows the next fork's id".
+   `STAGEF_HF11_FULL_WINDOW=1` (at least 19.2 h, computed). An id-29 harness binary (`nodus-server-id29`, TEST-ONLY;
+   it was `nodus-server-id28` until the storage-offline setting took id 28) stands in for "a binary that knows the next fork's id".
+
+### Setting 28 `STORAGE_FAIL_LIMIT` — the storage-offline rule (votes and effects; nothing is voted yet)
+
+Governing records: `docs/plans/approved/2026-12-25-storage-offline.md` (with its "Operator
+clarifications"), `docs/plans/decisions/2026-12-25-storage-offline-rule.md` (with "Added 2026-12-28"),
+`2026-12-25-storage-offline-limit-24.md`, `2026-12-25-kurultay-62-storage-offline-summary.md` and the
+build conditions `docs/plans/2026-12-25-storage-offline-build-conditions.md`. Mechanism:
+`ARCHITECTURE.md` "Storage-offline rule"; the rule as the node operator sees it: `STORAGE_NODE.md` 7.1.
+
+**State.** The node program carries setting 28 and the rule. **The rule is inert until a row of setting
+28 with a value of 3 to 72 is in effect.** No vote on it has been cast, and the value and the height are
+the operator's decisions, asked before the vote; this section states what the source does, not that
+anything is switched on. The operator named **24** as the value to put to the vote (decision
+`2026-12-25-storage-offline-limit-24.md`); it is the value of the row and is never compiled into a
+program. Without a row, and with a row whose value lies outside 3 to 72, every node behaves exactly as
+before this setting existed (the old rule: limit 3, return after 12 epochs, a node in grace not asked).
+
+| | |
+|---|---|
+| Id and name | 28 `STORAGE_FAIL_LIMIT` (`nodus-cli … --param STORAGE_FAIL_LIMIT` or `--param-id 28`) |
+| Value | L, the number of failed storage epochs in a row after which a member is skipped for placement; range 3 to 72, a value outside it has no effect (a row with the value 3 is the new rule with L = 3, not the old rule) |
+| Defined by | not by a rule-set generation: generation 8 still defines ids up to 27 (`dnac_cfg_gen_highest_id`), so the first vote is judged as an undefined id; from the height at which a row with a value of 3 to 72 is in effect the id counts as defined (`nodus_cc_id_defined_at`). No new generation, so no wallet, `nodus-cli` or swap bot has to be updated for it |
+| Class | **first vote:** chain rule, `3 · yes ≥ 2 · (yes + no + veto)` (two thirds), participation at least 1/3, no-with-veto at most 1/3 of the power that voted. **Later votes:** settings, `yes > no + veto`, same participation and veto limits |
+| Wait | 17 280 blocks after the count (`DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`), first and later votes alike |
+| Single use | the first vote only: any committed row of 28, whatever its value and effective height, refuses every further proposal until a row with a value of 3 to 72 is in effect |
+| Not a row of "Live hard forks" | that table is filled from the chain after a vote; there is none |
+
+**Preconditions, all before the proposal.**
+1. **One node release on EVERY node, first.** The node release that carries this change (setting 28 known,
+   the rule and its readers at the settlement, the placement, the state-sync rebuild, the presence
+   question of the reporter, the vote facts for "defined at the judged block's height") runs on every
+   node, the outside storage nodes of other owners included; the member list is read from the chain, never
+   assumed. A node on a release that does not know id 28 stops before it commits block A − 1 (step 6
+   above; see "An old program before the height" below). Roll it one node at a time as every other
+   release (§0, §4.1) and record the version line and the commit on every node; **this change adds no
+   startup vote line for 28** (there is no vote literal and no digest: the value of the row is the number
+   itself; searched: the node sources changed against `bb45d4ef1`), so the version line and commit are
+   the comparison. The release number is not set in this document.
+2. **No light storage program, Windows or Linux, without the sentences of this change.** Publish the
+   program only together with the release that carries the rule's window sentences, the 150 GB and the
+   "update required" stop for an unknown setting (`NODUS_SA_UNKNOWN_SETTING`). An older program does
+   not stop on an unknown setting (inference from its source, not a recorded run): it computes file
+   lists with limit 3 and answers wrongly while counters of 3 to L − 1 exist.
+3. **The operator's two decisions are asked first:** the value L (the operator named 24) and the height A.
+   Neither is chosen by whoever runs the vote.
+4. **The inventory of step 0** and, in the same statement, the history of 28:
+   `sqlite3 /var/lib/nodus/data/witness_*.db "SELECT param_id,new_value,effective_block,commit_block,hex(tx_hash) FROM chain_config_history WHERE param_id=28;"`
+   prints no row on any node. A row of any value uses the id up for the first vote (below).
+
+**The first vote.**
+1. **Propose** from a seat's own node: `nodus-cli -i <node identity dir> governance propose --param
+   STORAGE_FAIL_LIMIT --value <L> --effective <A>`. The CLI refuses a value outside 3 to 72 before it
+   sends (`STORAGE_FAIL_LIMIT must be in [3, 72] …`, with the reason: a first value outside the range has
+   no effect and no later vote on id 28 would be accepted); the chain does **not** look at the value of
+   the first proposal. For id 28 an `--effective` height on an epoch boundary or the block after one is
+   only a `NOTE` of the tool, not a refusal (the tool does not read whether a row is already in effect;
+   the node decides: it refuses that form for the first vote and accepts it for later ones).
+   `chain-config propose` refuses 28 at every height.
+2. **Height A.** P is the block that carries the proposal, T = P + 17 280 the count block. Lower bound:
+   A ≥ T + 1 + 17 280 = **P + 34 561** (about 45 hours at 56 minutes an epoch, about 26 days when the
+   chain is quiet and an epoch takes about 13 hours). Upper bound: A ≤ T + B with B = 241 920 = **P + 259 200**.
+   Form: A and A − 1 are not epoch boundaries, **A mod 720 ∉ {0, 1}**. One proposal per `(param, effective)`:
+   a rejected or failed proposal keeps its key, so a new proposal names another A. A height is proposed to the
+   operator in this shape (a worked example only, not a decision: the first A ≥ P + 35 281 with A mod
+   720 = 560, one spare epoch above the lower bound, as for HF-9 and HF-11), together with its lower bound
+   and its approximate time, before the vote is cast.
+3. **Vote** as step 3 above, `--param STORAGE_FAIL_LIMIT --effective <A> --option yes`. The count is at the end of
+   block T (step 4): the first vote needs two thirds.
+4. **Read back** the row (the query of precondition 4) on every node: `param_id` 28, the value, effective A,
+   `commit_block` T, the same transaction hash on every node.
+
+**An old program before the height, and how it goes on.** A node whose binary does not know id 28 judges
+the proposal and the count exactly as a node that knows it (id 28 is an undefined id on both, the class
+table answers chain rule on both, the wait is the same). When the row is committed it logs, at the start
+of the witness and in the block, `UPDATE REQUIRED …` naming parameter 28; **it stops with a node fault
+before it commits block A − 1** (step 6 above, `phase_gov_unknown_stop`; no divergent block is committed),
+and after the release is installed and the node is restarted it re-executes A − 1 and rejoins; no wipe.
+This includes the outside storage nodes; their owners are told before the proposal.
+
+**What happens at A, and what to compare on every node.** There is no edge procedure, no registry switch
+and no tree rebuild: the rule is read from the row at each height. B1 is the first epoch boundary at or
+after A.
+- Epochs frozen before A are settled at B1 and B1 + E by the old rule (an epoch follows the rule in effect
+  at its start); who holds files at B1 follows the rule in effect at B1.
+- **Stored counters are not touched.** A counter that meant "skipped" under the old rule (3 to 14) now
+  means "that many failures out of L": at B1 every skipped member with a counter below L is placed again,
+  takes over files and gets grace (an arrival that visits every published file once in that block, as every
+  arrival does), and is asked and paid in its grace.
+- Compare on every node: the row of 28; the block ids and global roots at A − 2 … A + 2 and at B1 − 1 … B1 + 2 and
+  at the boundaries B1 + E and B1 + 2E; for every member the registry row (`fail_streak`, `grace_until`: `nodus-cli
+  storage status --fp <hex128>`), which from A on prints `fail limit  <L> epochs (STORAGE_FAIL_LIMIT)`
+  (the answer's optional key `fl` is present only while a row is in effect at the epoch's start); and the
+  node's logs for `ERROR` lines. There is no edge log line to compare (searched: the changed
+  node sources, none names setting 28 at an edge).
+
+**What cannot be undone.**
+- A first value outside 3 to 72 has no effect and **uses the id up**: the chain does not look at the value
+  of the first proposal, every later proposal for 28 is then refused as the single use of an undefined
+  id, the old rule stays for good, and the cure is another id in a new node release. The CLI refuses such a
+  value; another client may not.
+- A passed first vote cannot be switched off: rows are never removed. A later vote can change L (3 to 72)
+  but cannot go back to the old rule.
+- A skipped full node deletes the files it is no longer assigned (its file keeping follows the placement,
+  unchanged by this setting); a skipped light node keeps all its files. A later vote changes who is
+  placed from the next boundary on.
+
+**Later votes (a raise or a lowering).** Possible only from height A on: a proposal that lands before a
+row with a value of 3 to 72 is in effect is judged as the first vote and refused as single use. From A on:
+`governance propose --param STORAGE_FAIL_LIMIT --value <L2> --effective <A2>` with L2 in 3 to 72 (the chain
+judges the value now); class settings (more yes than no: `yes > no + veto`), participation 1/3, veto 1/3;
+wait 17 280 blocks; the bounds of the first vote (A2 ≥ T2 + 1 + 17 280, A2 ≤ T2 + 241 920); the chain asks
+no epoch-boundary form of a later vote and no single use. The value and the height are the operator's
+decisions as for the first vote. **Effect on stored counters** (they are not changed; they are compared
+with the new limit, the placement at a boundary reads the limit in effect at that boundary and the
+settlement of an epoch the limit in effect at its start, so for the two boundaries after A2 counters
+are still stepped by the old limit while placement already uses the new one): a lowering skips every
+member whose counter is at or above the new limit at the first boundary at or after A2; a raise by 12 or
+more places a parked member (counter old L + 11) again at that boundary without its having been seen; a raise by
+less than 12 leaves a parked member skipped, counting up to the new L + 11, until an epoch in which it was
+seen. Details and the table: `STORAGE_NODE.md` 7.1. Compare after A2 on every node as after A.
+
+**The website.** The wiki sentence about the grace in `website/wiki/content.mjs` ("… it earns nothing during that grace —
+one epoch per segment", with its Turkish counterpart in the same entry) is true only while no row of 28 is
+in effect. **Step of this procedure, after the row is in effect and read back on every node:** change that
+sentence (both languages) to say that a node in grace is asked like every other node and an epoch it
+answers correctly is paid; rebuild and publish the site by the usual routine (the head of §2.2 above: `npm run
+build:portals`); do not change it before, because until then the old sentence is the chain's behaviour.
+Add the row to "Live hard forks" in the same push, read back from every node, as the head of that
+section requires.
+
+**Not covered by a run.** The production window (17 280 blocks) and the production epoch length of the whole
+cycle are exercised only by unit tests; a harness cycle runs at a short epoch and a short window and proves
+the logic, not production magnitudes (the stagef README names what each scenario runs and what it does not).
 
 ## 2.1 View-authority cutover — DOES NOT APPLY to a version-3 (cometbft) chain
 
@@ -2154,6 +2296,14 @@ The node must still fetch and keep its new segments while in grace — the grace
 `storage status` (step 4) shows `grace_until` and says when the node is in grace and how many grace
 epochs are left. Note: a node in grace whose fail_streak is already 3 or more keeps that value through
 the grace, so a long grace also delays its automatic return.
+**Everything in 1b above is the rule while NO row of chain setting 28 is in effect** (which holds today
+and on any chain that never votes it). From the first height at which a row of setting 28 with a value
+L from 3 to 72 is in effect, a node in grace is asked over its files like every other node: an epoch it
+answers correctly is paid and sets its counter to 0; a failed one earns nothing, is not in the pool's
+total, leaves a counter of 0 at 0 and steps a counter above 0 as outside grace; the skip limit is L,
+and a skipped node returns only after an epoch in which it was seen (its counter waits at L + 11).
+The rule, its table and what a later change of L does to stored counters: `STORAGE_NODE.md` 7.1; the
+mechanism: `ARCHITECTURE.md` "Storage-offline rule"; the vote: §2.2 "Setting 28 `STORAGE_FAIL_LIMIT`".
 **Disk:** one segment is 17280 blocks; the design estimated ≈ 1.7 GB (≈ 100 KB a block), and `STORAGE_NODE.md` records
 ≈ 0.7 GB measured in mid-October 2026 (it grows with the block size); a node
 holds about R / (number of storage members) of all published segments (R = param 25 `STORAGE_COPIES`, default 4 since

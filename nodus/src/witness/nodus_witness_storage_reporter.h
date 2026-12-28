@@ -34,7 +34,8 @@
  *     holds a seat in snapshot(H) and storage_set(H) exists with >= 1
  *     member. Targets = every member but this node (F2), in set order;
  *     each one's eligible segments (nodus_witness_storage_eligible_
- *     segments) give B; B == 0 → no probe, bit 0. Target j is first tried
+ *     segments) give B; B == 0 → no files question, bit 0 and nothing
+ *     sent — except the presence question below. Target j is first tried
  *     at nodus_stprobe_slot_height (the first 3/4 of the epoch).
  *   a probe: fresh 32-byte nonce (nodus_random — the OS CSPRNG),
  *     deadline_ms = wall clock + NODUS_STPROBE_BUDGET_MS; the three
@@ -55,6 +56,34 @@
  *   A restart loses an epoch's probe results: no report is sent for an
  *   epoch this process did not probe (a missing report only lowers the
  *   reporting power; a report of zeros would be a false attestation).
+ *
+ * ── THE PRESENCE QUESTION (storage-offline rule, chain setting 28) ────────
+ * Decisions: docs/plans/decisions/2026-12-25-storage-offline-rule.md
+ * ("Added 2026-12-28": the bytes-doc sentence "B = 0 → no probe is sent and
+ * the bit is 0" changes); build conditions docs/plans/2026-12-25-storage-
+ * offline-build-conditions.md §3 "Package 4".
+ * When it opens epoch H the reporter marks every question as "files" (the
+ * member has a hold list for H, B > 0) or "presence". A question is
+ * "presence" iff the rule at H is the new rule (nodus_witness_storage_epoch_
+ * rule: generation 6 in effect and a row of setting 28 with a value in
+ * [3, 72]), the member's FROZEN counter in set(H) is at or above L and its
+ * hold list for H is empty (nodus_storage_presence_question; the list is
+ * the one the answering side computes, so both sides agree; a failed read
+ * of the list is never "empty"). It goes through the same slot, request
+ * bytes, deadline and sending pass as a files question, but takes no sample
+ * (nodus_stprobe_samples refuses an empty list on purpose) and reads no
+ * block hash. Its answer is judged by nodus_stprobe_answer_bit: ONLY code 9
+ * ("nothing to answer for") to this request, in time, from the member's
+ * registered key (the same key and rq match as every answer) gives bit 1;
+ * code 0 never does. For a files question only code 0 with three valid
+ * samples gives bit 1 and a code 9 gives bit 0 — a member that holds files
+ * cannot buy a bit by claiming it holds none. The bit then goes through
+ * report_bits like every other, so the closed-port rule (NODUS_STPAY_
+ * REQUIRED, below) applies to it unchanged. Under the old rule (no row of
+ * setting 28, a value outside [3, 72], generations up to 5) no presence
+ * question is asked and no bit changes. No new message, field or code. The
+ * kind is the reporter's own memory (a restart loses the epoch, as ever);
+ * nothing here is a consensus input (DETERMINISM below).
  *
  * ── THE BIT: A POSITIVE BIT ONLY AFTER AN ACKNOWLEDGED DIAL (package 9) ──
  * Light storage plan docs/plans/approved/2026-12-23-light-storage-node.md
@@ -288,6 +317,30 @@ size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
                                        const bool *probe_ok,
                                        const uint64_t *cur_seq, bool required,
                                        bool *bits_out);
+
+/** TEST SEAM (storage-offline rule, "THE PRESENCE QUESTION"): ONE answer
+ *  through the reporter's own entry. A target of `kind` (fingerprint
+ *  `target_fp`, request id `rq`) is put in the state "request sent" in the
+ *  probing epoch `H` with an answer deadline `budget_ms` from now (negative:
+ *  already late); `answer` (`answer_len` bytes, a 0x72 ANSWER message) is
+ *  handed to nodus_witness_stprobe_on_msg as sent by the node whose
+ *  authenticated key hashes to `sender_fp` — the very path a live answer
+ *  takes (the key and rq match, the deadline, nodus_stprobe_answer_bit by
+ *  kind); a target still waiting afterwards is NOT OK. The dial evidence the
+ *  witness holds (nodus_witness_stprobe_on_member_check) is closed against
+ *  `cur_seq` (the record the member holds now; 0 = none) by the function the
+ *  tick runs, and `*bit_out` is the bit report_bits makes with `required` in
+ *  place of NODUS_STPAY_REQUIRED. Replaces the witness's probing epoch; call
+ *  nodus_witness_stprobe_free when done. @return nodus_witness_stprobe_on_msg's
+ *  return (0 handled / -1 the answer does not decode), -1 on a seam fault. */
+int nodus_witness_stprobe_test_judge(nodus_witness_t *w, uint64_t H,
+                                     nodus_stprobe_kind_t kind,
+                                     const uint8_t target_fp[64],
+                                     const uint8_t sender_fp[64],
+                                     const uint8_t rq[64],
+                                     const uint8_t *answer, size_t answer_len,
+                                     int64_t budget_ms, uint64_t cur_seq,
+                                     bool required, bool *bit_out);
 
 /** One pass of the reporter (header "THE REPORTER"); a no-op until the
  *  node runs a live, caught-up version-3 lane. Called by the witness tick. */

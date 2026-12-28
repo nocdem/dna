@@ -57,13 +57,19 @@ enum {
     STP_SENT,          /* request out, answer awaited                      */
     STP_OK,
     STP_FAIL,          /* refused, failed a check, late, never reached     */
-    STP_NOPROBE        /* B == 0 or this node itself: bit 0, nothing sent  */
+    STP_NOPROBE        /* this node itself, or B == 0 and no presence
+                        * question (nodus_storage_presence_question): bit 0,
+                        * nothing sent                                    */
 };
 
 typedef struct {
     uint8_t   fp[64];                    /* the REGISTERED node_fp        */
     char      peer_id[CMT_P2P_ID_CAP];   /* hex(fp[0..31])                */
     uint8_t   status;
+    uint8_t   kind;                      /* nodus_stprobe_kind_t, marked
+                                          * when the epoch opened: FILES
+                                          * (zero) or PRESENCE (no hold
+                                          * list: ks NULL, n_ks 0, B 0)   */
     uint64_t  slot;                      /* first tip it is tried at      */
     uint64_t *ks;                        /* eligible segments, k ascending*/
     size_t    n_ks;
@@ -705,6 +711,47 @@ size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
     return ret;
 }
 
+int nodus_witness_stprobe_test_judge(nodus_witness_t *w, uint64_t H,
+                                     nodus_stprobe_kind_t kind,
+                                     const uint8_t target_fp[64],
+                                     const uint8_t sender_fp[64],
+                                     const uint8_t rq[64],
+                                     const uint8_t *answer, size_t answer_len,
+                                     int64_t budget_ms, uint64_t cur_seq,
+                                     bool required, bool *bit_out) {
+    if (!w || !target_fp || !sender_fp || !rq || !answer || !bit_out)
+        return -1;
+    struct nodus_stprobe_rt *rt = rt_get(w);
+    if (!rt) return -1;
+    epoch_free(&rt->cur);                      /* a seam run owns rt->cur */
+    stp_epoch_t *e = &rt->cur;
+    e->set = calloc(1, sizeof(*e->set));
+    e->t = calloc(1, sizeof(*e->t));
+    if (!e->set || !e->t) { epoch_free(e); return -1; }
+    e->set->count = 1;
+    e->H = H;
+    e->active = true;
+    stp_target_t *t = &e->t[0];
+    memcpy(t->fp, target_fp, 64);
+    fp_to_peer_id(t->fp, t->peer_id);
+    t->kind = (uint8_t)kind;
+    memcpy(t->rq, rq, 64);
+    t->status = STP_SENT;                      /* the request is out      */
+    t->deadline_mono_ms = mono_ms() + budget_ms;
+    int rc = nodus_witness_stprobe_on_msg(w, t->peer_id, sender_fp, answer,
+                                          answer_len);   /* the real entry */
+    if (t->status == STP_SENT) t->status = STP_FAIL;     /* no good answer */
+    const char *ids[1] = { t->peer_id };
+    const uint64_t seqs[1] = { cur_seq };      /* 0 = no record held      */
+    seam_look_t look = { ids, seqs, 1 };
+    pay_close(rt->pay, e, seam_seq, &look);    /* the close the tick runs */
+    bool ok[1] = { false };
+    report_bits(e, required, ok);              /* the one place of bits   */
+    *bit_out = ok[0];
+    epoch_free(e);
+    return rc;
+}
+
 static void serve_request(nodus_witness_t *w, struct nodus_stprobe_rt *rt,
                           const char *peer_id, const uint8_t sender_fp[64],
                           const nodus_stprobe_req_t *req) {
@@ -774,15 +821,21 @@ static void take_answer(struct nodus_stprobe_rt *rt, const char *peer_id,
                       peer_id);
         return;
     }
-    bool ok = nodus_stprobe_answer_ok(a, t->rq,
-                                      (const uint8_t (*)[64])t->x, t->B,
-                                      t->h,
-                                      (const uint8_t (*)[64])t->hash_h,
-                                      (const uint8_t (*)[64])t->hash_h1,
-                                      mono_ms(), t->deadline_mono_ms);
+    /* one judgment for both questions (nodus_stprobe_answer_bit): over a
+     * hold list only code 0 with valid samples is a good answer; for the
+     * presence question only code 9 in time is, and code 0 never */
+    bool ok = nodus_stprobe_answer_bit((nodus_stprobe_kind_t)t->kind, a,
+                                       t->rq,
+                                       (const uint8_t (*)[64])t->x, t->B,
+                                       t->h,
+                                       (const uint8_t (*)[64])t->hash_h,
+                                       (const uint8_t (*)[64])t->hash_h1,
+                                       mono_ms(), t->deadline_mono_ms);
     t->status = ok ? STP_OK : STP_FAIL;
-    QGP_LOG_INFO(LOG_TAG, "probe of %.16s.. %s (code %u)", t->peer_id,
-                 ok ? "OK" : "NOT OK", (unsigned)a->code);
+    QGP_LOG_INFO(LOG_TAG, "%s of %.16s.. %s (code %u)",
+                 t->kind == NODUS_STPROBE_Q_PRESENCE ? "presence question"
+                                                     : "probe",
+                 t->peer_id, ok ? "OK" : "NOT OK", (unsigned)a->code);
 }
 
 int nodus_witness_stprobe_on_msg(nodus_witness_t *w, const char *peer_id,
@@ -834,6 +887,18 @@ static void epoch_open(nodus_witness_t *w, stp_epoch_t *e, uint64_t H) {
         return;
     }
     const uint32_t n = e->set->count;
+    /* the rule at H, read once: the presence question exists only under
+     * the rule of setting 28 (nodus_storage_presence_question). A read
+     * fault is a fault of this node and no answer about any member: the
+     * epoch stays closed and this node signs no report for it, as with an
+     * unreadable set. */
+    nodus_storage_rule_t rule;
+    if (nodus_witness_storage_epoch_rule(w, H, &rule) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "the storage rule at H=%llu is unreadable — "
+                      "no report for this epoch", (unsigned long long)H);
+        epoch_free(e);
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) {
         stp_target_t *t = &e->t[i];
         memcpy(t->fp, e->set->fps[i], 64);
@@ -855,6 +920,17 @@ static void epoch_open(nodus_witness_t *w, stp_epoch_t *e, uint64_t H) {
                              "H=%llu unreadable (rc=%d) — bit 0",
                              t->peer_id, (unsigned long long)H, rc);
             free(ks);
+            /* B == 0: no files question. Only a read that SUCCEEDED with
+             * an empty list can become the presence question (a fault is
+             * never read as "holds nothing"); the counter is the one
+             * frozen in set(H), the same the settlement's rule at H sees. */
+            if (rc == 0 &&
+                nodus_storage_presence_question(&rule, e->set->fail_streak[i],
+                                                0)) {
+                t->kind = (uint8_t)NODUS_STPROBE_Q_PRESENCE;
+                t->status = STP_PENDING;        /* no samples, B stays 0 */
+                continue;
+            }
             t->status = STP_NOPROBE;            /* B == 0 → no probe     */
             continue;
         }
@@ -892,21 +968,26 @@ static bool probe_send(nodus_witness_t *w, stp_epoch_t *e, stp_target_t *t) {
     memcpy(req.target_fp, t->fp, 64);
     req.deadline_ms = wall_ms() + NODUS_STPROBE_BUDGET_MS;
 
-    /* the samples and this node's own hashes BEFORE the request leaves */
-    if (nodus_stprobe_samples(req.nonce, t->fp, t->ks, t->n_ks, t->x,
-                              t->h) != 0) {
-        t->status = STP_FAIL;
-        return true;
-    }
-    for (uint32_t i = 0; i < DNA_V2_STORAGE_SAMPLES; i++) {
-        if (own_block_id(w, t->h[i], t->hash_h[i]) != 0 ||
-            own_block_id(w, t->h[i] + 1, t->hash_h1[i]) != 0) {
-            QGP_LOG_ERROR(LOG_TAG, "probe of %.16s..: own v2_blocks has no "
-                          "row at %llu/%llu — NOT OK", t->peer_id,
-                          (unsigned long long)t->h[i],
-                          (unsigned long long)(t->h[i] + 1));
+    /* the samples and this node's own hashes BEFORE the request leaves.
+     * The presence question bypasses sampling: it has no list to sample
+     * (nodus_stprobe_samples refuses an empty one) and nothing to verify
+     * — the answer is judged by its code alone (nodus_stprobe_answer_bit) */
+    if (t->kind != NODUS_STPROBE_Q_PRESENCE) {
+        if (nodus_stprobe_samples(req.nonce, t->fp, t->ks, t->n_ks, t->x,
+                                  t->h) != 0) {
             t->status = STP_FAIL;
             return true;
+        }
+        for (uint32_t i = 0; i < DNA_V2_STORAGE_SAMPLES; i++) {
+            if (own_block_id(w, t->h[i], t->hash_h[i]) != 0 ||
+                own_block_id(w, t->h[i] + 1, t->hash_h1[i]) != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "probe of %.16s..: own v2_blocks has "
+                              "no row at %llu/%llu — NOT OK", t->peer_id,
+                              (unsigned long long)t->h[i],
+                              (unsigned long long)(t->h[i] + 1));
+                t->status = STP_FAIL;
+                return true;
+            }
         }
     }
     if (nodus_stprobe_req_id(&req, t->rq) != 0 ||

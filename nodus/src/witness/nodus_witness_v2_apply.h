@@ -1275,6 +1275,10 @@ int nodus_witness_v2_apply_block(nodus_witness_t *w, nodus_v2_block_t *blk);
  * rules_ex (single use, HF-2, the base generation), the facts re-read from
  * committed state INCLUDING rows written earlier in the same tally phase.
  * Reads only. The grace floor and the B bound are nodus_gov_effective_rules'.
+ * Param 28 (storage-offline rule, plan §5.6) counts as defined here when a
+ * row of 28 with a value in [3, 72] is in effect at `tally_height`: the fact
+ * is read at that height (nodus_chain_config_storage_limit_defined), at the
+ * same height the caller counts with, and a read fault is -2.
  * @return 0 still valid / -1 refused (the proposal FAILS) / -2 node fault.
  */
 int nodus_witness_v2_gov_rejudge(nodus_witness_t *w, uint8_t param_id,

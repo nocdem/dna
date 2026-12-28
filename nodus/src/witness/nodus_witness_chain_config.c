@@ -75,19 +75,20 @@
 #define CC_MAX_ACTIVE               DNA_MAX_ACTIVE_VALIDATORS
 
 #define CC_PURPOSE_TAG_LEN          16
-#ifdef DNAC_TEST_KNOWS_ID_28
+#ifdef DNAC_TEST_KNOWS_ID_29
 /* TEST-ONLY (nodus/tests/test_gov_vote.c, plan docs/plans/approved/2026-12-09-
- * hf11.md §2.6): a binary that already KNOWS the next fork's id 28 — this
- * TU's id space ends at 28 — so one item is judged by a binary that knows the
- * id and by this build, which does not, with identical verdicts required. It
- * adds no rule, value or case for id 28. dnac.h's DNAC_CFG_PARAM_MAX_ID (and
- * with it the sizes inside nodus_witness_t, nodus_witness.h:613-614) is NOT
+ * hf11.md §2.6; the id moved 28 -> 29 when the storage-offline rule took id
+ * 28): a binary that already KNOWS the next fork's id 29 — this TU's id
+ * space ends at 29 — so one item is judged by a binary that knows the id and
+ * by this build, which does not, with identical verdicts required. It adds
+ * no rule, value or case for id 29. dnac.h's DNAC_CFG_PARAM_MAX_ID (and
+ * with it the sizes inside nodus_witness_t, nodus_witness.h:684-694) is NOT
  * changed — a different layout between this TU and the test would corrupt
  * the handle; so CC_PARAM_SLOTS below stays at DNAC_CFG_PARAM_MAX_ID + 1 and
- * id 28 is never cached. Production builds never define the flag. */
-#define CC_PARAM_MAX_ID            28
+ * id 29 is never cached. Production builds never define the flag. */
+#define CC_PARAM_MAX_ID            29
 #else
-#define CC_PARAM_MAX_ID            27
+#define CC_PARAM_MAX_ID            28
 #endif
 #define CC_PARAM_MAX_TXS            1
 #define CC_PARAM_BLOCK_INTERVAL     2
@@ -121,6 +122,8 @@
 #define CC_PARAM_STORAGE_COPIES    25     /* HF-9 — DNAC_CFG_STORAGE_COPIES */
 #define CC_PARAM_RULESET_GEN_SLASH 26     /* HF-10 — DNAC_CFG_RULESET_GEN_SLASH */
 #define CC_PARAM_RULESET_GEN_GOV   27     /* HF-11 — DNAC_CFG_RULESET_GEN_GOV */
+#define CC_PARAM_STORAGE_FAIL_LIMIT 28    /* storage-offline rule —
+                                           * DNAC_CFG_STORAGE_FAIL_LIMIT */
 /* Number of per-param cache rows dimensions: param ids are 1..CC_PARAM_MAX_ID
  * and index 0 is unused, so the arrays are CC_PARAM_MAX_ID + 1 wide.
  * HF-4 grew it 9 -> 14 (design 2026-10-02-onchain-names-design.md rev 4
@@ -198,7 +201,7 @@ _Static_assert(CC_MAX_ACTIVE == DNAC_CC_WIRE_MAX_SLOTS,
                "CC_MAX_ACTIVE drift vs shared wire slot cap");
 _Static_assert(CC_COMMITTEE_SIZE == DNAC_COMMITTEE_SIZE,
                "CC_COMMITTEE_SIZE drift vs dnac initial seat count");
-#ifndef DNAC_TEST_KNOWS_ID_28
+#ifndef DNAC_TEST_KNOWS_ID_29
 _Static_assert(CC_PARAM_MAX_ID == DNAC_CFG_PARAM_MAX_ID,
                "CC_PARAM_MAX_ID drift vs dnac param allowlist");
 #endif
@@ -252,6 +255,10 @@ _Static_assert(CC_PARAM_RULESET_GEN_SLASH == DNAC_CFG_RULESET_GEN_SLASH,
                "CC_PARAM_RULESET_GEN_SLASH drift vs dnac param id");
 _Static_assert(CC_PARAM_RULESET_GEN_GOV == DNAC_CFG_RULESET_GEN_GOV,
                "CC_PARAM_RULESET_GEN_GOV drift vs dnac param id");
+_Static_assert(CC_PARAM_STORAGE_FAIL_LIMIT == DNAC_CFG_STORAGE_FAIL_LIMIT,
+               "CC_PARAM_STORAGE_FAIL_LIMIT drift vs dnac param id");
+_Static_assert(DNAC_CFG_MIN_STORAGE_FAIL_LIMIT <= DNAC_CFG_MAX_STORAGE_FAIL_LIMIT,
+               "the STORAGE_FAIL_LIMIT vote range is not empty");
 /* HF-9 param 25: the vote range and default are dnac.h's, one definition */
 _Static_assert(DNAC_CFG_MIN_STORAGE_COPIES <= DNAC_STORAGE_COPIES_DEFAULT &&
                DNAC_STORAGE_COPIES_DEFAULT <= DNAC_CFG_MAX_STORAGE_COPIES,
@@ -959,6 +966,18 @@ int nodus_chain_config_scalar_rules(uint8_t param_id, uint64_t new_value,
                 new_value > (uint64_t)DNAC_CFG_MAX_STORAGE_COPIES)
                 return -1;
             break;
+        case CC_PARAM_STORAGE_FAIL_LIMIT:
+            /* storage-offline rule (plan docs/plans/approved/2026-12-25-
+             * storage-offline.md §1.5): [3, 72] inclusive. Reached only for
+             * an id judged as DEFINED (nodus_cc_id_defined): generation 8
+             * does not define id 28 (dnac_cfg_gen_highest_id stays 27), so
+             * its first vote is judged by the id-agnostic rule and the
+             * value is not looked at; the reader treats a value outside
+             * this range as "no effect" (nodus_witness_storage_rule_at). */
+            if (new_value < (uint64_t)DNAC_CFG_MIN_STORAGE_FAIL_LIMIT ||
+                new_value > (uint64_t)DNAC_CFG_MAX_STORAGE_FAIL_LIMIT)
+                return -1;
+            break;
         case CC_PARAM_NAME_PRICE_3P:
         case CC_PARAM_NAME_PRICE_4P:
         case CC_PARAM_NAME_PRICE_5P:
@@ -1165,6 +1184,14 @@ uint64_t nodus_chain_config_grace_for_param(uint8_t param_id) {
             /* HF-11 — SAFETY, 17280 blocks: the param-26 class (plan
              * docs/plans/approved/2026-12-09-hf11.md §2.4: "SAFETY grace
              * class"). Its own return, never the default: branch. */
+            return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
+        case CC_PARAM_STORAGE_FAIL_LIMIT:
+            /* storage-offline rule — SAFETY, 17280 blocks: the wait of an
+             * id a generation does not define (plan docs/plans/approved/
+             * 2026-12-25-storage-offline.md §5.2, "Wait after the count:
+             * 17 280 blocks"), so the wait does not change at the height
+             * at which a later step defines the id. Its own return, never
+             * the default: branch (ERGONOMIC). */
             return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 — ONE EPOCH exactly: the operator's decision
@@ -1521,6 +1548,18 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
              * rule). A synthetic or unresolved runtime reads 0 here. */
             if (judging_generation < NODUS_RT_GEN_TRIE) return -1;
             return 0;
+        case CC_PARAM_STORAGE_FAIL_LIMIT:
+            /* storage-offline rule (plan §5.6): the id is defined for the
+             * block that is judged only once a row with a value in [3, 72]
+             * is in effect there — a fact the GOV_PROPOSE path fills from
+             * committed state at that block's height. The committee-
+             * approved CHAIN_CONFIG path (0x71 responder, CHAIN_CONFIG
+             * exec) never fills it, so it refuses 28 here at every height:
+             * under generation 8 its transition gate already refuses the
+             * id (above dnac_cfg_gen_highest_id), and below generation 8,
+             * where that gate is off, this line does. The range [3, 72] is
+             * the scalar rule; no other fact gates it. */
+            return facts->storage_limit_defined ? 0 : -1;
         case CC_PARAM_RULESET_GEN2: {
             /* (a) single use: any committed param-9 row — at any
              * effective height, the far-future one included (design §1.2:
@@ -1622,6 +1661,45 @@ int nodus_cc_id_defined(uint8_t param_id, uint32_t generation) {
     return param_id <= dnac_cfg_gen_highest_id(generation) ? 1 : 0;
 }
 
+int nodus_cc_id_defined_at(uint8_t param_id, uint32_t generation,
+                           uint8_t storage_limit_defined) {
+    if (nodus_cc_id_defined(param_id, generation)) return 1;
+    /* The one id a later step defines by a fact instead of a generation.
+     * The vote mechanism exists only from generation 8, so the fact counts
+     * only there; nodus_cc_id_defined and the static tables stay as they
+     * are, so every verdict before the first row is in effect is the
+     * undefined id's on every build. */
+    return (param_id == CC_PARAM_STORAGE_FAIL_LIMIT &&
+            generation >= NODUS_RT_GEN_GOV && storage_limit_defined) ? 1 : 0;
+}
+
+int nodus_cc_gov_class_at(uint8_t param_id, uint8_t storage_limit_defined) {
+    /* 28 stays "chain rule" (two thirds) in the static table, because the
+     * first vote on it is judged by every build, old and new, as an id the
+     * generation does not define. Once it is defined at the block that is
+     * judged, it counts as a settings value like the number of copies. */
+    if (param_id == CC_PARAM_STORAGE_FAIL_LIMIT && storage_limit_defined)
+        return (int)DNAC_GOV_CLASS_SETTINGS;
+    return (int)dnac_cfg_gov_class(param_id);
+}
+
+int nodus_chain_config_storage_limit_defined(nodus_witness_t *w,
+                                             uint64_t height,
+                                             uint8_t *defined_out) {
+    if (!w || !w->db || !defined_out) return -1;
+    uint64_t v = 0;
+    /* the storage rule's own read (nodus_witness_storage_rule_at): the
+     * latest row of 28 with effective_block <= height. 0 found / 1 none /
+     * -1 fault; a fault is a node fault, never an answer. */
+    int rc = nodus_chain_config_get_u64(
+                 w, (uint8_t)CC_PARAM_STORAGE_FAIL_LIMIT, height, 0ULL, &v);
+    if (rc < 0) return -1;
+    *defined_out = (rc == 0 &&
+                    v >= (uint64_t)DNAC_CFG_MIN_STORAGE_FAIL_LIMIT &&
+                    v <= (uint64_t)DNAC_CFG_MAX_STORAGE_FAIL_LIMIT) ? 1u : 0u;
+    return 0;
+}
+
 int nodus_gov_propose_rules(uint8_t param_id, uint64_t new_value,
                             uint64_t signed_at_block,
                             uint64_t valid_before_block,
@@ -1651,9 +1729,11 @@ int nodus_gov_propose_rules(uint8_t param_id, uint64_t new_value,
         (param_id >= NODUS_CC_ECON_PARAM_MIN &&
          param_id <= NODUS_CC_ECON_PARAM_MAX))
         return -1;
-    if (nodus_cc_id_defined(param_id, facts->judging_generation)) {
-        /* an id DEFINED by the generation in force: the full scalar and
-         * stateful rules */
+    if (nodus_cc_id_defined_at(param_id, facts->judging_generation,
+                               facts->storage_limit_defined)) {
+        /* an id DEFINED by the generation in force (param 28: or by the
+         * row in effect at this block's height, plan §5.6): the full scalar
+         * and stateful rules; no single use */
         if (nodus_chain_config_scalar_rules(param_id, new_value,
                                             signed_at_block,
                                             valid_before_block,
@@ -1682,7 +1762,9 @@ int nodus_gov_effective_rules(uint8_t param_id, uint32_t generation,
     /* the grace floor T + 1 + grace(param) and the upper bound T + B, both
      * checked. An id the generation does not define has no case of its own
      * (its grace would fall to the default branch): chain-rule class,
-     * SAFETY grace (plan step 1a (iii)). */
+     * SAFETY grace (plan step 1a (iii)). Param 28 needs no fact here: its
+     * grace case is SAFETY, the very wait an undefined id has, so the wait
+     * is the same before and after it becomes defined (plan §5.6). */
     const uint64_t grace = nodus_cc_id_defined(param_id, generation)
         ? nodus_chain_config_grace_for_param(param_id)
         : (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
@@ -2248,6 +2330,8 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         facts.ruleset_gen_trie_voted = (uint8_t)(r24 == 0 ? 1u : 0u);
         facts.ruleset_gen_slash_voted = (uint8_t)(r26 == 0 ? 1u : 0u);
         facts.ruleset_gen_gov_voted = (uint8_t)(r27 == 0 ? 1u : 0u);
+        /* facts.storage_limit_defined stays 0 on purpose: the committee-
+         * approved path refuses param 28 at every height */
         facts.judging_generation = sys_rt->generation;
         /* red-team 1 F5: the chain's first block height, from the stored
          * genesis document (nodus_witness_v2_chain_initial_height — the

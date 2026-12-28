@@ -23,9 +23,7 @@
  *
  * Numbers and where they come from (none is invented here):
  *  - 100 000 NODUS, the bond: docs/plans/decisions/2026-10-22-storage-bond-100k.md;
- *  - 50 GB free: the plan's disk row (about 39 GB of assigned files, 5 GB of
- *    the newest blocks, section 3 of the plan) rounded up as in the approved
- *    drawing;
+ *  - 150 GB free: see NSV_NEED_FREE_GB below (storage-offline plan section 6);
  *  - one epoch is DNAC_EPOCH_LENGTH blocks, and a block takes what the chain's
  *    own pace says (nlcmd_state_t.block_ms, measured from the heights the
  *    validators announce; the decision of 2026-12-25 replaced the fixed "4.7 s a
@@ -33,15 +31,27 @@
  *    64.6 s). While the pace is not known (block_ms 0) every sentence is said
  *    WITHOUT its time;
  *  - after a port closed: THE ONE PLACE OF THE RULE IS nsv_sure_keep_s below.
- *    The way back to pay is 4 + 12 epochs + one epoch of grace for every older
- *    file (plan 5.8 "What a closed port costs", item 3: 4 + 12 + 54 = 70
- *    epochs, about 66 hours);
- *  - the first pay: the chain's own grace of the node (its row of set(H),
- *    grace_until, K9): "Pay starts in about X" while the chain says the node is
- *    in grace, from (grace_until - the last verified block) x the block time;
- *    nothing
- *    about pay when it is over or not known (STORAGE_NODE.md "The waiting time
- *    before the first pay");
+ *    Two rules, picked by the storage rule in effect at the node's boundary
+ *    (nlcmd_state_t.rule_new; chain setting 28, never a number compiled in):
+ *    OLD rule, the limit is 3: the files move after 4 epochs and the way back
+ *    to pay is 4 + 12 epochs + one epoch of grace for every older file (plan
+ *    5.8 "What a closed port costs", item 3: 4 + 12 + 54 = 70 epochs, about 66
+ *    hours). NEW rule, the limit is L (3..72): the files move after L + 1
+ *    epochs - the SHORTEST time, a failed epoch counts from its first block
+ *    and is settled two epochs later (storage-offline plan 2.1) - and from
+ *    then on the node is without files, and without pay, for 12 epochs, or for
+ *    longer if its port is still closed: its counter goes on from L to L + 11
+ *    and only an epoch in which it was seen there gives the place back (build
+ *    conditions §2: port closed at 0, files gone at L + 1, back at L + 13). NO
+ *    epoch per older file: a node in grace is asked like any other and paid for
+ *    a correct answer. So the window names the 12 epochs, never a sum counted
+ *    from the moment the port closed;
+ *  - the first pay under the OLD rule: the chain's own grace of the node (its
+ *    row of set(H), grace_until, K9): "Pay starts in about X" while the chain
+ *    says the node is in grace, from (grace_until - the last verified block) x
+ *    the block time; nothing about pay when it is over or not known
+ *    (STORAGE_NODE.md "The waiting time before the first pay"). Under the NEW
+ *    rule pay starts when the files are here, so no time is named;
  *  - 60 s: the helpers answer a stranger once a minute (plan 5.8 "Before
  *    registration").
  *
@@ -62,24 +72,58 @@
 extern "C" {
 #endif
 
-#define NSV_NEED_FREE_GB        50u
+/* FREE DISK SPACE the program asks for at its first start, 150 GB (operator,
+ * 2026-12-25, "Evet onayliyprum" to the plan's question 5; storage-offline plan
+ * section 6; before it 50 GB). Where the number comes from, computed again at
+ * every release of the program by the same rule:
+ *   needed = (published files + 97) x average file size x min(1, 4 / M) + 1 GB,
+ *            rounded up to the next 50 GB
+ *   - one file is 24 epochs of blocks (17 280 blocks, "P"), about 0.75 GB;
+ *     one new file per 24 epochs is about 1.08 a day, 0.81 GB a day;
+ *   - with 4 copies each of the M members that hold files keeps min(4, M)/M of
+ *     the files: M = members that hold files + 1 (this computer); with M = 4,
+ *     the first Windows user (our three nodes and this one), every node keeps
+ *     EVERY file;
+ *   - 97 = the files published in 90 days. THE 90 DAYS ARE AN ASSUMPTION of the
+ *     plan, not a measurement;
+ *   - 1 GB = the file being built, about 0.8 GB, rounded up.
+ *   With the numbers of the plan (83 published files, M = 4):
+ *   (83 + 97) x 0.75 + 1 = 136, rounded up: 150. From 102 published files on
+ *   the same rule gives 200: look at it again at every release.
+ * The website's installer carries its OWN copy of this number (NEED_FREE_GB in
+ * website/install-light.sh); tests/scripts/test_install_light.sh compares the
+ * two, so this line must stay exactly "#define NSV_NEED_FREE_GB <number>u". */
+#define NSV_NEED_FREE_GB        150u
+/* the one sentence under the number on screen 1 (plan section 6) */
+#define NSV_GROWTH_TEXT         "The files grow by about 0.5 to 0.8 GB a day."
 #define NSV_BOND_TEXT           "100 000 NODUS"
-#define NSV_FILES_MOVE_EPOCHS   4       /* a closed port: files move after    */
+/* The storage rule decides these (limit L = chain setting 28, never a number
+ * compiled in; the old rule's limit is NODUS_STORAGE_RULE_OLD_LIMIT = 3, which
+ * gives today's 4 and 5 below):
+ *  - a closed port: the files move after L + 1 epochs, the SHORTEST time (the
+ *    first failed epoch can start with the port closing; it is settled two
+ *    epochs after it starts, and L failed epochs in a row make the node
+ *    skipped);
+ *  - "sure to keep" them: all but half of the last epoch, (2L - 1) half
+ *    epochs: 5 half epochs (2.5 epochs) at L = 3, see nsv_sure_keep_s. */
+#define NSV_FILES_MOVE_EPOCHS(L)    ((int64_t)(L) + 1)
+#define NSV_SURE_KEEP_EPOCHS_X2(L)  (2 * (int64_t)(L) - 1)
 #define NSV_SKIP_EPOCHS         12      /* epochs a skipped node waits        */
-/* HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule.
+/* HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule
+ * (NSV_SURE_KEEP_EPOCHS_X2 above, nsv_sure_keep_s below).
  * Reason (plan 5.8 "What a closed port costs" and "Queue and capacity"): the
- * network decides per epoch, and THREE failed epochs in a row take the files
- * away. A validator that got no connection dials again 180 blocks later, at
- * most three times an epoch, so the last dial of an epoch starts 360 blocks
- * (half an epoch) after the epoch began. The port can have closed at the very
- * start of the first failed epoch, so what is SURE is the two full epochs and
- * half of the third: 2.5 epochs after the port closed. A port that is open
- * again before that cannot have failed three epochs; after it the files are
- * probably being given to other nodes (they move at H + 4 epochs, settlement
- * being two epochs after an epoch), and opening it in the fourth epoch does not
- * bring them back. */
-#define NSV_SURE_KEEP_EPOCHS_X2 5       /* 2.5 epochs, in half epochs         */
-#define NSV_RECHECK_S          60      /* helpers answer a stranger once/min */
+ * network decides per epoch, and L failed epochs in a row (L = 3 under the old
+ * rule, the value of chain setting 28 under the new one) take the files away.
+ * A validator that got no connection dials again 180 blocks later, at most
+ * three times an epoch, so the last dial of an epoch starts 360 blocks (half an
+ * epoch) after the epoch began. The port can have closed at the very start of
+ * the first failed epoch, so what is SURE is the L - 1 full epochs and half of
+ * the L-th: (2L - 1) / 2 epochs after the port closed (2.5 at L = 3). A port
+ * that is open again before that cannot have failed L epochs; after it the
+ * files are probably being given to other nodes (they move at H + (L + 1)
+ * epochs, settlement being two epochs after an epoch), and opening the port in
+ * the epoch after that does not bring them back. */
+#define NSV_RECHECK_S         60      /* helpers answer a stranger once/min */
 #define NSV_LINK_MAX_AGE_S      (15 * 60) /* a link older than this is dropped */
 #define NSV_NOTE_SHOW_S         90      /* how long a refused-link note shows */
 /* ── the screens ─────────────────────────────────────────────────────── */
@@ -297,9 +341,10 @@ typedef struct {
  *  (DNAC_EPOCH_LENGTH blocks), 0 when the pace is not known (block_ms 0). */
 int64_t nsv_epoch_s(uint32_t block_ms);
 /** HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule (see
- *  NSV_SURE_KEEP_EPOCHS_X2): 2.5 epochs in seconds; 0 when the pace is not
- *  known. */
-int64_t nsv_sure_keep_s(uint32_t block_ms);
+ *  NSV_SURE_KEEP_EPOCHS_X2): (2L - 1) / 2 epochs in seconds, `limit` = the
+ *  limit of the storage rule (nlcmd_limit_of; 3 under the old rule: 2.5
+ *  epochs); 0 when the pace is not known. */
+int64_t nsv_sure_keep_s(uint32_t block_ms, uint32_t limit);
 
 /** The window's words for the state of a running node (without the hours of a
  *  closed port: nsv_compute adds those). */
@@ -317,11 +362,24 @@ typedef struct {
                                   * is SURE to be left to open the port before
                                   * the files probably go to other nodes;
                                   * 0 = no more                               */
-    int64_t back_to_pay_s;       /* from the first failed epoch until pay; 0 =
-                                  * not known (no number of files)            */
+    int64_t back_to_pay_s;       /* OLD rule: from the first failed epoch until
+                                  * pay; 0 = not known (no number of files), and
+                                  * 0 under the new rule                      */
+    int64_t away_s;              /* NEW rule: how long a node whose files went to
+                                  * other nodes is without them if it did not
+                                  * answer for them in the epoch they moved nor
+                                  * in the one before (else its place is back
+                                  * after 1 or 2 epochs), and the longest time
+                                  * for a node whose port is open from now on;
+                                  * 0 under the old rule                      */
 } nsv_closed_cost_t;
+/** `limit` and `rule_new` as nlcmd_limit_of / nlcmd_rule_new_of of the state.
+ *  OLD rule (rule_new 0): back_to_pay_s = (4 + 12 + files) epochs, 0 when
+ *  `files` is 0. NEW rule: away_s = 12 epochs, whatever the limit and `files`
+ *  (a node in grace is paid for a correct answer). */
 void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
-                     uint32_t block_ms, nsv_closed_cost_t *out);
+                     uint32_t block_ms, uint32_t limit, int rule_new,
+                     nsv_closed_cost_t *out);
 
 /** approx 0: "35 minutes", "2 hours 10 minutes", "3 days". approx 1: rounded
  *  and written with "about": "about 40 minutes", "about 3 hours", "about 2

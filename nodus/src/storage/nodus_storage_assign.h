@@ -78,7 +78,10 @@
  *  here over the verified chain-config rows, with the same rule: the latest
  *  row with effective_block <= X (param 24: any row; param 25: its value,
  *  default DNAC_STORAGE_COPIES_DEFAULT, range DNAC_CFG_MIN_STORAGE_COPIES ..
- *  DNAC_CFG_MAX_STORAGE_COPIES).
+ *  DNAC_CFG_MAX_STORAGE_COPIES; param 28 STORAGE_FAIL_LIMIT: a row found,
+ *  its value through nodus_storage_rule_of — no row or a value outside
+ *  3..72 is the OLD rule, NOT a refusal, as in
+ *  nodus_witness_storage_rule_at).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -92,6 +95,7 @@
 
 #include "dnac/dnac.h"             /* DNAC_PUBKEY_SIZE */
 #include "dnac/ledger_roots_v2.h"  /* dna_v2_proof_step_t, node row, roots */
+#include "storage/nodus_storage_pure.h"   /* nodus_storage_rule_t        */
 
 #ifdef __cplusplus
 extern "C" {
@@ -148,7 +152,18 @@ typedef enum {
     NODUS_SA_SET_COUNT,           /* more than 3 frozen sets                */
     NODUS_SA_SET_EPOCHS,          /* set epochs off the boundary grid       */
     NODUS_SA_SET_ORPHAN,          /* members of an epoch with no header     */
-    NODUS_SA_SET_HASH             /* S(H) does not re-derive from members   */
+    NODUS_SA_SET_HASH,            /* S(H) does not re-derive from members   */
+    NODUS_SA_UNKNOWN_SETTING      /* ROLE: a chain setting this program does
+                                   * not know is in effect at the boundary
+                                   * (a row of an id above DNAC_CFG_PARAM_MAX_ID
+                                   * outside the economic band, effective
+                                   * <= H): the network has a newer release.
+                                   * The light program says "update required"
+                                   * (storage-offline plan 5.4 point 5);
+                                   * mirrors nodus_chain_config_param_unknown,
+                                   * which stops a full node the same way.
+                                   * A row that takes effect LATER refuses
+                                   * nothing yet                            */
 } nodus_sa_status_t;
 
 typedef enum {
@@ -265,6 +280,18 @@ typedef struct nodus_sa_ctx {
     int              have_set_prev;  /* set(H - E) is                      */
     nodus_sa_set_t   set_h, set_prev;
     uint32_t         copies_h, copies_prev;   /* R(H), R(H - E)            */
+    nodus_storage_rule_t rule_h, rule_prev;   /* the storage rule at H and
+                                               * at H - E: the latest param-
+                                               * 28 row with effective <= X
+                                               * (nodus_storage_rule_of;
+                                               * no row or a value outside
+                                               * 3..72 = the old rule). The
+                                               * limit of rule_h / rule_prev
+                                               * governs who holds files at
+                                               * that boundary; rule_h also
+                                               * decides whether grace
+                                               * removes this node from its
+                                               * probe list              */
 
     nodus_sa_segment_t *seg;         /* every published segment, k = 1..n  */
     size_t              n_seg;
@@ -333,15 +360,19 @@ int nodus_sa_keys_check(const uint8_t *rows, size_t len,
 
 /** The segments (k ascending) `fp` must hold at the context's boundary:
  *  published at or before H with fp in holders(set(H), R(H)), or published
- *  at or before H - E with fp in holders(set(H - E), R(H - E)). *ks is
+ *  at or before H - E with fp in holders(set(H - E), R(H - E)), each
+ *  holders() over the members below the limit of the storage rule at that
+ *  boundary (ctx->rule_h / rule_prev). *ks is
  *  malloc'd (NULL when none). @return 0 ok, 1 no assignment (set(H) is
  *  missing: delete nothing), -1 error. */
 int nodus_sa_member_ks(const nodus_sa_ctx_t *ctx, const uint8_t fp[64],
                        uint64_t **ks, size_t *n);
 
 /** The same list restricted as the probe restricts it: empty while fp is
- *  not in set(H) and while it is in grace (nodus_storage_in_grace at H).
- *  Same return values. */
+ *  not in set(H) and, under the OLD storage rule only, while it is in
+ *  grace (nodus_storage_grace_gate at H, rule_h); under the new rule a
+ *  member in grace is asked over its hold list like any other. Same
+ *  return values. */
 int nodus_sa_probe_ks(const nodus_sa_ctx_t *ctx, const uint8_t fp[64],
                       uint64_t **ks, size_t *n);
 

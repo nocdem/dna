@@ -143,6 +143,148 @@
 #      no member any more; an epoch later it says that it does nothing (state 10)
 #      and its files stay. That it refuses every request in state 10 is
 #      test_light_storage_host's (the table of what each state serves).
+#  THE STORAGE-OFFLINE RULE, steps 22 to 29 (plan docs/plans/approved/2026-12-25-
+#  storage-offline.md 8.2, build conditions docs/plans/2026-12-25-storage-offline-
+#  build-conditions.md 2 and 3 "Package 6"). By name only (--steps), at E = 15,
+#  voting window 45, grace waits 15 / 15, a chain born at generation 8; the limit L
+#  is 4, voted in step 22. Every step ends with identical state_root and block id on
+#  7 of 7 nodes. THE LEDGER: in every one of these steps the script follows the
+#  settlement of each epoch H, captured from committed rows in the second half of the
+#  next epoch (the reports are pruned at H + 2E) and compared with the table of build
+#  conditions 2, which tools/storage_offline_model.py holds (its own body, not the
+#  node's function; `selftest` checks it against hand-written rows): verdict from the
+#  committed report bits and the seat powers (own seat left out), weight, W summed
+#  behind the verdicts, the share of every member, pool 1 falls by exactly their sum
+#  (on paydays too), the counter of every member after the settlement, and, when B is
+#  no payday, what the chain credited: the light node's owner has only its share; a
+#  member that is a validator too has the reward of its seat beside it, which is read
+#  from the seats that are no storage member (all equal, else not compared; a node the
+#  step stopped or wiped is not compared). The info line of each epoch counts the
+#  compared incomes. The rule used for epoch H
+#  is the one in effect AT H (rows of setting 28 read from chain_config_history, L = 0
+#  = the old rule), so the epochs settled across A use the old rule. A pool of 0, a
+#  settlement in which nobody is OK where a step needs one, or an empty set fails the
+#  step. Steps that need a fact the run did not produce print [MISSING COVERAGE].
+#  22  the switch. Needs a chain on which steps 1 to 3 have run (the light node is
+#      registered, running and holds segment 1; the `after4` copy of a --prepare
+#      chain is such a chain: about 790 blocks) and LS_OLD_SERVER = the nodus-server of
+#      the previous release (same DNAC_* flags; it must not carry the string
+#      "the STORAGE_FAIL_LIMIT history is unreadable", the new one must), run on node
+#      LS_OLD_NODE (default 2; not 1, 3, 4 to 7). Node 7 joins as the fifth storage
+#      member (so that a file has somewhere to go). Node 1 proposes setting 28 = 4,
+#      effective A (A mod E = E - 3, so that A - 2 .. A lie in a quiet part of the
+#      epoch); nodes 1, 3, 4, 5, 6, 7 vote yes (6 of 7: this passes under the chain-
+#      rule class AND under the settings class, so step 22 does not tell the two
+#      classes apart; step 28 does). The row (28, A, 4) is equal on 7/7, the count
+#      block T included; the old node and the six new ones agree on the full root and
+#      block id of EVERY height from before the proposal to A - 2 (one digest of the
+#      whole range per node). THE HEIGHT OF ADMISSION: the chain is left idle (the
+#      script pumps to A - 8, then waits for the idle blocks with a no-progress
+#      bound) and `nodus-cli governance propose` for setting 28 (value 6, effective
+#      EP) is sent twice, with the tip read before and after each send: at tip
+#      exactly A - 2 the node must refuse (28 is not defined at the block that would
+#      carry it, A - 1; its row has used the single use up); the refusal is told
+#      apart from a check of nodus-cli itself by `envelope built:` in the output
+#      (nodus-cli printed it only after all its own checks) followed by
+#      `dnac_spend RPC failed` (the node's answer), with no `accepted:` line; no
+#      proposal row may exist on 7/7 at A - 2 and A - 1; at tip exactly A - 1 the same
+#      proposal (same value, same EP) must be accepted and land in a block >= A. A
+#      tip that moved between the two reads, or was not the wanted height, is a FAIL
+#      ("the check shows nothing"), never a retry. The old node stops before A - 1
+#      (its stored tip stays A - 2 while the six advance, `UPDATE REQUIRED ...
+#      parameter id 28 (effective A)` in its log) and is restarted on the new program
+#      before the second missed boundary (Rule N would retire it), without a wipe; 7/7
+#      agree again. Across A and B1 (the first boundary >= A) the ledger checks the
+#      epochs settled at B1 and B1 + E (old rule, they were frozen before A) and the
+#      epoch B1 (new rule). The probe proposal stays OPEN (nobody votes it; it is
+#      rejected at A + 45 for lack of votes) and is carried in the saved state.
+#      Leaves the chain "switched": the light node and all seven nodes are stopped when
+#      the script exits (tip about B1 + 2E), `$BASE_DIR/ls_switched` = A|B1|L|tip|EP;
+#      COPY $BASE_DIR THEN; steps 23 to 29 start from a copy (--resume COPY --steps N).
+#      About 330 blocks from `after4` (about 25 min at 4.7 s a block, plus about 5 min
+#      of idle blocks at 60 s).
+#  23  the light node off for two epochs (stopped at H0 + 1, started at H0 + 2E + 1):
+#      its counter stays below L (the old rule's 3 would have skipped it), no file of
+#      its assignment moves, every file stays on its disk, and in the first whole
+#      epoch afterwards (H0 + 3E) its verdict is OK and it is paid exactly its share
+#      (ledger), counter 0. Needs "switched". About 90 blocks.
+#  24  the light node off until it is skipped: from the first epoch it failed (H_f,
+#      read from the ledger) its counter climbs 1..L and its files move at B = H_f +
+#      (L + 1)E and not before (rows of v2_storage_assign: closed at B only); with
+#      five members and R = 4 the four eligible members hold every file, so the
+#      holders of each of its files after B are computed in the script from the
+#      members of set(B) with counter < L; the member that takes a file over has
+#      grace_until = B + n_new * E (n_new counted from the assign rows), is asked in
+#      its grace and, once it has the file, is paid its exact share (ledger: an epoch
+#      with in_grace 1, verdict OK, paid > 0 is REQUIRED, else [MISSING COVERAGE]: with
+#      one file taken over the grace is the single epoch B and the download may not
+#      have been quicker than the first question). Needs "switched". About 140
+#      blocks. Leaves the chain "skipped": light node off, counter between L and L +
+#      10, nodes stopped at exit; `$BASE_DIR/ls_skipped`; steps 25 and 26 start from a
+#      copy of it.
+#  25  on again (from "skipped"): the light node is started with its files on the disk.
+#      It gets no file before it has been seen; its counter goes on by 1 at every
+#      settled epoch seen or not up to L + 11 (ledger), the epoch with the counter at
+#      L + 11 and an OK presence answer resets it to 0 (the epoch that brings it to L +
+#      11 does not), it gets its place back at B_r = that epoch + 2E (rows of
+#      set(B_r) and v2_storage_assign), grace_until = B_r + n_new * E, and it is paid
+#      its exact share in its grace (an epoch with in_grace 1, OK, paid > 0). About
+#      (L + 12 - counter) * 15 + 75 blocks, 150 to 250.
+#  26  the same return with its files moved away on disk (`segments` renamed) and every
+#      node answering a segment fetch "not held" (node<N>/fetch_not_held, fault build:
+#      -DQGP_FAULT_INJECT=ON; else [MISSING COVERAGE]), so it cannot fetch them back:
+#      in its grace its verdict is NOT OK, it is unpaid and out of W, its counter
+#      (0 after the return) STAYS 0 (the branch "0 stays 0"; the branch "above 0 goes
+#      on" is step 29's), the other members are paid floor(budget * w / W) with W
+#      WITHOUT its weight (ledger), and that total differs from the total with its
+#      weight counted (else the check proves nothing and the step fails). Same size as
+#      25.
+#  27  one node (6) wiped and restored by state sync across B1 (the newest snapshot S
+#      must satisfy S - 2E <= B1 <= S, else [MISSING COVERAGE]: start the step within
+#      2E of B1, i.e. right after resuming "switched"), one node (5) wiped and
+#      replayed from the first block (no state sync); then the full root and block id of
+#      every height above S are equal on 7/7, node 5's from height 1 on equal to node
+#      1's, and the storage rows (current assignment, registry rows, the frozen sets
+#      and member rows of the last two boundaries, published segments) are equal on 7/7
+#      (the from_h column of the assignment is not compared: a restored node's
+#      differs by design). About 100 blocks plus the restore and the replay.
+#  28  later votes after A, from "switched": (a) the proposal left open by step 22 is
+#      not passed; (b) a second vote on setting 28 (value 7, node 3 proposes) passes
+#      with more yes than no and BELOW two thirds of (yes + no + veto): the voters are
+#      chosen in the script from the real seat powers (governance status) and the
+#      fraction is computed there with integers, strictly between 1/2 and 2/3, the
+#      step fails otherwise; the counted power at the tally block that `governance
+#      status` prints is read and the same fraction is computed from it; the row is
+#      equal on 7/7 and the rule in effect at the effective height is 7 (a raise);
+#      (c) a third vote (value 5, node 4) the same way: a lowering; (d) a value
+#      outside 3..72 (2 and 73): NOT THE CHAIN'S VERDICT: nodus-cli refuses to send it
+#      (nodus-cli.c STORAGE_FAIL_LIMIT check); the step compares that refusal's text
+#      and shows that no proposal row exists on 7/7; the chain's own refusal is
+#      test_gov_vote's. Full roots equal on 7/7 over every height of each vote. About
+#      230 blocks.
+#  29  two members off a few epochs apart, from "switched": the light node is stopped
+#      at H0 - 3; the first epoch it fails (H_f, from the ledger) decides B = H_f +
+#      (L + 1)E, the boundary at which its files move; a full member X2 that lacks at
+#      least one of its files is stopped just after B - E and started again before B +
+#      E (one missed boundary: more and Rule N retires its validator seat, which a node
+#      that is skipped after L = 4 epochs always hits), so it is off when it takes the
+#      light node's files over at B; ledger: its counters and shares for every epoch,
+#      the epoch B - E (hold, not in grace: counter 0 -> 1) and the epoch B (in grace,
+#      not OK, old counter 1: it goes on to 2, "above 0 goes on in grace" — if the
+#      first epoch was OK the branch that ran is "0 stays 0" and the step prints
+#      [MISSING COVERAGE]); the move of the light node's files at B; X2's grace_until =
+#      B + n_new * E. That X2 itself is moved away (skipped after L epochs) is NOT
+#      shown: see HOW IT CAN LIE. About 150 blocks.
+#  SAVED STATES AND WHAT THE CALLER SEPARATES. steps 23, 27, 28, 29 start from a copy of
+#  "switched", 25 and 26 from a copy of "skipped", 24 from "switched". Copies may run
+#  side by side only if each runs inside tools/light_storage_netns.sh (its own
+#  network namespace: the ports 14000+, 127.0.0.x and 203.0.113.x) with its own
+#  STAGEF_POINTER (the pointer file is /tmp/stagef_current otherwise) and its own
+#  BASE_DIR (the copy). Nothing else under /tmp is shared: BASE_DIR is the copy. A
+#  nodus-light/nodus-server/nodus-cli of one build is shared read-only. The script
+#  stops everything it started (the light node by the pid it wrote, checked against
+#  /proc/<pid>/cmdline; the nodes by their executable, the old one too) when it
+#  exits, also after a [FAIL].
 #  END full state_root and block id identical on 7/7 at one height; the pass
 #      line names E, P, BPY, birth generation, copies R, the number of members.
 #
@@ -227,6 +369,35 @@
 #    every other filter of port 4004 is the production one. With
 #    STAGEF_PUBLIC_IPS=1 (in tools/light_storage_netns.sh) it is on too: only
 #    that run shows that the port check works on the live network.
+#  - Steps 22 to 29, build flags: nodus-server, nodus-cli and nodus-light of ONE tree
+#    with the short-epoch flags above PLUS -DDNAC_GOV_WINDOW_BLOCKS=45 (the voting
+#    window; the script reads it from the CLI's usage text and prints
+#    [MISSING COVERAGE] with another one); step 26 also -DQGP_FAULT_INJECT=ON
+#    (NODUS_FAULT_STFETCH_NOT_HELD). Environment: LS_OLD_SERVER (step 22: the
+#    previous release's nodus-server, same DNAC_* flags), LS_OLD_NODE (default 2),
+#    STAGEF_POINTER (one per copy), the others as above.
+#  - The ledger trusts the committed report bits as the evidence of the validators
+#    and the seat powers of `governance status` (the committee at the tip, taken as
+#    the snapshot of every epoch in the step: no seat is added or retired inside a
+#    step, which is why step 29 keeps X2 below two missed boundaries); equal powers
+#    are NOT assumed, but the model's own seat of a full member is the seat whose
+#    fingerprint starts like its own (the owner-OR-key exclusion is only the key
+#    half: a full node's owner is its own key here).
+#  - The settlement is compared with the table for the members of set(H) only and the
+#    owner accrual only for the light node (a full node's owner also earns validator
+#    rewards in v2_reward_accrual); the pool fall covers every member.
+#  - Step 22: all-yes passes the first vote under either class; the admission probe
+#    shows that a proposal at tip A - 2 is refused and at A - 1 accepted, NOT the
+#    reason of the refusal (single use; the same proposal accepted one block later is
+#    the control that it was the height); a node that read the height one block
+#    late would accept at A - 2 and fail the step.
+#  - Step 24 and 25 on a chain in which the keys of the run give the light node no
+#    file, or no other member lacks one, print [MISSING COVERAGE].
+#  - A member that is switched off long enough to be skipped (L = 4 epochs) is a full
+#    node retired by Rule N after two missed boundaries, so the harness cannot show a
+#    SECOND full member being moved away by its own counter; the unit tests do.
+#  - Epochs are E = 15 blocks of about 70 s: the block counts are the chain's, the hours
+#    of the plan are not shown; L = 4 proves the logic, not L = 24.
 # ESTIMATE (block counts, NOT measured; pumped chain ~4.7 s a block, JUDGMENT
 # from README "timeout_commit 4 s"): prepare ~395 blocks ~ 0.5 h; steps 1-8 up to
 # segment 2 published (750) ~ 0.5 h; steps 5-7, 10-12 to ~1250 ~ 1.2 h; step 9
@@ -354,10 +525,12 @@ claim_leaf() {
     ok "claimed the genesis leaf of $keys (tip $h)"
 }
 # pump to a height (a pumped chain makes a block in seconds; an idle one in ~60 s)
+LG_NEXT=""; LG_LAST=""; LG_CAP=""; LG_BUSY=0       # the ledger of steps 22 to 29 (ticks after every pump)
 pump_to() {
     local h rc=0
     h=$(stagef_cmt_pump_to "$(db_of 1)" "$1" 3) || rc=$?
     [ "$rc" = 0 ] || die "the pump stopped at tip $h before $1 (rc $rc: 1 stall, 2 dropped, 3 fault)"
+    [ -z "$LG_NEXT" ] || ledger_tick "$(tip_of 1)"
 }
 # wait_cond DESC MAX_BLOCKS CMD... — pump one block at a time and test CMD. The
 # bound is BLOCK DISTANCE since the call (MAX_BLOCKS); the light process must
@@ -397,7 +570,13 @@ lt_rc() {      # lt_rc LOGNAME SUB ARGS... — output to $LOGD/LOGNAME, rc in LR
     LOUT=$(cat "$LOGD/$name.out"); printf '%s\n' "$LOUT"
 }
 light_pid() { cat "$LDIR/run.pid" 2>/dev/null || true; }
-light_alive() { local p; p=$(light_pid); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# alive = the pid of THIS folder's run.pid exists and its command line names this
+# folder: a copy of a saved chain carries the run.pid of the copy it came from, and
+# the pid may belong to another run or to an unrelated process by now
+light_alive() {
+    local p; p=$(light_pid)
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && grep -qaF -- "$LDIR" "/proc/$p/cmdline" 2>/dev/null
+}
 start_light() {
     [ -z "$(light_pid)" ] || ! light_alive || die "the light node already runs (pid $(light_pid))"
     # `cd` on its own line: `cd X && prog &` runs prog in a subshell whose pid
@@ -412,6 +591,7 @@ start_light() {
 stop_light() {
     local sig="${1:-TERM}" p i
     p=$(light_pid); [ -n "$p" ] || return 0
+    light_alive || { rm -f "${LDIR:?}/run.pid"; return 0; }      # a stale pid is never signalled
     kill -s "$sig" "$p" 2>/dev/null || true
     for i in $(seq 1 40); do kill -0 "$p" 2>/dev/null || return 0; sleep 0.5; done
     die "the light node (pid $p) did not exit within 20 s of SIG$sig (the program's own bound is 12 s)"
@@ -1073,6 +1253,8 @@ all_nodes_at() {     # HEIGHT — pumped to it, and every node has committed it
     for n in $(seq 1 "$N"); do wait_cond "node$n at height $1" 5 "test \"\$(tip_of $n)\" -ge $1"; done
 }
 cur_ks() { q1 "SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NULL ORDER BY k;"; }
+# what the light node held at height H, whatever the tip is by now (a pump step can commit two blocks)
+ks_at() { q1 "SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h <= $1 AND (to_h IS NULL OR to_h > $1) ORDER BY k;"; }
 # the validators whose log says: the probe of FP was good, its dials failed, and what the
 # bit of epoch H is for it (PAY_LINE: bit 0; step 20 sets the line of the measuring build)
 said_port() {        # H FPHEX NODE... -> how many of NODE...
@@ -1477,6 +1659,754 @@ step19() {
     ok "19: an epoch later: state 10, \"The node does nothing now\"; it still runs and its files stay: [$(echo $(held_ks))]"
 }
 
+# ═════════ the storage-offline rule: steps 22 to 29 (header: THE STORAGE-OFFLINE RULE) ═════════
+OFFLINE_MODEL="$S_DIR/tools/storage_offline_model.py"
+LIM=4                                   # the value voted in step 22
+OLD_SRV="${LS_OLD_SERVER:-}"            # the previous release's nodus-server (step 22)
+OLD_NODE="${LS_OLD_NODE:-2}"
+OFFLINE_MARK='the STORAGE_FAIL_LIMIT history is unreadable'    # in the new nodus-server only
+ALIVE=()
+only_offline() {      # --steps names nothing but steps 22 to 29
+    local s; [ -n "$STEPS" ] || return 1
+    for s in ${STEPS//,/ }; do case "$s" in 22|23|24|25|26|27|28|29) ;; *) return 1 ;; esac; done
+    return 0
+}
+# a node is found by its executable: stop it as the old and as the new program
+stop_node_any() {
+    local n="$1" save="$STAGEF_NODUS_BIN" b
+    for b in "$SRV" ${OLD_SRV:+"$OLD_SRV"}; do
+        STAGEF_NODUS_BIN="$b"; stagef_stop_node "$n" TERM >/dev/null 2>&1 || true
+    done
+    STAGEF_NODUS_BIN="$save"
+}
+# everything this run started is stopped on exit, after a [FAIL] too (pids: the light
+# node's run.pid checked against its command line, the nodes' own executables)
+offline_cleanup() {
+    local n i
+    trap - EXIT
+    if light_alive; then
+        kill -TERM "$(light_pid)" 2>/dev/null || true
+        for i in $(seq 1 40); do light_alive || break; sleep 0.5; done
+        if light_alive; then kill -KILL "$(light_pid)" 2>/dev/null || true; fi
+    fi
+    rm -f "${LDIR:?}/run.pid"
+    for n in $(seq 1 "$N"); do stop_node_any "$n"; done
+}
+offline_gate() {      # STEP — the build facts steps 22 to 29 need; 0, or [MISSING COVERAGE] and 1
+    local T="$1" w
+    [ "$E" = 15 ] || { missing "$T: E = $E: steps 22 to 29 are laid out for E = 15"; return 1; }
+    grep -qa -- "$OFFLINE_MARK" "$SRV" 2>/dev/null \
+        || { missing "$T: nodus-server carries no storage-offline code (no \"$OFFLINE_MARK\" in the binary)"; return 1; }
+    w=$(timeout 60 "$CLI" -s 127.0.0.1 -p 14999 governance propose 2>&1 | sed -n 's/.*The vote lasts \([0-9][0-9]*\) blocks.*/\1/p' | head -1 || true)
+    [ "$w" = 45 ] || { missing "$T: the voting window of nodus-cli is '${w:-?}' blocks, not 45 (-DDNAC_GOV_WINDOW_BLOCKS=45)"; return 1; }
+    WINDOW="$w"
+    return 0
+}
+alive_all() { local n; ALIVE=(); for n in $(seq 1 "$N"); do ALIVE+=("$n"); done; }
+alive_at() {          # HEIGHT — every ALIVE node has committed it
+    local n; wait_tip "$1"
+    for n in "${ALIVE[@]}"; do wait_cond "node$n at height $1" 8 "test \"\$(tip_of $n)\" -ge $1"; done
+}
+# caught_up LABEL HEIGHT — every ALIVE node has committed HEIGHT, which node 1 has: a node commits a block a
+# moment after the others, so a comparison across nodes first lets each reach the height. No pump; a node
+# that commits nothing for 60 s below HEIGHT is a FAIL
+caught_up() {
+    local n last t since
+    for n in "${ALIVE[@]}"; do
+        last=$(tip_of "$n"); since=$(date +%s)
+        while [ "$last" -lt "$2" ]; do
+            [ $(( $(date +%s) - since )) -lt 60 ] || die "$1: node$n stands at height $last, below $2"
+            sleep 0.2; t=$(tip_of "$n")
+            if [ "$t" != "$last" ]; then last="$t"; since=$(date +%s); fi
+        done
+    done
+}
+alive_equal() {       # LABEL SQL — the same text on every ALIVE node; printed
+    local n r first="" fs=0
+    caught_up "$1" "$(tip_of 1)" >&2
+    for n in "${ALIVE[@]}"; do
+        r=$(sq "$n" "$2")
+        [ "$r" != ERR ] || die "$1: node$n could not read it"
+        if [ "$fs" = 0 ]; then first="$r"; fs=1; elif [ "$r" != "$first" ]; then die "$1: node$n differs: '$r' vs '$first'"; fi
+    done
+    printf '%s' "$first"
+}
+same_roots() {        # LABEL FROM TO — full root and block id of EVERY height FROM..TO equal on every ALIVE node
+    local r n first="" fs=0 want=$(( $3 - $2 + 1 ))
+    caught_up "$1" "$3"
+    for n in "${ALIVE[@]}"; do
+        r=$(sq "$n" "SELECT COUNT(*)||'#'||COALESCE(group_concat(x, ','),'') FROM (SELECT global_height||':'||hex(global_root)||'/'||hex(block_id) AS x FROM v2_blocks WHERE global_height BETWEEN $2 AND $3 ORDER BY global_height);")
+        [ "$r" != ERR ] || die "$1: node$n could not be read"
+        [ "${r%%#*}" = "$want" ] || die "$1: node$n has ${r%%#*} of the $want heights $2..$3"
+        if [ "$fs" = 0 ]; then first="$r"; fs=1; elif [ "$r" != "$first" ]; then die "$1: node$n DIFFERS from node${ALIVE[0]} somewhere in the heights $2..$3"; fi
+    done
+    ok "$1: the full root and block id of every height $2..$3 identical on ${#ALIVE[@]} node(s)"
+}
+rule_limit_at() {     # X — L of the rule in effect at X (0 = the old rule): the latest row of 28 with effective_block <= X, in 3..72
+    local v; v=$(sq 1 "SELECT COALESCE((SELECT new_value FROM chain_config_history WHERE param_id = 28 AND effective_block <= $1 ORDER BY effective_block DESC LIMIT 1),0);")
+    case "$v" in ''|*[!0-9]*) die "the rows of setting 28 are unreadable ('$v')" ;; esac
+    if [ "$v" -ge 3 ] && [ "$v" -le 72 ]; then echo "$v"; else echo 0; fi
+}
+first_mod() { local v="$1"; while [ $(( v % E )) != "$2" ]; do v=$(( v + 1 )); done; echo "$v"; }
+prop_key() { printf '%08x%016x' "$1" "$2" | tr 'a-f' 'A-F'; }          # PARAM EFFECTIVE
+prop_rows() { sq "$2" "SELECT COUNT(*) FROM v2_gov_proposals WHERE hex(pkey) = '$1';"; }     # KEY NODE
+vote_rows() { sq 1 "SELECT COUNT(*) FROM v2_gov_votes WHERE substr(hex(pkey), 1, 24) = '$1';"; }
+tool_cfg() {          # NODE -> the two-key tool config `governance` needs (test_cmt_hf11.sh)
+    local nd; nd="$(stagef_node_dir "$1")"
+    printf '{"identity_path": "%s", "data_path": "%s"}\n' "$nd/identity" "$nd/data" > "$nd/cli-tool-ls.json"
+    echo "$nd/cli-tool-ls.json"
+}
+gov_cli_try() {       # NODE LOG ARGS... — nodus-cli governance ... on that node, own key; rc of the CLI
+    local n="$1" log="$2" grc=0; shift 2
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$n")" -i "$(node_keys "$n")" governance "$@" \
+        --config "$(tool_cfg "$n")" > "$log" 2>&1 < /dev/null || grc=$?
+    return "$grc"
+}
+gov_cli() {           # as gov_cli_try; a refusal is a FAIL
+    local n="$1" log="$2" grc=0; shift 2
+    gov_cli_try "$n" "$log" "$@" || grc=$?
+    [ "$grc" = 0 ] || { cat "$log" >&2; die "nodus-cli governance $1 on node$n exited $grc (see $log)"; }
+}
+load_seats() {        # the committee as `governance status` prints it: $LOGD/seats.txt = index|fp16|power
+    local out="$LOGD/gauge.out" n f
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port 1)" governance status > "$out" 2>&1 || { cat "$out" >&2; die "governance status failed"; }
+    sed -n 's/^  seat \([0-9][0-9]*\) fp=\([0-9a-f]*\)\.\.\. power \([0-9][0-9]*\) .*/\1|\2|\3/p' "$out" > "$LOGD/seats.txt"
+    [ "$(grep -c . "$LOGD/seats.txt")" = "$N" ] || die "governance status lists $(grep -c . "$LOGD/seats.txt") seats, expected $N (see $out)"
+    for n in $(seq 1 "$N"); do
+        f=$(fp_lc "$(node_keys "$n")")
+        grep -q "^[0-9]*|${f:0:16}|" "$LOGD/seats.txt" || die "node$n (fingerprint ${f:0:16}..) has no seat in $LOGD/seats.txt"
+    done
+}
+seat_of_node() { local f; f=$(fp_lc "$(node_keys "$1")"); sed -n "s/^\([0-9]*\)|${f:0:16}|.*/\1/p" "$LOGD/seats.txt"; }
+node_of_fp() {        # FP (128 hex) -> node number, "" if none
+    local n; for n in $(seq 1 "$N"); do [ "$(fp_lc "$(node_keys "$n")")" != "$1" ] || { echo "$n"; return 0; }; done
+}
+restart_on() {        # NODE NEWBIN OLDBIN — stop the node running OLDBIN, start it on NEWBIN, no wipe
+    local n="$1" bin="$2" old="$3" src=0 save="$STAGEF_NODUS_BIN"
+    STAGEF_NODUS_BIN="$old"; stagef_stop_node "$n" TERM || src=$?
+    STAGEF_NODUS_BIN="$save"
+    [ "$src" = 0 ] || [ "$src" = 1 ] || die "stopping node$n failed (rc $src)"
+    STAGEF_NODUS_BIN="$bin"
+    stagef_spawn_node "$n" || { STAGEF_NODUS_BIN="$save"; die "node$n did not come back on $bin"; }
+    STAGEF_NODUS_BIN="$save"
+    ok "node$n restarted on $(readlink -f "$bin")"
+}
+node_near_tip() { [ $(( $(tip_of 1) - $(tip_of "$1") )) -le 2 ]; }
+
+# ── idle blocks: the pump overshoots by up to 2, an idle chain makes a block a minute ──
+# idle_to HEIGHT — no pump; waits for the tip of node 1 to reach exactly HEIGHT; a tip past
+# it, or no block for three empty-block intervals, is a FAIL
+idle_to() {
+    local want="$1" t last since stall
+    stall=$(( 3 * STAGEF_CMT_EMPTY_INTERVAL_MS / 1000 + 30 ))
+    last=$(tip_of 1); since=$(date +%s)
+    while [ "$last" -lt "$want" ]; do
+        sleep 0.2; t=$(tip_of 1)
+        [ "$t" -le "$want" ] || die "idle: the tip $t is past $want"
+        if [ "$t" != "$last" ]; then last="$t"; since=$(date +%s); fi
+        [ $(( $(date +%s) - since )) -lt "$stall" ] || die "idle: no block for ${stall} s at tip $last (waiting for $want)"
+    done
+    [ "$(tip_of 1)" = "$want" ] || die "idle: the tip is $(tip_of 1), wanted $want"
+}
+
+# ── THE LEDGER (header): every settled epoch compared with the table ──
+LG_NEXT=""; LG_LAST=""; LG_CAP=""; LG_BUSY=0
+LG_OFF=""             # fps of full nodes a step has stopped or wiped: their seats' reward may differ
+ledger_arm() {        # LAST_EPOCH — follow the settlement of every epoch H <= LAST_EPOCH from now on
+    local t; t=$(tip_of 1)
+    mkdir -p "$LOGD/ep"; : > "$LOGD/ledger.tsv"
+    LG_NEXT=$(( ((t - 2 * E) / E + 1) * E )); LG_LAST="$1"; LG_CAP=""
+    ledger_tick "$t"
+}
+ledger_arm_open() { ledger_arm 999999999; }
+ledger_capture() {    # H — the inputs of epoch H, at the last tips before its settlement prunes the reports
+    local H="$1" B=$(( $1 + 2 * E )) f="$LOGD/ep/$1.cap" L pool mem rep acc pay=0
+    L=$(rule_limit_at "$H")
+    pool=$(sq 1 "SELECT balance FROM v2_treasury WHERE pool_id = 1;")
+    mem=$(sq 1 "SELECT 'mem|'||lower(hex(sm.node_fp))||'|'||me.held_union||'|'||sm.grace_until||'|'||COALESCE((SELECT s2.fail_streak FROM v2_storage_set_members s2 WHERE s2.epoch_start = $(( H + E )) AND s2.node_fp = sm.node_fp),-1)||'|'||lower(hex(n.payee_fp)) FROM v2_storage_set_members sm JOIN v2_storage_member_epoch me ON me.epoch_start = sm.epoch_start AND me.node_fp = sm.node_fp JOIN v2_storage_nodes n ON n.node_fp = sm.node_fp WHERE sm.epoch_start = $H ORDER BY sm.node_fp;")
+    rep=$(sq 1 "SELECT 'rep|'||seat||'|'||lower(hex(bitmap)) FROM v2_storage_reports WHERE epoch_start = $H ORDER BY seat;")
+    acc=$(sq 1 "SELECT 'acc|'||lower(hex(owner_fp))||'|'||amount FROM v2_reward_accrual ORDER BY owner_fp;")
+    [ "$pool" != ERR ] && [ "$mem" != ERR ] && [ "$rep" != ERR ] && [ "$acc" != ERR ] || die "ledger: epoch $H could not be read"
+    case "$pool" in ''|*[!0-9]*) die "ledger: pool 1 unreadable ('$pool')" ;; esac
+    [ -n "$mem" ] || die "ledger: no member rows of epoch $H"
+    [ -n "$rep" ] || die "ledger: no committed report of epoch $H (tip $(tip_of 1))"
+    [ $(( (B / E) % INTERVAL )) = 0 ] && pay=1
+    {
+        echo "meta|$H|$L|$P|$pool|$pay|$E"
+        sed 's/^/seat|/' "$LOGD/seats.txt"
+        printf '%s\n' "$mem" "$rep" "$acc"
+        [ -z "${LFP:-}" ] || echo "chk|$OWNER_FP|$LFP"
+        for f_off in $LG_OFF; do echo "off|$f_off"; done
+    } > "$f"
+}
+ledger_verify() {     # H — after the settlement at B = H + 2E: the chain against the table
+    local H="$1" B=$(( $1 + 2 * E )) n r tq data first="" fs=0 cnt pf="$LOGD/ep/$1.post" out rc=0
+    alive_at "$B"
+    for n in "${ALIVE[@]}"; do
+        r=$(sq "$n" "SELECT (SELECT MAX(global_height) FROM v2_blocks)||'|'||(SELECT balance FROM v2_treasury WHERE pool_id = 1)||'|'||COALESCE((SELECT group_concat(lower(hex(owner_fp))||':'||amount, ',') FROM (SELECT owner_fp, amount FROM v2_reward_accrual ORDER BY owner_fp)),'');")
+        [ "$r" != ERR ] || die "ledger: node$n could not be read after the settlement of $H"
+        tq="${r%%|*}"; data="${r#*|}"
+        [ "$tq" -ge "$B" ] && [ "$tq" -lt $(( B + E )) ] \
+            || die "ledger: node$n was read at tip $tq, outside [$B, $(( B + E ))) (the settlement of epoch $H)"
+        if [ "$fs" = 0 ]; then first="$data"; fs=1; elif [ "$data" != "$first" ]; then die "ledger: node$n's pool|accruals differ after the settlement of $H: '$data' vs '$first'"; fi
+    done
+    cnt=$(alive_equal "ledger: counters at $B" "SELECT 'cnt|'||lower(hex(node_fp))||'|'||fail_streak FROM v2_storage_set_members WHERE epoch_start = $B ORDER BY node_fp;")
+    {
+        echo "pool|${first%%|*}"
+        printf '%s\n' "${first#*|}" | tr ',' '\n' | sed -n 's/^\([0-9a-f][0-9a-f]*\):\([0-9][0-9]*\)$/acc|\1|\2/p'
+        printf '%s\n' "$cnt"
+    } > "$pf"
+    out=$(python3 -I "$OFFLINE_MODEL" settle "$LOGD/ep/$H.cap" "$pf") || rc=$?
+    if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; die "ledger: epoch $H: $(printf '%s\n' "$out" | sed -n 's/^FAIL|//p' | head -1 | grep . || echo "the model gave no answer (rc $rc, see $LOGD/ep/$H.cap and .post)")"; fi
+    printf '%s\n' "$out" >> "$LOGD/ledger.tsv"
+    info "ledger: epoch $H settled at $B by the rule L=$(rule_limit_at "$H"): $(printf '%s\n' "$out" | sed -n 's/^SUM|[0-9]*|\([0-9]*\)|\([0-9]*\)|\([0-9]*\)$/paid \1, W \2, budget \3/p'); $(printf '%s\n' "$out" | awk -F'|' '$1 == "RES" { n++; c += $11 } END { print c + 0 " of " n " members: the income of the owner compared" }')"
+}
+ledger_tick() {       # TIP — called by every pump (pump_to) and by drive_to; not re-entered
+    local t="$1" H B
+    [ "$LG_BUSY" = 0 ] || return 0
+    LG_BUSY=1
+    while [ -n "$LG_NEXT" ] && [ "$LG_NEXT" -le "$LG_LAST" ]; do
+        H=$LG_NEXT; B=$(( H + 2 * E ))
+        if [ "$LG_CAP" != "$H" ]; then
+            [ "$t" -ge $(( H + E + E / 2 + 1 )) ] || { LG_BUSY=0; return 0; }   # the reports of H come in (H+E, H+E+E/2]
+            [ "$t" -lt "$B" ] || die "ledger: the tip $t is past $B: the reports of epoch $H were pruned before they were read"
+            ledger_capture "$H"; LG_CAP=$H
+        fi
+        [ "$t" -ge "$B" ] || { LG_BUSY=0; return 0; }
+        ledger_verify "$H"
+        LG_NEXT=$(( H + E ))
+        t=$(tip_of 1)
+    done
+    LG_BUSY=0
+}
+drive_to() {          # TARGET — pump block by block, the ledger ticks at every tip
+    local target="$1" last
+    last=$(tip_of 1); ledger_tick "$last"
+    while [ "$last" -lt "$target" ]; do
+        pump_to $(( last + 1 ))
+        ledger_tick "$(tip_of 1)"
+        last=$(tip_of 1)
+    done
+}
+lg_light() { awk -F'|' -v f="${LFP:0:8}" '$1=="RES" && $3==f' "$LOGD/ledger.tsv"; }       # the light node's rows
+lg_of() { awk -F'|' -v f="$1" '$1=="RES" && $3==f' "$LOGD/ledger.tsv"; }                   # FP8
+light_on()  { start_light; LIGHT_NEEDED=1; wait_cond "the light node verified a block" $(( 3 * E )) light_ready; }
+light_off() { stop_light TERM; LIGHT_NEEDED=0; rm -f "${LDIR:?}/run.pid"; }
+offline_prelude() {   # STEP — a copy of "switched": the rule in effect, the committee read
+    local T="$1" l
+    [ -s "$BASE_DIR/ls_switched" ] || { missing "$T: no $BASE_DIR/ls_switched: run step 22 first and resume from a copy of what it leaves"; return 1; }
+    IFS='|' read -r SW_A SW_B1 SW_L SW_TIP SW_EP < "$BASE_DIR/ls_switched"
+    [ -n "${LFP:-}" ] || die "$T: no light node folder ($LDIR/fp.txt)"
+    l=$(rule_limit_at "$(tip_of 1)")
+    [ "$l" = "$LIM" ] || die "$T: the rule in effect is L=$l, not $LIM: this is not a copy of \"switched\""
+    alive_all; load_seats
+    OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
+    mkdir -p "$LOGD/ep"
+    return 0
+}
+r_param25() { q1 "SELECT COALESCE((SELECT new_value FROM chain_config_history WHERE param_id = 25 ORDER BY effective_block DESC LIMIT 1),4);"; }
+
+# assignment facts, computed here from committed rows
+holders_now() {       # K -> member fps with a current row, sorted, comma-joined
+    q1 "SELECT COALESCE(group_concat(f, ','), '') FROM (SELECT lower(hex(node_fp)) AS f FROM v2_storage_assign WHERE k = $1 AND to_h IS NULL ORDER BY node_fp);"
+}
+eligible_at() {       # B -> the members of set(B) with counter < L, sorted, comma-joined
+    q1 "SELECT COALESCE(group_concat(f, ','), '') FROM (SELECT lower(hex(node_fp)) AS f FROM v2_storage_set_members WHERE epoch_start = $1 AND fail_streak < $LIM ORDER BY node_fp);"
+}
+n_new_of() {          # B FP -> the old files FP newly holds at B, from the assignment rows
+    q1 "SELECT COUNT(*) FROM v2_storage_assign a JOIN v2_storage_segments s ON s.k = a.k WHERE a.node_fp = X'$2' AND a.from_h = $1 AND a.to_h IS NULL AND s.published_height <= $1 - $E AND NOT EXISTS (SELECT 1 FROM v2_storage_assign p WHERE p.k = a.k AND p.node_fp = a.node_fp AND p.from_h <= $1 - $E AND (p.to_h IS NULL OR p.to_h > $1 - $E));"
+}
+takeover_check() {    # T B FP — FP took files over at B: n_new and grace_until are what the rows say
+    local T="$1" B="$2" fp="$3" nn mn gu
+    nn=$(n_new_of "$B" "$fp")
+    mn=$(q1 "SELECT n_new FROM v2_storage_member_epoch WHERE epoch_start = $B AND node_fp = X'$fp';")
+    gu=$(q1 "SELECT grace_until FROM v2_storage_set_members WHERE epoch_start = $B AND node_fp = X'$fp';")
+    [ "$nn" -gt 0 ] || die "$T: ${fp:0:8} has no old file newly assigned at $B"
+    [ "$mn" = "$nn" ] || die "$T: ${fp:0:8}: n_new in v2_storage_member_epoch is $mn, the assignment rows give $nn"
+    [ "$gu" = $(( B + nn * E )) ] || die "$T: ${fp:0:8}: grace_until is $gu, expected $B + $nn * $E = $(( B + nn * E ))"
+    TK_NN="$nn"; TK_GU="$gu"
+}
+
+# ═════════════════════════ step 22: the switch ═══════════════════════
+PROBE_VALUE=6
+refused_by_node() {   # LOG — nodus-cli got past its own checks and the NODE said no
+    grep -q '^envelope built:' "$1" && grep -q 'dnac_spend RPC failed' "$1" && ! grep -q '^accepted:' "$1"
+}
+probe_send() {        # NAME WANTTIP — one send, the tip of node 1 read right before and right after
+    local name="$1" want="$2"
+    PR_T0=$(tip_of 1)
+    [ "$PR_T0" = "$want" ] || die "22: $name: the tip is $PR_T0 before the send, wanted $want: the check shows nothing"
+    PR_LOG="$LOGD/probe_$name.log"; PR_RC=0
+    gov_cli_try 1 "$PR_LOG" propose --param-id 28 --value "$PROBE_VALUE" --effective "$PROBE_EP" || PR_RC=$?
+    PR_T1=$(tip_of 1)
+}
+step22() {
+    STEPS_RUN="$STEPS_RUN 22"
+    local T=22 A B1 EH t0 R0 PH T1 KEY n lt1 lt2 nvotes PKEY pk_ph
+    offline_gate 22 || return 0
+    if [ ! -x "$OLD_SRV" ] || grep -qa -- "$OFFLINE_MARK" "$OLD_SRV" 2>/dev/null; then
+        missing "22: LS_OLD_SERVER ('${OLD_SRV}') is not an executable nodus-server of the previous release (it must not carry \"$OFFLINE_MARK\")"; return 0
+    fi
+    case "$OLD_NODE" in 4|5|6|7|1|3) die "22: LS_OLD_NODE=$OLD_NODE: node 1 is the reference, 3 the pump funder, 4 to 7 storage members" ;; esac
+    [ "$(registry_row 1 "$LFP" | cut -d'|' -f1)" = 1 ] || die "22: the light node is not a registered member (steps 1 to 3 first)"
+    [ "$(q1 "SELECT COUNT(*) FROM chain_config_history WHERE param_id = 28;")" = 0 ] || die "22: a row of setting 28 exists: the switch is made once per chain"
+    alive_all; load_seats
+    OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
+    light_on
+    join_node7
+    [ -n "$(cur_ks)" ] || { missing "22: with five members the light node holds no file (the keys of this run)"; return 0; }
+    # the previous release on node $OLD_NODE from here to A - 2
+    restart_on "$OLD_NODE" "$OLD_SRV" "$SRV"
+    wait_cond "node$OLD_NODE caught up on the previous release" 40 "node_near_tip $OLD_NODE"
+    R0=$(tip_of 1)
+    # the vote: A late in its epoch, the count (proposal + 45) and the grace floor (15) below it
+    t0="$R0"
+    A=$(first_mod $(( t0 + 90 )) $(( E - 3 ))); B1=$(( (A + E - 1) / E * E ))
+    PROBE_EP=$(first_mod $(( A + 75 )) $(( E - 3 )))
+    info "22: tip $t0: A = $A (A mod E = $(( A % E ))), B1 = $B1, the probe proposal's effective height $PROBE_EP"
+    gov_cli 1 "$LOGD/g22_propose.log" propose --param-id 28 --value "$LIM" --effective "$A"
+    KEY=$(prop_key 28 "$A")
+    wait_cond "the proposal landed" 20 '[ "$(prop_rows "$KEY" 1)" = 1 ]'
+    PH=$(q1 "SELECT proposal_height FROM v2_gov_proposals WHERE hex(pkey) = '$KEY';"); T1=$(( PH + WINDOW ))
+    [ "$A" -ge $(( T1 + 1 + 15 )) ] || die "22: A $A is below the tally block $T1 + 1 + the grace 15"
+    nvotes=0
+    for n in $(seq 1 "$N"); do
+        [ "$n" != "$OLD_NODE" ] || continue
+        gov_cli "$n" "$LOGD/g22_vote_node$n.log" vote --param-id 28 --effective "$A" --option yes
+        nvotes=$(( nvotes + 1 ))
+    done
+    wait_cond "the votes landed" 20 "[ \"\$(vote_rows $KEY)\" = $nvotes ]"
+    ledger_arm "$B1"                        # every settlement from here to the epoch B1 against the table
+    drive_to $(( T1 + 1 ))
+    [ "$(alive_equal "22: the row" "SELECT new_value||'|'||commit_block FROM chain_config_history WHERE param_id = 28 AND effective_block = $A;")" = "$LIM|$T1" ] \
+        || die "22: the row (28, $A) is not $LIM committed at the count block $T1"
+    [ "$(alive_equal "22: the status" "SELECT status FROM v2_gov_proposals WHERE hex(pkey) = '$KEY';")" = 3 ] || die "22: the proposal is not PASSED on 7/7"
+    ok "22: the row (28, A=$A, value $LIM) committed at the count block $T1, identical on 7/7 (node$OLD_NODE on the previous release); the proposal PASSED ($nvotes yes of $N seats)"
+    same_roots "22: the previous release and the new one, every height up to and across the count block" "$R0" "$(tip_of 1)"
+    [ "$(rule_limit_at $(( A - 1 )))" = 0 ] && [ "$(rule_limit_at "$A")" = "$LIM" ] || die "22: the rule is not the old one at A - 1 and L=$LIM at A"
+    # ── the height of admission: the chain idle, the tip exactly A - 2, then A - 1 ──
+    drive_to $(( A - 8 ))
+    [ "$(tip_of 1)" -le $(( A - 4 )) ] || die "22: the pump stopped at tip $(tip_of 1), too close to A - 2 = $(( A - 2 )) to wait for it idle"
+    idle_to $(( A - 2 ))
+    probe_send at_Aminus2 $(( A - 2 ))
+    [ "$PR_T1" = "$PR_T0" ] || die "22: the tip moved from $PR_T0 to $PR_T1 during the send at A - 2: the check shows nothing"
+    [ "$PR_RC" != 0 ] || die "22: a proposal for setting 28 at tip A - 2 = $PR_T0 was ACCEPTED (the chain admits it at the height of A, not A - 1): $(tail -3 "$PR_LOG")"
+    refused_by_node "$PR_LOG" || die "22: the send at A - 2 failed, but not as the node's answer (no 'envelope built:' then 'dnac_spend RPC failed'; nodus-cli's own check?): $(tail -3 "$PR_LOG")"
+    PKEY=$(prop_key 28 "$PROBE_EP")
+    for n in $(seq 1 "$N"); do
+        [ "$(tip_of "$n")" = $(( A - 2 )) ] || die "22: node$n is at tip $(tip_of "$n"), not A - 2 = $(( A - 2 ))"
+        [ "$(prop_rows "$PKEY" "$n")" = 0 ] || die "22: node$n holds a proposal row for (28, $PROBE_EP) after the refusal"
+    done
+    ok "22: tip A - 2 = $PR_T0 before and after: the node refused the proposal ($(grep -o 'dnac_spend RPC failed[^)]*)' "$PR_LOG" | head -1)); no proposal row on 7/7"
+    idle_to $(( A - 1 ))
+    for n in $(seq 1 "$N"); do [ "$(prop_rows "$PKEY" "$n")" = 0 ] || die "22: a proposal row for (28, $PROBE_EP) appeared on node$n in block A - 1"; done
+    probe_send at_Aminus1 $(( A - 1 ))
+    [ "$PR_RC" = 0 ] && grep -q '^accepted: mempool CheckTx approved' "$PR_LOG" || { cat "$PR_LOG" >&2; die "22: the same proposal at tip A - 1 = $PR_T0 was NOT accepted (rc $PR_RC)"; }
+    [ "$PR_T1" -ge "$PR_T0" ] && [ "$PR_T1" -le "$A" ] || die "22: the tip went from $PR_T0 to $PR_T1 during the send at A - 1"
+    ok "22: tip A - 1 = $PR_T0: the same proposal was accepted (setting 28 is defined at A)"
+    # the previous release stops before A - 1; the others go on
+    ALIVE=(); for n in $(seq 1 "$N"); do [ "$n" = "$OLD_NODE" ] || ALIVE+=("$n"); done
+    wait_cond "the proposal in a block" 10 '[ "$(prop_rows "$PKEY" 1)" = 1 ]'
+    pk_ph=$(q1 "SELECT proposal_height FROM v2_gov_proposals WHERE hex(pkey) = '$PKEY';")
+    [ "$pk_ph" -ge "$A" ] || die "22: the accepted proposal landed at $pk_ph, below A = $A"
+    lt1=$(tip_of "$OLD_NODE")
+    [ "$lt1" -le $(( A - 2 )) ] || die "22: node$OLD_NODE (previous release) committed past A - 2: its tip is $lt1"
+    drive_to $(( A + 6 ))
+    lt2=$(tip_of "$OLD_NODE")
+    [ "$lt1" = "$lt2" ] && [ "$lt2" -le $(( A - 2 )) ] || die "22: node$OLD_NODE's tip moved ($lt1 -> $lt2) while the six advanced, or is above A - 2"
+    grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id 28 (effective $A)" "$(node_log "$OLD_NODE")" \
+        || grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id 28 (effective $A)" "$(stagef_node_dir "$OLD_NODE")/nodus.log" \
+        || die "22: node$OLD_NODE's log has no 'UPDATE REQUIRED ... parameter id 28 (effective $A)' line"
+    same_roots "22: the six new programs across A - 1, A" $(( A - 2 )) "$(tip_of 1)"
+    ok "22: node$OLD_NODE (previous release) stopped with its tip at $lt2 <= A - 2 while the six passed A = $A"
+    # before the second missed boundary (Rule N retires a validator at the second one): restart, no wipe
+    [ "$(tip_of 1)" -lt $(( B1 + E - 2 )) ] || die "22: the tip $(tip_of 1) is too late: node$OLD_NODE would miss two boundaries"
+    restart_on "$OLD_NODE" "$SRV" "$OLD_SRV"
+    alive_all
+    wait_cond "node$OLD_NODE caught up through A" 60 "node_near_tip $OLD_NODE"
+    # the epochs settled at B1 and B1 + E by the old rule (frozen before A), the epoch B1 by the new
+    drive_to $(( B1 + 2 * E + 1 ))
+    same_roots "22: the previous release's heights and the new program's, A - 4 to the end" $(( A - 4 )) "$(tip_of 1)"
+    same_roots "22: every height from before the vote to the end, all seven" "$R0" "$(tip_of 1)"
+    [ "$(alive_equal "22: the row again" "SELECT new_value||'|'||commit_block FROM chain_config_history WHERE param_id = 28 AND effective_block = $A;")" = "$LIM|$T1" ] || die "22: the row differs at the end"
+    [ "$(alive_equal "22: the open probe proposal" "SELECT status||'|'||proposal_height FROM v2_gov_proposals WHERE hex(pkey) = '$PKEY';")" = "2|$pk_ph" ] \
+        || die "22: the probe proposal is not OPEN with proposal height $pk_ph on 7/7"
+    [ "$(rule_limit_at $(( B1 - 1 )))" = "$LIM" ] || die "22: the rule at B1 - 1 is not L=$LIM (A <= B1 - 1 or A = B1)"
+    awk -F'|' -v h1="$B1" '$1=="RES" && ($2==h1-2*'"$E"' || $2==h1-'"$E"' || $2==h1)' "$LOGD/ledger.tsv" | grep -q . \
+        || die "22: the ledger did not follow the epochs around B1"
+    echo "$A|$B1|$LIM|$(tip_of 1)|$PROBE_EP" > "$BASE_DIR/ls_switched"
+    ok "22: switched: A=$A B1=$B1 L=$LIM; the epochs $(( B1 - 2 * E )) and $(( B1 - E )) settled by the old rule, $B1 by the new, each equal to the table; the probe proposal (28, $PROBE_EP) is open. The light node and the nodes stop when this script exits: COPY $BASE_DIR then (tip $(tip_of 1))"
+}
+
+# ═════════════════════════ step 23: off for two epochs ═══════════════
+step23() {
+    STEPS_RUN="$STEPS_RUN 23"
+    offline_gate 23 || return 0
+    offline_prelude 23 || return 0
+    local H0 H1 files0 disk0 maxnew nfail row S0 cmp
+    S0=$(tip_of 1)
+    light_on
+    files0=$(cur_ks); [ -n "$files0" ] || { missing "23: the light node holds no file (the keys of this run)"; return 0; }
+    disk0=$(held_ks | tr '\n' ' ')
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 3 ] || H0=$(( H0 + E ))
+    ledger_arm_open
+    drive_to $(( H0 + 1 ))
+    light_off
+    info "23: the light node stopped at tip $(tip_of 1) (epoch H0 = $H0 begun)"
+    drive_to $(( H0 + 2 * E + 1 ))
+    light_on
+    H1=$(( H0 + 3 * E ))
+    drive_to $(( H1 + 2 * E + 1 ))            # the epoch H1 settled
+    maxnew=$(lg_light | awk -F'|' '{ if ($10 + 0 > m) m = $10 + 0 } END { print m + 0 }')
+    nfail=$(lg_light | awk -F'|' '$4 == "NOT_OK" { c++ } END { print c + 0 }')
+    [ "$nfail" -ge 1 ] || die "23: the light node failed no epoch while it was off (nothing was tested)"
+    [ "$maxnew" -ge 1 ] && [ "$maxnew" -lt "$LIM" ] || die "23: the light node's counter reached $maxnew (it must have been above 0 and below L=$LIM)"
+    [ "$(cur_ks)" = "$files0" ] || die "23: the light node's assignment changed ([$(echo $files0)] -> [$(echo $(cur_ks))])"
+    [ "$(q1 "SELECT COUNT(*) FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NOT NULL AND to_h > $S0;")" = 0 ] || die "23: a file of the light node was taken away"
+    for k in $disk0; do [ -s "$LDIR/segments/seg-$k.ok" ] || die "23: seg-$k.ok is gone from the light node's disk"; done
+    row=$(lg_light | awk -F'|' -v h="$H1" '$2 == h')
+    [ -n "$row" ] || die "23: the ledger has no row of the light node for the first whole epoch $H1"
+    [ "$(echo "$row" | cut -d'|' -f4)" = OK ] && [ "$(echo "$row" | cut -d'|' -f8)" -gt 0 ] && [ "$(echo "$row" | cut -d'|' -f10)" = 0 ] \
+        || die "23: the first whole epoch $H1: the light node is not OK / paid / counter 0 ($row)"
+    # what the chain credited can be read only when the epoch is not settled on a payday
+    cmp=$(lg_light | awk -F'|' -v h="$H1" '$2 >= h && $4 == "OK" && $8 > 0 && $11 == 1 && !d { print $2"|"$8; d = 1 }')
+    if [ -z "$cmp" ]; then
+        drive_to $(( H1 + 3 * E + 1 ))
+        cmp=$(lg_light | awk -F'|' -v h="$H1" '$2 >= h && $4 == "OK" && $8 > 0 && $11 == 1 && !d { print $2"|"$8; d = 1 }')
+    fi
+    [ -n "$cmp" ] || die "23: in the two whole epochs from $H1 on the income of the light node's owner was never compared with its share"
+    ok "23: off for two epochs: $nfail failed epoch(s), counter up to $maxnew < L=$LIM, every file kept (assignment and disk); the first whole epoch $H1: OK, share $(echo "$row" | cut -d'|' -f8), counter 0; epoch ${cmp%%|*}: its owner was credited exactly its share (${cmp##*|})"
+}
+
+# ═════════════════════════ step 24: off until skipped ════════════════
+step24() {
+    STEPS_RUN="$STEPS_RUN 24"
+    offline_gate 24 || return 0
+    offline_prelude 24 || return 0
+    local H0 Hf Bm S0 files0 k tk R n fpt el row taker nn
+    S0=$(tip_of 1)
+    light_on
+    files0=$(cur_ks); [ -n "$files0" ] || { missing "24: the light node holds no file (the keys of this run)"; return 0; }
+    # a file of the light node that another member lacks: the member that will take it over
+    tk=""
+    for k in $files0; do
+        tk=$(q1 "SELECT COALESCE(group_concat(f, ','), '') FROM (SELECT lower(hex(m.node_fp)) AS f FROM v2_storage_nodes m WHERE m.status = 1 AND m.node_fp != X'$LFP' AND NOT EXISTS (SELECT 1 FROM v2_storage_assign a WHERE a.k = $k AND a.node_fp = m.node_fp AND a.to_h IS NULL) ORDER BY m.node_fp);")
+        if [ -n "$tk" ]; then break; fi
+    done
+    [ -n "$tk" ] || { missing "24: no other member lacks a file of the light node (fewer than five members, or the keys of this run)"; return 0; }
+    R=$(r_param25); [ "$R" = 4 ] || die "24: copies R = $R, the steps are laid out for 4"
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 3 ] || H0=$(( H0 + E ))
+    ledger_arm_open
+    drive_to $(( H0 + 1 ))
+    light_off
+    drive_to $(( H0 + 3 * E + 1 ))
+    Hf=$(lg_light | awk -F'|' '$4 == "NOT_OK" && !d { print $2; d = 1 }')
+    [ -n "$Hf" ] || die "24: the light node failed no epoch yet (tip $(tip_of 1))"
+    Bm=$(( Hf + (LIM + 1) * E ))
+    info "24: the first failed epoch is $Hf: the files must move at $Hf + $(( LIM + 1 )) * $E = $Bm (and not before)"
+    [ "$(tip_of 1)" -lt "$Bm" ] || die "24: the tip $(tip_of 1) is already at $Bm"
+    drive_to $(( Bm - 1 ))
+    [ "$(ks_at $(( Bm - 1 )))" = "$files0" ] || die "24: the files of the light node moved before $Bm ([$(echo $files0)] -> [$(echo $(ks_at $(( Bm - 1 ))))])"
+    [ "$(q1 "SELECT COUNT(*) FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NOT NULL AND to_h > $S0 AND to_h < $Bm;")" = 0 ] || die "24: a file of the light node was taken away before $Bm"
+    drive_to $(( Bm + 1 ))
+    # at B: counters, holders, takeover, computed from the table and the committed rows
+    [ "$(lg_light | awk -F'|' -v h=$(( Bm - 2 * E )) '$2 == h { print $10 }')" = "$LIM" ] || die "24: the light node's counter after the settlement at $Bm is not L=$LIM"
+    [ "$(lg_light | awk -F'|' -v h=$(( Bm - 3 * E )) '$2 == h { print $10 }')" = $(( LIM - 1 )) ] || die "24: its counter one epoch earlier is not L-1"
+    [ -z "$(cur_ks)" ] || die "24: at $Bm the light node still holds [$(echo $(cur_ks))]"
+    [ "$(q1 "SELECT COALESCE(group_concat(k), '') FROM (SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h = $Bm ORDER BY k);")" = "$(echo $files0 | tr ' ' ',')" ] \
+        || die "24: the rows of the light node were not all closed at $Bm"
+    el=$(eligible_at "$Bm")
+    [ "$(echo "$el" | tr ',' '\n' | grep -c .)" -le "$R" ] || { missing "24: more than R=$R eligible members at $Bm: the holders are not all of them"; return 0; }
+    for k in $files0; do
+        [ "$(holders_now "$k")" = "$el" ] || die "24: segment $k: holders [$(holders_now "$k")] are not the eligible members [$el]"
+    done
+    taker=""
+    for fpt in $(q1 "SELECT COALESCE(group_concat(f, ' '), '') FROM (SELECT DISTINCT lower(hex(node_fp)) AS f FROM v2_storage_assign WHERE from_h = $Bm AND to_h IS NULL AND k IN ($(echo $files0 | tr ' ' ',')) ORDER BY node_fp);"); do
+        [ "$(n_new_of "$Bm" "$fpt")" -gt 0 ] || continue            # only files published within the last epoch: no grace
+        takeover_check 24 "$Bm" "$fpt"
+        ok "24: node$(node_of_fp "$fpt") took $TK_NN file(s) over at $Bm: grace_until $TK_GU = $Bm + $TK_NN * $E, rows and member_epoch agree"
+        taker="$taker${taker:+ }$fpt"
+    done
+    [ -n "$taker" ] || { missing "24: no member took an old file of the light node over at $Bm"; return 0; }
+    drive_to $(( Bm + 3 * E + 1 ))
+    nn=0
+    for fpt in $taker; do
+        row=$(lg_of "${fpt:0:8}" | awk -F'|' '$6 == 1 && $4 == "OK" && $8 > 0 && $11 == 1 && !d { print; d = 1 }')
+        if [ -n "$row" ]; then nn=$(( nn + 1 )); ok "24: node$(node_of_fp "$fpt") in its grace: asked, OK, paid exactly its share ($row)"; fi
+        lg_of "${fpt:0:8}" | awk -F'|' '$6 == 1 && $4 == "NOT_OK" && ($7 != 0 || $8 != 0 || ($9 == 0 && $10 != 0)) { bad = 1 } END { exit bad }' \
+            || die "24: a taker was NOT OK in its grace and still paid, in W, or its counter 0 moved"
+    done
+    [ "$nn" -ge 1 ] || { missing "24: no member that took a file over was OK and paid in its grace (grace of one epoch and a download slower than the first question?)"; return 0; }
+    echo "$Bm|$(tip_of 1)" > "$BASE_DIR/ls_skipped"
+    ok "24: the light node's files moved at $Bm = $Hf + $(( LIM + 1 ))E and not before; counter now $(lg_light | tail -1 | cut -d'|' -f10). The nodes stop when this script exits: COPY $BASE_DIR for steps 25 and 26"
+}
+
+# ═════════════════════ steps 25 and 26: on again ═════════════════════
+return_run() {        # STEP AWAY(0/1) — the shared body
+    local T="$1" away="$2" c0 n Hr Br rows seen gu nn k first_new row alt sumline H
+    [ -s "$BASE_DIR/ls_skipped" ] || { missing "$T: no $BASE_DIR/ls_skipped: run step 24 and resume from a copy of what it leaves"; return 1; }
+    local SK_B; SK_B=$(cut -d'|' -f1 "$BASE_DIR/ls_skipped")
+    c0=$(registry_row 1 "$LFP" | cut -d'|' -f3)
+    [ "$c0" -ge "$LIM" ] && [ "$c0" -le $(( LIM + 10 )) ] || die "$T: the light node's counter is $c0, not in [$LIM, $(( LIM + 10 ))]"
+    [ -z "$(cur_ks)" ] || die "$T: the light node holds files [$(echo $(cur_ks))] while skipped"
+    ledger_arm_open
+    if [ "$away" = 1 ]; then
+        mv "$LDIR/segments" "$LOGD/segments.away" || die "26: the segments could not be moved away"
+        for n in $(seq 1 "$N"); do : > "$(stagef_node_dir "$n")/fetch_not_held"; done
+    fi
+    light_on
+    info "$T: the light node is on again at tip $(tip_of 1), counter $c0"
+    n=0
+    until lg_light | awk -F'|' -v l=$(( LIM + 11 )) '$9 == l && $10 == 0 { f = 1 } END { exit !f }'; do
+        drive_to $(( $(tip_of 1) + E )); n=$(( n + 1 ))
+        [ "$n" -le 30 ] || die "$T: no epoch reset the counter after 30 epochs (ledger: $(lg_light | tail -2 | tr '\n' ' '))"
+    done
+    Hr=$(lg_light | awk -F'|' -v l=$(( LIM + 11 )) '$9 == l && $10 == 0 && !d { print $2; d = 1 }'); Br=$(( Hr + 2 * E ))
+    row=$(lg_light | awk -F'|' -v h="$Hr" '$2 == h')
+    [ "$(echo "$row" | cut -d'|' -f4)" = OK ] && [ "$(echo "$row" | cut -d'|' -f5)" = 0 ] || die "$T: the reset epoch $Hr is not an OK presence epoch without files ($row)"
+    # seen epochs below L + 11 did NOT reset the counter: they went on by 1
+    seen=$(lg_light | awk -F'|' -v l=$(( LIM + 11 )) '$4 == "OK" && $5 == 0 && $9 >= '"$LIM"' && $9 < l && $10 == $9 + 1 { c++ } END { print c + 0 }')
+    if [ "$seen" -lt 1 ]; then missing "$T: no epoch with the light node seen below L + 11 (nothing shows that being seen does not reset it there)"; fi
+    # no file before the return
+    [ "$(q1 "SELECT COUNT(*) FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h > $SK_B AND from_h < $Br;")" = 0 ] || die "$T: the light node was given a file before $Br"
+    [ "$(q1 "SELECT fail_streak FROM v2_storage_set_members WHERE epoch_start = $Br AND node_fp = X'$LFP';")" = 0 ] || die "$T: its counter in set($Br) is not 0"
+    first_new=$(q1 "SELECT COALESCE(group_concat(k), '') FROM (SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h = $Br AND to_h IS NULL ORDER BY k);")
+    [ -n "$first_new" ] || { missing "$T: the light node got no file back at $Br (the keys of this run)"; return 1; }
+    takeover_check "$T" "$Br" "$LFP"
+    ok "$T: counter went on $seen epoch(s) while seen below L+11, reset to 0 in epoch $Hr (the epoch after its counter stood at L+11); files [$first_new] given back at $Br = $Hr + 2E, not before; grace_until $TK_GU = $Br + $TK_NN * $E"
+    drive_to $(( Br + 2 * E + 1 ))
+    H="$Br"
+    row=$(lg_light | awk -F'|' -v h="$H" '$2 == h')
+    [ -n "$row" ] && [ "$(echo "$row" | cut -d'|' -f6)" = 1 ] || die "$T: the epoch $H is not in the light node's grace ($row)"
+    if [ "$away" = 0 ]; then
+        [ "$(echo "$row" | cut -d'|' -f4)" = OK ] && [ "$(echo "$row" | cut -d'|' -f8)" -gt 0 ] \
+            || die "$T: in its grace the light node is not OK and paid ($row; its files were on its disk)"
+        [ "$(echo "$row" | cut -d'|' -f11)" = 1 ] || { missing "$T: epoch $H was settled on a payday: the income of the light node's owner could not be compared"; return 1; }
+        ok "$T: in its grace (epoch $H < $TK_GU) it is asked, OK and paid exactly its share ($(echo "$row" | cut -d'|' -f8)); counter 0"
+    else
+        [ "$(echo "$row" | cut -d'|' -f4)" = NOT_OK ] || die "26: in its grace the light node is $(echo "$row" | cut -d'|' -f4), not NOT OK (did it get its files back? $(held_ks | tr '\n' ' '))"
+        [ "$(echo "$row" | cut -d'|' -f7)" = 0 ] && [ "$(echo "$row" | cut -d'|' -f8)" = 0 ] && [ "$(echo "$row" | cut -d'|' -f9)" = 0 ] && [ "$(echo "$row" | cut -d'|' -f10)" = 0 ] \
+            || die "26: in its grace, NOT OK, counter 0: not unpaid / out of W / counter 0 ($row)"
+        sumline=$(python3 -I "$OFFLINE_MODEL" settle "$LOGD/ep/$H.cap" "$LOGD/ep/$H.post" | sed -n 's/^SUM|[0-9]*|\([0-9]*\)|.*/\1/p')
+        alt=$(python3 -I "$OFFLINE_MODEL" alt "$LOGD/ep/$H.cap" "${LFP:0:8}" | cut -d'|' -f3)
+        [ "$sumline" -gt 0 ] || die "26: the others were paid nothing in epoch $H: the check proves nothing"
+        [ "$alt" != "$sumline" ] || die "26: the total paid ($sumline) is the same with its weight counted: the check proves nothing"
+        ok "26: in its grace, files gone from its disk and no node serving them: NOT OK, unpaid, out of W, counter 0 stays 0 (the branch 'above 0 goes on' is step 29's); the others were paid $sumline (with its weight in W it would be $alt), pool 1 fell by exactly that"
+    fi
+    if [ "$away" = 1 ]; then unblock_all; fi
+}
+step25() {
+    STEPS_RUN="$STEPS_RUN 25"
+    offline_gate 25 || return 0
+    offline_prelude 25 || return 0
+    return_run 25 0 || return 0
+}
+step26() {
+    STEPS_RUN="$STEPS_RUN 26"
+    offline_gate 26 || return 0
+    if ! grep -qa NODUS_FAULT_STFETCH_NOT_HELD "$SRV" 2>/dev/null; then missing "26: nodus-server is not a -DQGP_FAULT_INJECT=ON build (no NODUS_FAULT_STFETCH_NOT_HELD)"; return 0; fi
+    offline_prelude 26 || return 0
+    return_run 26 1 || return 0
+}
+
+# ═════════════════════ step 27: state sync and replay ════════════════
+storage_rows_of() {   # FROM_EPOCH — the storage rows that must be equal on a restored, a replayed and a running node
+    echo "SELECT 'assign|'||COALESCE((SELECT group_concat(k||':'||lower(hex(node_fp))||':'||lower(hex(score)), ',') FROM (SELECT k, node_fp, score FROM v2_storage_assign WHERE to_h IS NULL ORDER BY k, node_fp)),'') ;
+          SELECT 'nodes|'||COALESCE((SELECT group_concat(x, ',') FROM (SELECT lower(hex(node_fp))||':'||status||':'||bond||':'||registered_height||':'||exit_height||':'||fail_streak||':'||grace_until AS x FROM v2_storage_nodes ORDER BY node_fp)),'');
+          SELECT 'members|'||COALESCE((SELECT group_concat(x, ',') FROM (SELECT epoch_start||':'||lower(hex(node_fp))||':'||fail_streak||':'||grace_until AS x FROM v2_storage_set_members WHERE epoch_start >= $1 ORDER BY epoch_start, node_fp)),'');
+          SELECT 'member_epoch|'||COALESCE((SELECT group_concat(x, ',') FROM (SELECT epoch_start||':'||lower(hex(node_fp))||':'||held_union||':'||n_new AS x FROM v2_storage_member_epoch WHERE epoch_start >= $1 ORDER BY epoch_start, node_fp)),'');
+          SELECT 'segments|'||COALESCE((SELECT group_concat(k||':'||lower(hex(root))||':'||published_height, ',') FROM (SELECT k, root, published_height FROM v2_storage_segments ORDER BY k)),'');"
+}
+origin_s() {          # NODE -> the height S of the snapshot the node was really restored from (test_ss_join.sh)
+    local hx; hx=$(sq "$1" "SELECT hex(substr(value,1,8)) FROM cmt_state WHERE key = CAST('ssOrigin' AS BLOB);")
+    [[ "$hx" =~ ^[0-9A-F]{16}$ ]] && printf '%d' "$((16#$hx))"
+}
+step27() {
+    STEPS_RUN="$STEPS_RUN 27"
+    offline_gate 27 || return 0
+    offline_prelude 27 || return 0
+    local S snapd W1=6 W2=5 t Bc tip1 lastB
+    LG_OFF="$(fp_lc "$(node_keys "$W1")") $(fp_lc "$(node_keys "$W2")")"
+    ledger_arm_open
+    snapd="$(stagef_node_dir 1)/data/snapshots"
+    S=$(ls "$snapd" 2>/dev/null | sed -n 's/^\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)
+    [ -n "$S" ] || die "27: node 1 has no snapshot in $snapd"
+    if [ $(( S - 2 * E )) -gt "$SW_B1" ] || [ "$S" -lt "$SW_B1" ]; then
+        missing "27: the newest snapshot S = $S does not satisfy S - 2E <= B1 = $SW_B1 <= S: start this step within 2E of B1 (right after resuming \"switched\")"; return 0
+    fi
+    info "27: the snapshot S = $S, B1 = $SW_B1: the window [S - 2E, S] = [$(( S - 2 * E )), $S] holds B1"
+    # node W1: state sync across B1
+    wipe_node "$W1"
+    ALIVE=(); for t in $(seq 1 "$N"); do [ "$t" = "$W1" ] || ALIVE+=("$t"); done
+    sync_node 27 "$W1"
+    grep -q 'the restored database is adopted' "$(node_log "$W1")" || die "27: node$W1 was not restored by state sync"
+    # the node takes the newest snapshot offered when it joins, which may be a later one than S above
+    S=$(origin_s "$W1"); [ -n "$S" ] || die "27: node$W1 carries no snapshot-origin record"
+    if [ $(( S - 2 * E )) -gt "$SW_B1" ] || [ "$S" -lt "$SW_B1" ]; then
+        missing "27: node$W1 was restored from S = $S, whose window [$(( S - 2 * E )), $S] does not hold B1 = $SW_B1"; return 0
+    fi
+    info "27: node$W1 was restored from the snapshot S = $S"
+    wait_cond "node$W1 caught up" $(( 4 * E )) "node_near_tip $W1"
+    alive_all
+    # node W2: replayed from the first block (no state sync config)
+    wipe_node "$W2"
+    stagef_remove_node_config "$W2"
+    stagef_spawn_node "$W2" --v2-genesis-pin "$PIN" || die "27: node$W2 did not come up"
+    ALIVE=(); for t in $(seq 1 "$N"); do [ "$t" = "$W2" ] || ALIVE+=("$t"); done
+    wait_cond "node$W2 replayed the chain from the first block" $(( 60 * E )) "node_near_tip $W2"
+    ! grep -q 'the restored database is adopted' "$(node_log "$W2")" || die "27: node$W2 was restored by state sync, not replayed"
+    [ "$(sq "$W2" "SELECT MIN(global_height) FROM v2_blocks;")" -le 1 ] || die "27: node$W2's block store does not start at the first block"
+    alive_all
+    drive_to $(( $(tip_of 1) + 2 * E ))
+    tip1=$(tip_of 1)
+    same_roots "27: heights above the snapshot, all seven" $(( S + 1 )) "$(sq "$W2" 'SELECT MAX(global_height) FROM v2_blocks;')"
+    ALIVE=(1 "$W2"); same_roots "27: node$W2 (replayed) and node 1, from the first block" 1 "$(tip_of "$W2")"
+    alive_all
+    lastB=$(( ($(sq "$W1" "SELECT MAX(global_height) FROM v2_blocks;") / E) * E ))
+    [ "$lastB" -gt "$SW_B1" ] || die "27: the restored node is not past B1"
+    local sql="" n ref=""
+    sql=$(storage_rows_of $(( lastB - E )))
+    ALIVE=(); for n in $(seq 1 "$N"); do ALIVE+=("$n"); done
+    # all nodes at the same boundary: the rows are read while the chain stands still
+    alive_at $(( lastB + 1 ))
+    for n in $(seq 1 "$N"); do
+        r=$(sq "$n" "$sql"); [ "$r" != ERR ] || die "27: node$n's storage rows could not be read"
+        if [ -z "$ref" ]; then ref="$r"; elif [ "$r" != "$ref" ]; then diff <(printf '%s\n' "$ref") <(printf '%s\n' "$r") >&2 || true; die "27: node$n's storage rows differ from node 1's"; fi
+    done
+    case "$ref" in *'assign|k'*|'') die "27: no storage rows read" ;; esac
+    [ "$(printf '%s\n' "$ref" | sed -n 's/^assign|//p')" != "" ] || die "27: the assignment is empty: the comparison proves nothing"
+    ok "27: node$W1 restored by state sync (S=$S, across B1=$SW_B1) and node$W2 replayed from the first block: roots equal on 7/7 over every height above S, node$W2's from height 1; storage rows (assignment, registry, frozen sets and member rows from $(( lastB - E )), segments) equal on 7/7"
+}
+
+# ═════════════════════ step 28: later votes after A ══════════════════
+gov_status_counts() { # PARAM EFFECTIVE -> "yes no abstain veto total" from `governance status --status passed`
+    local f="$LOGD/gstatus_$1_$2.out"
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port 1)" governance status --param-id "$1" --status passed > "$f" 2>&1 || { cat "$f" >&2; die "governance status failed"; }
+    awk -v e="$2" '
+        $0 ~ ("^proposal parameter=[0-9]+ effective=" e " ") { hit = 1; next }
+        hit && /counted power at the tally block:/ {
+            for (i = 1; i <= NF; i++) { if ($i == "yes") y = $(i+1); if ($i == "no") n = $(i+1); if ($i == "abstain") a = $(i+1); if ($i == "no-with-veto") v = $(i+1); if ($i == "of") t = $(i+1) }
+            print y, n, a, v, t; exit }' "$f"
+}
+vote_second() {       # STEP PROPOSER VALUE VARIANT — one later vote on 28; sets V_EFF
+    local T="$1" prop="$2" val="$3" var="$4" plan="$LOGD/plan_$1.txt" eff key ph tl yes_p no_p all_p c opt n seat cY cN cA cV cT lim_before
+    python3 -I "$OFFLINE_MODEL" choose "$LOGD/seats.txt" "$var" > "$plan" || { cat "$plan" >&2; die "$T: no assignment of the seat powers gives a yes share strictly between 1/2 and 2/3"; }
+    read -r yes_p no_p all_p < <(tail -1 "$plan")   # (never a local N: the helpers called from here count nodes with N)
+    python3 -I "$OFFLINE_MODEL" fraction "$yes_p" "$no_p" || die "$T: the planned share $yes_p / $(( yes_p + no_p )) is not strictly between 1/2 and 2/3"
+    eff=$(( $(tip_of 1) + WINDOW + 60 )); while [ $(( eff % E )) = 0 ] || [ $(( eff % E )) = 1 ]; do eff=$(( eff + 1 )); done
+    V_EFF="$eff"; key=$(prop_key 28 "$eff")
+    lim_before=$(rule_limit_at "$eff")
+    gov_cli "$prop" "$LOGD/g${T}_propose.log" propose --param-id 28 --value "$val" --effective "$eff"
+    wait_cond "the proposal landed" 20 "[ \"\$(prop_rows $key 1)\" = 1 ]"
+    ph=$(q1 "SELECT proposal_height FROM v2_gov_proposals WHERE hex(pkey) = '$key';"); tl=$(( ph + WINDOW ))
+    c=0
+    while IFS='|' read -r seat opt; do
+        [ "$opt" != "-" ] || continue
+        n=$(for x in $(seq 1 "$N"); do [ "$(seat_of_node "$x")" != "$seat" ] || echo "$x"; done)
+        [ -n "$n" ] || die "$T: seat $seat is no node of this run"
+        gov_cli "$n" "$LOGD/g${T}_vote_seat$seat.log" vote --param-id 28 --effective "$eff" --option "$opt"
+        c=$(( c + 1 ))
+    done < <(sed '$d' "$plan")
+    wait_cond "the votes landed" 20 "[ \"\$(vote_rows $key)\" = $c ]"
+    drive_to $(( tl + 1 ))
+    [ "$(alive_equal "$T: status" "SELECT status FROM v2_gov_proposals WHERE hex(pkey) = '$key';")" = 3 ] || die "$T: the proposal did not PASS on 7/7 (yes $yes_p no $no_p of $all_p)"
+    [ "$(alive_equal "$T: row" "SELECT new_value||'|'||commit_block FROM chain_config_history WHERE param_id = 28 AND effective_block = $eff;")" = "$val|$tl" ] || die "$T: the row (28, $eff, $val) is not committed at the count block $tl on 7/7"
+    read -r cY cN cA cV cT <<< "$(gov_status_counts 28 "$eff")"
+    [ -n "${cT:-}" ] || die "$T: governance status prints no counted power for (28, $eff)"
+    python3 -I "$OFFLINE_MODEL" fraction "$cY" $(( cN + cV )) || die "$T: at the tally block: yes $cY no $cN veto $cV: not strictly between 1/2 and 2/3"
+    [ "$cY" = "$yes_p" ] && [ "$cN" = "$no_p" ] || die "$T: the counted power (yes $cY no $cN) is not the one planned from the seat powers (yes $yes_p no $no_p)"
+    drive_to $(( eff + 2 ))
+    [ "$(rule_limit_at $(( eff - 1 )))" = "$lim_before" ] && [ "$(rule_limit_at "$eff")" = "$val" ] || die "$T: the rule in effect is not $lim_before before $eff and $val from it"
+    ok "$T: setting 28 = $val passed with yes $cY / (yes $cY + no $cN + veto $cV) = $cY/$(( cY + cN + cV )) of the counted power (more than 1/2, below 2/3, computed here from the seat powers and again from the chain's count); row at the count block $tl equal on 7/7; the rule in effect from $eff is L=$val (was $lim_before)"
+}
+step28() {
+    STEPS_RUN="$STEPS_RUN 28"
+    offline_gate 28 || return 0
+    offline_prelude 28 || return 0
+    local R0 pk st n v rc
+    R0=$(tip_of 1)
+    ledger_arm_open
+    # (a) the probe proposal of step 22 had no vote: it is not passed
+    pk=$(prop_key 28 "$SW_EP")
+    drive_to $(( $(q1 "SELECT proposal_height FROM v2_gov_proposals WHERE hex(pkey) = '$pk';") + WINDOW + 1 ))
+    st=$(alive_equal "28: the probe proposal" "SELECT status FROM v2_gov_proposals WHERE hex(pkey) = '$pk';")
+    [ "$st" != 2 ] && [ "$st" != 3 ] || die "28: the probe proposal without a vote has status $st (open or passed)"
+    [ "$(alive_equal "28: no row" "SELECT COUNT(*) FROM chain_config_history WHERE param_id = 28 AND effective_block = $SW_EP;")" = 0 ] || die "28: the probe proposal wrote a row"
+    ok "28: the proposal left open by step 22 is not passed (status $st) and wrote no row"
+    # (b) a raise, (c) a lowering, both below two thirds
+    vote_second 28b 3 7 0
+    vote_second 28c 4 5 0
+    # (d) a value outside 3..72 is refused (nodus-cli's pre-check: NOT the chain's verdict)
+    for v in 2 73; do
+        rc=0; gov_cli_try 1 "$LOGD/g28d_$v.log" propose --param-id 28 --value "$v" --effective $(( $(tip_of 1) + WINDOW + 80 )) || rc=$?
+        [ "$rc" != 0 ] && grep -q 'STORAGE_FAIL_LIMIT must be in \[3, 72\]' "$LOGD/g28d_$v.log" || { cat "$LOGD/g28d_$v.log" >&2; die "28: value $v was not refused by nodus-cli's range check"; }
+        grep -q '^envelope built:' "$LOGD/g28d_$v.log" && die "28: value $v got as far as an envelope"
+    done
+    n=$(q1 "SELECT COUNT(*) FROM v2_gov_proposals WHERE new_value IN (2, 73);")
+    [ "$(alive_equal "28: no row of 2 or 73" "SELECT COUNT(*) FROM v2_gov_proposals WHERE new_value IN (2, 73);")" = 0 ] || die "28: a proposal with value 2 or 73 exists"
+    ok "28: the values 2 and 73 were refused by nodus-cli before any send (its own text; the chain's own verdict on them is test_gov_vote's); no such proposal exists on 7/7"
+    same_roots "28: every height of the votes, all seven" "$R0" "$(tip_of 1)"
+}
+
+# ═════════════════════ step 29: two members off ══════════════════════
+step29() {
+    STEPS_RUN="$STEPS_RUN 29"
+    offline_gate 29 || return 0
+    offline_prelude 29 || return 0
+    local H0 Hf B files0 k n X2="" lacking fpx X2fp S0 el nn row r
+    S0=$(tip_of 1)
+    light_on
+    files0=$(cur_ks); [ -n "$files0" ] || { missing "29: the light node holds no file (the keys of this run)"; return 0; }
+    for n in 4 5 6 7; do
+        fpx=$(fp_lc "$(node_keys "$n")")
+        for k in $files0; do
+            [ -n "$(q1 "SELECT 1 FROM v2_storage_assign WHERE k = $k AND node_fp = X'$fpx' AND to_h IS NULL;")" ] || { X2="$n"; X2fp="$fpx"; break 2; }
+        done
+    done
+    [ -n "$X2" ] || { missing "29: every full member holds every file of the light node: nobody takes one over (the keys of this run)"; return 0; }
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 5 ] || H0=$(( H0 + E ))
+    ledger_arm_open
+    drive_to $(( H0 - 3 ))
+    light_off
+    drive_to $(( H0 + 2 * E + 1 ))
+    Hf=$(lg_light | awk -F'|' '$4 == "NOT_OK" && !d { print $2; d = 1 }')
+    [ -n "$Hf" ] || die "29: the light node failed no epoch (tip $(tip_of 1))"
+    B=$(( Hf + (LIM + 1) * E ))
+    info "29: the light node's first failed epoch is $Hf: its files move at $B; node$X2 (lacks a file of it) is off from $(( B - E + 1 )) to $(( B + E - 4 ))"
+    [ "$(tip_of 1)" -le $(( B - E )) ] || die "29: the tip $(tip_of 1) is past $(( B - E )): X2 cannot be stopped in time"
+    drive_to $(( B - E + 1 ))
+    LG_OFF="$X2fp"
+    stagef_stop_node "$X2" TERM || die "29: stopping node$X2 failed"
+    ALIVE=(); for n in $(seq 1 "$N"); do [ "$n" = "$X2" ] || ALIVE+=("$n"); done
+    drive_to $(( B + E - 4 ))
+    stagef_spawn_node "$X2" || die "29: node$X2 did not come up"
+    alive_all
+    wait_cond "node$X2 caught up" $(( 4 * E )) "node_near_tip $X2"
+    # at B (read when it is fresh): the light node's files moved, X2 took files over while it was off
+    [ -z "$(cur_ks)" ] || die "29: at $B the light node still holds [$(echo $(cur_ks))]"
+    [ "$(q1 "SELECT COUNT(*) FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NOT NULL AND to_h < $B AND to_h > $S0;")" = 0 ] || die "29: a file of the light node moved before $B"
+    [ "$(q1 "SELECT COALESCE(group_concat(k), '') FROM (SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h = $B ORDER BY k);")" = "$(echo $files0 | tr ' ' ',')" ] || die "29: the light node's rows were not all closed at $B"
+    nn=$(n_new_of "$B" "$X2fp")
+    [ "$nn" -gt 0 ] || die "29: node$X2 took no file over at $B"
+    if [ "$(tip_of 1)" -lt $(( B + 2 * E )) ]; then takeover_check 29 "$B" "$X2fp"; info "29: node$X2 took $TK_NN file(s) over at $B while off: grace_until $TK_GU = $B + $TK_NN * $E"; fi
+    drive_to $(( B + 3 * E + 1 ))
+    # the table, per epoch, for both members: the epochs of X2
+    row=$(lg_of "${X2fp:0:8}" | awk -F'|' -v h=$(( B - E )) '$2 == h')
+    r=$(lg_of "${X2fp:0:8}" | awk -F'|' -v h="$B" '$2 == h')
+    [ -n "$row" ] && [ -n "$r" ] || die "29: the ledger has no rows for node$X2 at $(( B - E )) and $B"
+    [ "$(echo "$r" | cut -d'|' -f6)" = 1 ] || die "29: node$X2 is not in grace in epoch $B ($r)"
+    if [ "$(echo "$row" | cut -d'|' -f4)" = NOT_OK ] && [ "$(echo "$row" | cut -d'|' -f10)" = 1 ] && [ "$(echo "$r" | cut -d'|' -f4)" = NOT_OK ] \
+       && [ "$(echo "$r" | cut -d'|' -f9)" = 1 ] && [ "$(echo "$r" | cut -d'|' -f10)" = 2 ] && [ "$(echo "$r" | cut -d'|' -f8)" = 0 ] && [ "$(echo "$r" | cut -d'|' -f7)" = 0 ]; then
+        ok "29: node$X2: epoch $(( B - E )) NOT OK with files (counter 0 -> 1), epoch $B in grace NOT OK with counter 1: it goes on to 2, unpaid, out of W (the branch 'above 0 goes on in grace')"
+    else
+        missing "29: node$X2's epochs were not the ones the step needs ($(( B - E )): $row; $B: $r): the branch 'above 0 goes on in grace' did not run here"
+    fi
+    row=$(lg_of "${X2fp:0:8}" | awk -F'|' -v h=$(( B + E )) '$2 == h')
+    [ -n "$row" ] && [ "$(echo "$row" | cut -d'|' -f4)" = OK ] && [ "$(echo "$row" | cut -d'|' -f10)" = 0 ] || die "29: node$X2 back on is not OK with counter 0 in epoch $(( B + E )) ($row)"
+    [ "$(lg_light | awk -F'|' -v h=$(( B - 2 * E )) '$2 == h { print $10 }')" = "$LIM" ] || die "29: the light node's counter after the settlement at $B is not L=$LIM"
+    ok "29: the light node's files moved at $B = $Hf + $(( LIM + 1 ))E; node$X2 (off over that boundary) took them over and went on by the table; every epoch's counters, the compared incomes and the pool fall equal the table"
+}
+
 # ═════════════════════════ the production flag ═══════════════════════
 run_production() {
     for s in 1 2 3 4; do want "$s" && "step$s"; done
@@ -1484,6 +2414,11 @@ run_production() {
 }
 
 # ═════════════════════════════ MAIN ══════════════════════════════════
+if only_offline; then
+    # steps 22 to 29 start from a copy of a saved chain and stop everything they started
+    [ "$MODE" = resume ] || { echo "[FAIL] steps 22 to 29 run on a copy: --resume DIR --steps N" >&2; exit 2; }
+    trap offline_cleanup EXIT
+fi
 if [ "$MODE" = resume ]; then
     # the copy has another path: nodus.json names the network file by absolute path
     # (and the preparation may have run with one address for all nodes)
@@ -1513,9 +2448,9 @@ if [ "$PRODUCTION" = 1 ]; then
 else
     want 1 && step1
     # the downloader starts with `run`, before the node is in a frozen set (plan 5.6)
-    if [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
+    if ! only_offline && [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
     for s in 2 3 4 5 6 7 8 10 11 12; do want "$s" && "step$s"; done
-    [ -n "$STEPS" ] || missing "9, 15 to 21 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
+    [ -n "$STEPS" ] || missing "9, 15 to 29 run by name only (--steps): hours of blocks, a delayed link, a chain of their own, or the storage-offline rule's saved states"
     want 13 && step13
     want 14 && step14
     if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
@@ -1527,6 +2462,10 @@ else
     if [[ ",$STEPS," == *",18,"* ]]; then step18; fi
     if [[ ",$STEPS," == *",9,"* ]]; then step9; fi        # hours: nine segments must exist
     if [[ ",$STEPS," == *",19,"* ]]; then step19; fi      # the light node leaves: the last one
+    # the storage-offline rule: by name only, each on a copy of its saved state (header)
+    for s in 22 23 24 25 26 27 28 29; do
+        if [[ ",$STEPS," == *",$s,"* ]]; then "step$s"; fi
+    done
 fi
 # the end: 7/7 at one height
 h=$(stagef_cmt_diff_at_floor "final" 2>&1) || { echo "$h" >&2; die "the final 7/7 comparison failed"; }

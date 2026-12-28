@@ -17,7 +17,7 @@ The same command updates the node later. The key and the data stay.
 - A public IPv4 address of your own (not one shared with other customers).
 - A router where you can forward TCP port 4004 to this computer.
 - A computer that stays on and connected.
-- Free disk space: 50 GB or more.
+- Free disk space: 150 GB or more.
 - A wallet in Nodus Connect (https://connect.nodusnetwork.io). It holds the bond
   and receives the pay. The program never holds money.
 

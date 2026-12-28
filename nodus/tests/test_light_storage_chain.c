@@ -56,6 +56,14 @@
  *     advancing between the decision and the file.
  *  M  the downloader's light-block requests through the hub; the mutex is
  *     free during every callback (nls_idle inside each scripted node).
+ *  R  the storage-offline rule (chain setting 28, storage-offline plan 5.4
+ *     point 5): the rule at H the context computes (no row, a voted 2 or 73 =
+ *     the old rule; 3, 24, 72 = the new rule, a row of 3 included; a row that
+ *     takes effect after H is not yet the rule) and that this node is skipped
+ *     exactly when its counter has reached THAT limit (counters from 2 to
+ *     below and at / above it); a setting the program does not know in effect
+ *     at H (ids 29, 203, 255) = "update required", in effect later = nothing
+ *     yet, ids inside the economic band and 28 are known.
  *  P  one state proof per epoch (decision 2026-12-25, docs/plans/decisions/
  *     2026-12-25-light-storage-proof-per-epoch.md): boundary_of and the
  *     announced height of the hub; files pause only for a newer EPOCH; askers
@@ -3573,6 +3581,115 @@ static int group_p_epoch(void) {
     return 0;
 }
 
+/* ═══ R: the storage rule (chain setting 28) and an unknown setting ═════ */
+
+/* The spec of the base chain with the storage rule's row `row28` (0 = no row,
+ * else its value, effective at 7E), an unknown / known setting row `other`
+ * (0 = none; id `other` at `other_eff`) and the counter `fs` of this node in
+ * set(8E). The rows stay in key order (param id, effective block). */
+static void rule_spec(spec_t *s, uint64_t row28, uint8_t other,
+                      uint64_t other_eff, uint32_t fs) {
+    spec_base(s);
+    s->ncc = 3;                                /* 24, 25, 25: row 202 goes after */
+    if (row28) spec_cc(s, 28, row28, 7 * E_LEN, 7);
+    if (other && other < 202) spec_cc(s, other, 1, other_eff, 8);
+    spec_cc(s, 202, E_LEN, 0, 0);
+    if (other && other > 202) spec_cc(s, other, 1, other_eff, 8);
+    s->set[2].fs[ME] = fs;                     /* this node in set(8E): m = 0..10 */
+}
+
+/* A refresh that publishes: the rule at H the context computed and the state of
+ * this node (skipped = its counter has reached the limit of THAT rule). */
+static int rule_case(const char *name, const spec_t *sp, uint32_t want_limit,
+                     int want_new, nls_state_t want_state) {
+    world_t w;
+    rig_t r;
+    nlsc_result_t res;
+    nls_status_t sts;
+    nls_ctx_t *c;
+    const world_t *ws[1] = { &w };
+    snprintf(g_ctx, sizeof(g_ctx), "R %s", name);
+    CHECK(world_make(&w, sp) == 0, "world");
+    CHECK(rig_open(&r, ws, 1, 3, NULL) == 0, "rig");
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+    c = nls_acquire(r.hub);
+    CHECK(c != NULL, "a context");
+    CHECK(c->sa->rule_h.fail_limit == want_limit &&
+          (c->sa->rule_h.paid_in_grace != 0) == want_new,
+          "the storage rule at H");
+    nls_status_get(r.hub, &sts);
+    CHECK(sts.state == want_state, "the state of this node");
+    nls_ctx_release(c);
+    rig_close(&r);
+    world_free(&w);
+    return 0;
+}
+
+static int group_rule(void) {
+    spec_t s;
+    const uint8_t unknown_id = (uint8_t)(DNAC_CFG_PARAM_MAX_ID + 1);
+
+    /* the old rule (no row of 28, or a value outside 3..72): limit 3, a counter
+     * of 5 is skipped */
+    rule_spec(&s, 0, 0, 0, 5);
+    if (rule_case("no row: the old rule, counter 5 skipped", &s, 3, 0, NLS_ST_SKIPPED))
+        return 1;
+    rule_spec(&s, 0, 0, 0, 2);
+    if (rule_case("no row, counter 2 placed", &s, 3, 0, NLS_ST_ACTIVE)) return 1;
+    rule_spec(&s, 2, 0, 0, 5);
+    if (rule_case("a voted 2 is no rule: the old rule", &s, 3, 0, NLS_ST_SKIPPED))
+        return 1;
+    rule_spec(&s, 73, 0, 0, 5);
+    if (rule_case("a voted 73 is no rule: the old rule", &s, 3, 0, NLS_ST_SKIPPED))
+        return 1;
+    /* the new rule: the state follows the limit, never the number 3 */
+    rule_spec(&s, 24, 0, 0, 5);
+    if (rule_case("L = 24, counter 5: still placed", &s, 24, 1, NLS_ST_ACTIVE))
+        return 1;
+    rule_spec(&s, 24, 0, 0, 23);
+    if (rule_case("L = 24, counter 23: placed", &s, 24, 1, NLS_ST_ACTIVE)) return 1;
+    rule_spec(&s, 24, 0, 0, 24);
+    if (rule_case("L = 24, counter 24: skipped", &s, 24, 1, NLS_ST_SKIPPED)) return 1;
+    rule_spec(&s, 3, 0, 0, 2);
+    if (rule_case("a row of 3 is the new rule, counter 2 placed", &s, 3, 1,
+                  NLS_ST_ACTIVE)) return 1;
+    rule_spec(&s, 3, 0, 0, 3);
+    if (rule_case("a row of 3 is the new rule, counter 3 skipped", &s, 3, 1,
+                  NLS_ST_SKIPPED)) return 1;
+    rule_spec(&s, 72, 0, 0, 71);
+    if (rule_case("L = 72, counter 71: placed", &s, 72, 1, NLS_ST_ACTIVE)) return 1;
+    /* a row that takes effect after H is not the rule at H (7E and H = 8E: here
+     * the row is moved above the boundary) */
+    rule_spec(&s, 0, 0, 0, 5);
+    s.ncc = 3;
+    spec_cc(&s, 28, 24, 8 * E_LEN + 1, 9);
+    spec_cc(&s, 202, E_LEN, 0, 0);
+    if (rule_case("a row effective after H: not yet", &s, 3, 0, NLS_ST_SKIPPED))
+        return 1;
+
+    /* a setting this program does not know, in effect at H: "update required";
+     * in effect later: nothing yet; a known id (the economic band, 28) never */
+    rule_spec(&s, 0, unknown_id, 8 * E_LEN, 0);
+    if (role_case("an unknown setting in effect at H", &s, NODUS_SA_UNKNOWN_SETTING,
+                  NLS_ST_UPDATE_REQUIRED)) return 1;
+    rule_spec(&s, 0, unknown_id, 7 * E_LEN, 0);
+    if (role_case("an unknown setting in effect before H", &s,
+                  NODUS_SA_UNKNOWN_SETTING, NLS_ST_UPDATE_REQUIRED)) return 1;
+    rule_spec(&s, 24, 255, 8 * E_LEN, 0);
+    if (role_case("id 255 in effect at H, with the rule's row beside it", &s,
+                  NODUS_SA_UNKNOWN_SETTING, NLS_ST_UPDATE_REQUIRED)) return 1;
+    rule_spec(&s, 0, 203, 8 * E_LEN, 0);
+    if (role_case("id 203 (above the economic band) in effect at H", &s,
+                  NODUS_SA_UNKNOWN_SETTING, NLS_ST_UPDATE_REQUIRED)) return 1;
+    rule_spec(&s, 0, unknown_id, 8 * E_LEN + 1, 0);
+    if (rule_case("an unknown setting that takes effect after H: nothing yet", &s,
+                  3, 0, NLS_ST_ACTIVE)) return 1;
+    rule_spec(&s, 0, 201, 0, 0);               /* inside the economic band: known */
+    if (rule_case("id 201 (economic band) is known", &s, 3, 0, NLS_ST_ACTIVE))
+        return 1;
+    return 0;
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     int rc = 0;
@@ -3586,8 +3703,8 @@ int main(void) {
     }
     if (group_abc() || group_d() || group_e() || group_f() || group_g() ||
         group_h() || group_i() || group_j() || group_k() || group_l() ||
-        group_m() || group_n() || group_p_hub() || group_p_look() ||
-        group_p_incomplete() || group_p_epoch()) {
+        group_m() || group_n() || group_rule() || group_p_hub() ||
+        group_p_look() || group_p_incomplete() || group_p_epoch()) {
         rc = 1;
         goto done;
     }

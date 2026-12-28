@@ -854,7 +854,13 @@ int dna_v2_storage_root_v3(const uint8_t registry_root[DNA_V2_ROOT_LEN],
 /** Holders per segment R (decision 2026-10-05-storage-reward-is-for-
  *  archive.md K4: R = 3). */
 #define DNA_V2_STORAGE_HOLDERS       3u
-/** fail_streak at which a member is skipped for placement (K2: 3). */
+/** fail_streak at which a member is skipped for placement (K2: 3) — the
+ *  OLD rule's limit. From the first height at which a row of chain setting
+ *  28 (STORAGE_FAIL_LIMIT, value 3..72) is in effect the limit is that
+ *  value, passed to dna_v2_segment_holders_hrw as an argument; this
+ *  constant is the limit of generations up to 5 (dna_v2_segment_holders,
+ *  below), of the generation-6 transition and of a chain without such a
+ *  row. */
 #define DNA_V2_STORAGE_FAIL_LIMIT    3u
 /** Probe samples per target per epoch (K3: 3) — off-chain. */
 #define DNA_V2_STORAGE_SAMPLES       3u
@@ -937,7 +943,11 @@ int dna_v2_hrw_rank_cmp(const uint8_t score_a[DNA_V2_ROOT_LEN],
  *  ascending — checked once, O(n), a duplicate or a descending neighbour
  *  anywhere in the list, eligible or not, refuses; fail_streaks[i] its
  *  frozen streak), the first `copies` eligible members (fail_streak <
- *  DNA_V2_STORAGE_FAIL_LIMIT) in the rank order above. `copies` is an
+ *  `fail_limit`) in the rank order above. `fail_limit` is an EXPLICIT
+ *  argument, >= 1: the limit of the storage rule in force at the boundary
+ *  of the set (chain setting 28 STORAGE_FAIL_LIMIT; DNA_V2_STORAGE_FAIL_
+ *  LIMIT = 3 under the old rule and for every call that replays
+ *  generation 5 -> 6). `copies` is an
  *  EXPLICIT argument, 1..DNA_V2_STORAGE_HOLDERS_CAP; n <=
  *  DNA_V2_STORAGE_SET_CAP. out_idx[0..*n_out) receives their indices into
  *  node_fps, rank 0 first; *n_out = min(copies, eligible members), and
@@ -946,12 +956,12 @@ int dna_v2_hrw_rank_cmp(const uint8_t score_a[DNA_V2_ROOT_LEN],
  *  on the input order beyond the strict-ascent requirement. This is the
  *  full-recompute reference (tests, the edge's E-s2, the checker); the
  *  retained-assignment updates use the same comparator.
- *  @return 0 / -1 (NULL, copies or n out of range, duplicate /
- *  non-ascending list, hash failure; *n_out is 0 then). */
+ *  @return 0 / -1 (NULL, fail_limit 0, copies or n out of range,
+ *  duplicate / non-ascending list, hash failure; *n_out is 0 then). */
 int dna_v2_segment_holders_hrw(const uint8_t a_key[DNA_V2_ROOT_LEN],
                                const uint8_t (*node_fps)[DNA_V2_ROOT_LEN],
                                const uint32_t *fail_streaks, size_t n,
-                               size_t copies,
+                               uint32_t fail_limit, size_t copies,
                                size_t out_idx[DNA_V2_STORAGE_HOLDERS_CAP],
                                size_t *n_out);
 

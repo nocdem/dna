@@ -728,6 +728,26 @@ static int verify_chain_config_rules(const dnac_transaction_t *tx) {
                 return DNAC_ERROR_INVALID_PARAM;
             }
             break;
+        case DNAC_CFG_STORAGE_FAIL_LIMIT:
+            /* Storage-offline rule (plan docs/plans/approved/2026-12-25-
+             * storage-offline.md §1.5), mirroring the witness scalar
+             * rules: [DNAC_CFG_MIN_STORAGE_FAIL_LIMIT,
+             * DNAC_CFG_MAX_STORAGE_FAIL_LIMIT]. Generation 8 does not
+             * define id 28, so the vote that first sets it goes through
+             * GOV_PROPOSE and is not judged by this mirror. */
+            if (cc->new_value < DNAC_CFG_MIN_STORAGE_FAIL_LIMIT ||
+                cc->new_value > DNAC_CFG_MAX_STORAGE_FAIL_LIMIT) {
+                QGP_LOG_ERROR(LOG_TAG,
+                              "CHAIN_CONFIG: STORAGE_FAIL_LIMIT=%llu out of "
+                              "[%llu,%llu]",
+                              (unsigned long long)cc->new_value,
+                              (unsigned long long)
+                                  DNAC_CFG_MIN_STORAGE_FAIL_LIMIT,
+                              (unsigned long long)
+                                  DNAC_CFG_MAX_STORAGE_FAIL_LIMIT);
+                return DNAC_ERROR_INVALID_PARAM;
+            }
+            break;
         case DNAC_CFG_NAME_PRICE_3P:
         case DNAC_CFG_NAME_PRICE_4P:
         case DNAC_CFG_NAME_PRICE_5P:

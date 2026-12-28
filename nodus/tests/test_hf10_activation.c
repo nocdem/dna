@@ -340,14 +340,16 @@ static uint64_t eff_ok(uint64_t floor_h) {
 static int t_param26(void) {
     const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_SLASH;
     const uint64_t D7 = (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D;
-    /* HF-11 appended 27 (RULESET_GEN_GOV): 26 is no longer the last id and
-     * 28 the first unknown one */
-    CHECK(P == 26u && DNAC_CFG_PARAM_MAX_ID == 27,
-          "param id 26 precedes the HF-11 id 27");
+    /* HF-11 appended 27 (RULESET_GEN_GOV) and the storage-offline rule 28
+     * (STORAGE_FAIL_LIMIT): 26 is no longer the last id and 29 the first
+     * unknown one */
+    CHECK(P == 26u && DNAC_CFG_PARAM_MAX_ID == 28,
+          "param id 26 precedes the HF-11 id 27 and the id 28");
     CHECK(dnac_cfg_param_read_by_consensus(P), "26 is read by consensus");
     CHECK(!nodus_chain_config_param_unknown(26) &&
           !nodus_chain_config_param_unknown(27) &&
-          nodus_chain_config_param_unknown(28), "27 known, 28 unknown");
+          !nodus_chain_config_param_unknown(28) &&
+          nodus_chain_config_param_unknown(29), "28 known, 29 unknown");
     /* scalar: exactly D7 */
     CHECK(nodus_chain_config_scalar_rules(P, D7, 1, 5000, 4000, 7) == 0,
           "D7 accepted");

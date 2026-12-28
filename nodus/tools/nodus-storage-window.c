@@ -2531,6 +2531,33 @@ static const char *sample_facts(int i, nsv_facts_t *f)
              f->link_note_unix = f->now - 5; return "wallet-signing-second-request";
     case 36: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_signed = 1;
              f->consent_page = 1; f->page_served = 0; return "wallet-go-back-page-not-fetched";
+    /* the storage-offline rule (chain setting 28, the sample limit 24): the
+     * sentences the operator is shown as pictures before the program is
+     * released (plan 4.1). The samples above keep the old rule. */
+    case 37: sample_node(f); f->run.files_held = 31; f->run.grace_until = f->run.last_block + 3000;
+             f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-getting-files-in-grace";
+    case 38: sample_node(f); f->run.skipped = 1; f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-skipped";
+    case 39: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 5 * 3600;
+             f->run.closed_since_unix = f->now - 5 * 3600;
+             f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-port-closed-5h";
+    case 40: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 30 * 3600;
+             f->run.closed_since_unix = f->now - 30 * 3600;
+             f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-port-closed-30h";
+    case 41: sample_node(f); f->run.state = NLS_ST_SKIPPED; f->run.skipped = 1; f->run.port = 2;
+             f->run.port_since_unix = f->now - 40 * 3600;
+             f->run.closed_since_unix = f->now - 40 * 3600; f->run.files_assigned = 0;
+             f->run.files_held = 0; f->run.files_last = 54;
+             f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-skipped-port-closed";
+    case 42: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 2100;
+             f->run.closed_since_unix = f->now - 2100;
+             f->run.grace_until = f->run.last_block + 3000;
+             f->run.fail_limit = 24; f->run.rule_new = 1;
+             return "new-rule-port-closed-in-grace";
     default: return NULL;
     }
 }

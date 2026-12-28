@@ -139,6 +139,9 @@ static char g_ctx[96] = "";
  * E = 720, 225600 ms at E = 15), so every text that hangs on the epoch reads the
  * same in the short-epoch build. */
 #define BLOCK_MS ((uint32_t)(3384000u / (uint32_t)DNAC_EPOCH_LENGTH))
+/* the OLD storage rule's limit; the new rule's tests pass 24 (the value to be
+ * voted, never compiled into the program) next to 3 and the range ends */
+#define OLD_L NODUS_STORAGE_RULE_OLD_LIMIT
 #define OWNER "2f0d00000000000000000000000000000000000000000000000000000000a91c" \
               "2f0d00000000000000000000000000000000000000000000000000000000a91c"
 
@@ -438,46 +441,92 @@ static void t_hours(void)
     nsv_view_t        v;
     char              txt[4096];
     const int64_t     E = nsv_epoch_s(BLOCK_MS);
-    const int64_t     K = nsv_sure_keep_s(BLOCK_MS);   /* 2.5 epochs: 8460 s */
+    const int64_t     K = nsv_sure_keep_s(BLOCK_MS, OLD_L);   /* 2.5 epochs: 8460 s */
 
     snprintf(g_ctx, sizeof(g_ctx), "hours");
     /* CHANGED (decision 2026-12-25): NSV_EPOCH_S / NSV_SURE_KEEP_S were fixed
      * numbers of 4.7 s a block; they are functions of the measured pace now, and
-     * nsv_closed_cost takes it */
-    CHECK(E == 3384 && NSV_FILES_MOVE_EPOCHS == 4 && NSV_SKIP_EPOCHS == 12,
+     * nsv_closed_cost takes it. CHANGED (storage-offline rule): and of the limit
+     * of the storage rule; the old rule's 3 gives today's numbers */
+    CHECK(E == 3384 && NSV_FILES_MOVE_EPOCHS(OLD_L) == 4 && NSV_SKIP_EPOCHS == 12 &&
+          NSV_SURE_KEEP_EPOCHS_X2(OLD_L) == 5 && OLD_L == 3,
           "the constants of STORAGE_NODE.md");
     CHECK(K == 8460 && 2 * K == 5 * E, "what is sure after a port closed: 2.5 epochs");
-    nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, &c);
+    nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.known && c.closed_for_s == 0 && c.keep_left_s == K &&
           c.back_to_pay_s == 70 * E, "closed just now, 54 files: 2.5 epochs and 70 epochs");
     CHECK(c.back_to_pay_s / 3600 == 65, "70 epochs are about 66 hours (65.8)");
-    nsv_closed_cost(NOW - 2100, NOW, 54, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - 2100, NOW, 54, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.closed_for_s == 2100 && c.keep_left_s == K - 2100, "35 minutes");
-    nsv_closed_cost(NOW - 3 * 3600, NOW, 0, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - 3 * 3600, NOW, 0, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 0,
           "3 hours (more than 2.5 epochs): nothing left; no number of files: no time to pay");
-    nsv_closed_cost(NOW - (K - 1), NOW, 10, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - (K - 1), NOW, 10, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.keep_left_s == 1, "one second before 2.5 epochs: one second left");
-    nsv_closed_cost(NOW - K, NOW, 10, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - K, NOW, 10, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 26 * E, "exactly 2.5 epochs: nothing left");
-    nsv_closed_cost(NOW - 4 * E, NOW, 10, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - 4 * E, NOW, 10, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.keep_left_s == 0, "4 epochs: nothing left");
-    nsv_closed_cost(NOW - 5 * 3600, NOW, 10, BLOCK_MS, &c);
+    nsv_closed_cost(NOW - 5 * 3600, NOW, 10, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.keep_left_s == 0, "5 hours: nothing left");
-    nsv_closed_cost(NOW + 100, NOW, 1, BLOCK_MS, &c);
+    nsv_closed_cost(NOW + 100, NOW, 1, BLOCK_MS, OLD_L, 0, &c);
     CHECK(c.closed_for_s == 0 && c.keep_left_s == K, "a time in the future is no time");
+
+    /* the NEW storage rule (limit L = chain setting 28): files move after
+     * L + 1 epochs (the shortest time), (2L - 1) / 2 epochs are sure, and a node
+     * without its files stays without them for 12 epochs, whatever L and however
+     * many files (settlement table: gone at L + 1, back at L + 13). L = 24
+     * beside 3 (a row of 3 is the new rule) and the ends of the range 3..72. */
+    snprintf(g_ctx, sizeof(g_ctx), "hours, new rule");
+    {
+        static const uint32_t ls[] = { 3, 4, 24, 72 };
+
+        for (size_t i = 0; i < sizeof(ls) / sizeof(ls[0]); i++) {
+            const uint32_t L = ls[i];
+            const int64_t  KL = nsv_sure_keep_s(BLOCK_MS, L);
+
+            CHECK(NSV_FILES_MOVE_EPOCHS(L) == (int64_t)L + 1 &&
+                  2 * KL == (2 * (int64_t)L - 1) * E,
+                  "files move after L + 1 epochs; (2L - 1) / 2 epochs are sure");
+            nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, L, 1, &c);
+            CHECK(c.known && c.keep_left_s == KL && c.away_s == 12 * E &&
+                  c.back_to_pay_s == 0,
+                  "closed just now: the sure time, and 12 epochs without files");
+            nsv_closed_cost(NOW, NOW, 0, BLOCK_MS, L, 1, &c);
+            CHECK(c.away_s == 12 * E,
+                  "no number of files: the same time (a node in grace is paid)");
+            nsv_closed_cost(NOW, NOW, 7000, BLOCK_MS, L, 1, &c);
+            CHECK(c.away_s == 12 * E,
+                  "7000 files: the same time, no epoch for every older file");
+            nsv_closed_cost(NOW - (KL - 1), NOW, 10, BLOCK_MS, L, 1, &c);
+            CHECK(c.keep_left_s == 1, "one second before the sure time: one second left");
+            nsv_closed_cost(NOW - KL, NOW, 10, BLOCK_MS, L, 1, &c);
+            CHECK(c.keep_left_s == 0, "exactly the sure time: nothing left");
+        }
+        /* a pace that is not known: no time at all, as before */
+        nsv_closed_cost(NOW - 100, NOW, 54, 0, 24, 1, &c);
+        CHECK(!c.known && c.keep_left_s == 0 && c.back_to_pay_s == 0 &&
+              c.away_s == 0 && nsv_sure_keep_s(0, 24) == 0, "pace not known: no time");
+        /* the old rule is not the new rule at 3: 54 files change only the old one */
+        nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, 3, 0, &c);
+        CHECK(c.back_to_pay_s == 70 * E && c.away_s == 0,
+              "old rule, limit 3: 4 + 12 + 54 epochs");
+        nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, 3, 1, &c);
+        CHECK(c.back_to_pay_s == 0 && c.away_s == 12 * E, "new rule, limit 3: 12 epochs");
+    }
+    snprintf(g_ctx, sizeof(g_ctx), "hours");
 
     /* the pace decides the times: 4.7 s and 64.6 s a block, and not known */
     snprintf(g_ctx, sizeof(g_ctx), "hours at other paces");
     CHECK(nsv_epoch_s(4700) == (int64_t)DNAC_EPOCH_LENGTH * 4700 / 1000 &&
           nsv_epoch_s(64600) == (int64_t)DNAC_EPOCH_LENGTH * 64600 / 1000 &&
-          nsv_epoch_s(0) == 0 && nsv_sure_keep_s(0) == 0,
+          nsv_epoch_s(0) == 0 && nsv_sure_keep_s(0, OLD_L) == 0,
           "an epoch is E blocks of the measured time; unknown: 0");
-    nsv_closed_cost(NOW - 100, NOW, 54, 64600, &c);
-    CHECK(c.known && c.keep_left_s == nsv_sure_keep_s(64600) - 100 &&
+    nsv_closed_cost(NOW - 100, NOW, 54, 64600, OLD_L, 0, &c);
+    CHECK(c.known && c.keep_left_s == nsv_sure_keep_s(64600, OLD_L) - 100 &&
               c.back_to_pay_s == 70 * nsv_epoch_s(64600),
           "at 64.6 s a block everything is that much longer");
-    nsv_closed_cost(NOW - 100, NOW, 54, 0, &c);
+    nsv_closed_cost(NOW - 100, NOW, 54, 0, OLD_L, 0, &c);
     CHECK(!c.known && c.closed_for_s == 100 && c.keep_left_s == 0 &&
               c.back_to_pay_s == 0,
           "pace not known: no time, but the time it has been closed is a fact");
@@ -568,7 +617,7 @@ static void t_hours(void)
         const int64_t grace_s = 4 * nsv_epoch_s(BLOCK_MS);     /* 13 536 s        */
         const int64_t ended_s = 676;                           /* E / 5 blocks     */
         const int64_t age_s   = 40;                            /* last block's age */
-        const int64_t keep_s  = nsv_sure_keep_s(BLOCK_MS);     /* 8 460 s          */
+        const int64_t keep_s  = nsv_sure_keep_s(BLOCK_MS, OLD_L);   /* 8 460 s     */
         const int64_t epoch_s = nsv_epoch_s(BLOCK_MS);
         char          per[64], want[200];
 
@@ -714,6 +763,225 @@ static void t_grace(void)
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strstr(txt, "starts in") == NULL, "working, grace over: no row");
+    scan_view(&v);
+}
+
+/* ── C3. the storage-offline rule (chain setting 28) ───────────────────── */
+
+/* A node whose state carries the new rule with limit `L` (the facts of
+ * node_facts otherwise): what the window says about files, pay and hours. The
+ * pace is BLOCK_MS (an epoch lasts 3384 s). Literal numbers below are worked out
+ * by hand, not copied from the program:
+ *   L = 24: sure time (2L - 1) / 2 = 23.5 epochs = 79 524 s;
+ *   any L:  without files for 12 epochs = 40 608 s = 11 h 16 min 48 s. */
+static void rule_facts(nsv_facts_t *f, uint32_t L)
+{
+    node_facts(f);
+    f->run.fail_limit = L;
+    f->run.rule_new = 1;
+}
+
+static int says_at_most(const char *txt)
+{
+    return strstr(txt, "at most") != NULL || strstr(txt, "up to") != NULL;
+}
+
+static void t_storage_rule(void)
+{
+    nsv_facts_t f;
+    nsv_view_t  v;
+    char        txt[4096];
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: files in grace");
+    /* getting the files, in grace: "Pay starts in ..." only before the rule */
+    rule_facts(&f, 24);
+    f.run.block_ms = 4700;
+    f.run.files_held = 31;
+    f.run.files_assigned = 54;
+    f.run.grace_until = f.run.last_block + 3000;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Getting your files") == 0 &&
+          strstr(txt, "Pay starts when your files are here. You may switch the "
+                      "computer off; it goes on where it stopped.") != NULL &&
+          strstr(txt, "Pay starts in") == NULL,
+          "the new rule: pay starts when the files are here, no time named");
+    scan_view(&v);
+    f.run.fail_limit = 3;                         /* a row of 3 is the new rule */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts when your files are here.") != NULL,
+          "limit 3 with the flag: the new sentence too");
+    f.run.fail_limit = 24;
+    f.run.rule_new = 0;                           /* a limit without the flag */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts in about 4 hours.") != NULL,
+          "the old rule: today's sentence, word for word");
+    /* the row of the working screen: no time under the new rule */
+    rule_facts(&f, 24);
+    f.run.block_ms = 4700;
+    f.run.grace_until = f.run.last_block + 3000;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Working") == 0 && strstr(txt, "starts in") == NULL,
+          "working, in grace, new rule: no row with a waiting time");
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: skipped");
+    rule_facts(&f, 24);
+    f.run.skipped = 1;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Your node is skipped for now") == 0 &&
+          strstr(txt, "Keep the port open and the computer on; it gets its place "
+                      "back by itself.") != NULL &&
+          strstr(txt, "and wait") == NULL && strstr(txt, "Your files stay.") != NULL,
+          "skipped, new rule: the place comes back by itself");
+    scan_view(&v);
+    f.run.rule_new = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Keep the port open and the computer on, and wait.") != NULL &&
+          strstr(txt, "by itself") == NULL, "skipped, old rule: today's words");
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: a closed port, L = 24");
+    rule_facts(&f, 24);
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 5 * 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Open the port again within about 17 hours 5 minutes, or "
+                      "your files go to other nodes and it can take about 11 "
+                      "hours 15 minutes or more until you are paid again.") != NULL &&
+          !says_at_most(txt),
+          "5 hours closed: 79 524 - 18 000 = 61 524 s sure, then 40 608 s without "
+          "pay (both rounded down); never \"at most\"");
+    scan_view(&v);
+    f.run.closed_since_unix = NOW - 30 * 3600;     /* more than the sure time */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "probably being given to other nodes") != NULL &&
+          strstr(txt, "When they are gone, it can take about 11 hours 15 minutes "
+                      "or more until you are paid again.") != NULL && strstr(txt, "within") == NULL &&
+          !says_at_most(txt), "30 hours closed: the files are probably moving");
+    /* L = 3 as a new rule: the sure time is the old 2.5 epochs, and the time
+     * without files the same 12 epochs as at any other limit */
+    rule_facts(&f, 3);
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    /* 8 460 s - 3 600 s = 4 860 s = 81 minutes, by 5 minutes rounded down */
+    CHECK(strstr(txt, "within about 1 hour 20 minutes, or your files go to other "
+                      "nodes and it can take about 11 hours 15 minutes or more "
+                      "until you are paid again.") != NULL && !says_at_most(txt),
+          "limit 3, new rule: 2.5 epochs sure, then the 12 epochs");
+    /* the old rule keeps "up to ... / you wait ... for the next pay" */
+    f.run.rule_new = 0;
+    f.run.skipped = 1;
+    f.run.state = NLS_ST_SKIPPED;
+    f.run.files_assigned = 0;
+    f.run.files_held = 0;
+    f.run.files_last = 54;
+    f.run.closed_since_unix = NOW - 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "you wait up to about 3 days for the next pay.") != NULL,
+          "the old rule: 70 epochs, 'up to', word for word");
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: skipped with a closed port");
+    rule_facts(&f, 24);
+    f.run.port = 2;
+    f.run.skipped = 1;
+    f.run.state = NLS_ST_SKIPPED;
+    f.run.files_assigned = 0;
+    f.run.files_held = 0;
+    f.run.files_last = 54;
+    f.run.closed_since_unix = NOW - 40 * 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Your files went to other nodes. Open the port as soon as you "
+                      "can: then your node gets its place back within about 11 "
+                      "hours.") != NULL,
+          "skipped, closed port: 12 epochs once the port is open, whatever the files");
+    f.run.files_last = 0;                          /* no number of files: still */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "gets its place back within about 11 hours.") != NULL,
+          "the new rule does not depend on a number of files");
+    f.run.block_ms = 0;                            /* the pace is not known */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "pay starts again only after a waiting time.") != NULL &&
+          strstr(txt, "within") == NULL, "no pace: no time");
+    scan_view(&v);
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: quiet chain, days");
+    rule_facts(&f, 24);
+    f.run.block_ms = BLOCK_MS * 14;                /* an epoch of 47 376 s */
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    /* 47 376 s an epoch: sure time 47 376 x 47 / 2 = 1 113 336 s, less the hour
+     * closed = 1 109 736 s = 12.8 days; without files 12 epochs = 568 512 s =
+     * 6.6 days. Whole days, rounded down: never "about 308 hours" */
+    CHECK(strstr(txt, "Open the port again within about 12 days, or your files go "
+                      "to other nodes and it can take about 6 days or more "
+                      "until you are paid again.") != NULL && !says_at_most(txt),
+          "a quiet chain: whole days, rounded down, never at most");
+    scan_view(&v);
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: a closed port in grace");
+    rule_facts(&f, 24);
+    f.run.block_ms = 4700;
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 2100;
+    f.run.grace_until = f.run.last_block + 3000;
+    /* one sentence for a counter of 0 and above 0: the node's row may not hold
+     * the epoch before the grace yet, so a 0 is no promise that nothing counts */
+    for (uint32_t gf = 0; gf <= 3; gf += 3) {
+        f.run.grace_fails = gf;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        CHECK(strstr(txt, "Open the port as soon as you can: nothing is paid while "
+                          "it is closed, and your files go to other nodes if it "
+                          "stays closed.") != NULL &&
+              strstr(txt, "waiting time before the first pay") == NULL &&
+              strstr(txt, "within") == NULL && !says_at_most(txt),
+              "in grace: nothing is paid, the files go if it stays closed, no time");
+        scan_view(&v);
+    }
+    /* the old rule, same facts: today's sentence */
+    f.run.rule_new = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "The waiting time before the first pay for your files ends "
+                      "in ") != NULL, "old rule: the waiting time before the first pay");
+
+    snprintf(g_ctx, sizeof(g_ctx), "storage rule: the run after the grace");
+    /* the closed port began in the grace with a counter of 0: counted only from
+     * the end of the grace (grace_fails 0); with a counter above 0 earlier. The
+     * epoch of the node is 3384 s, the grace ended 3 epochs ago. */
+    rule_facts(&f, 24);
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 4 * 3384;
+    f.run.grace_until = f.run.last_block - (uint64_t)3 * DNAC_EPOCH_LENGTH;
+    f.run.last_block_unix = NOW - 40;
+    f.run.grace_fails = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    /* the grace ended 3 epochs (10 152 s) before the last block, 40 s old:
+     * counting began 10 192 s ago; 79 524 - 10 192 = 69 332 s left, rounded down
+     * by 5 minutes: 19 hours 15 minutes */
+    CHECK(strstr(txt, "Open the port again within about 19 hours 15 minutes, or") != NULL,
+          "counter 0 carried out of the grace: the time left counts from its end");
+    f.run.grace_fails = 3;       /* a counter that went on in grace: 3 epochs earlier */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    /* counting began 10 192 + 3 x 3384 = 20 344 s ago: 79 524 - 20 344 = 59 180 s */
+    CHECK(strstr(txt, "Open the port again within about 16 hours 25 minutes, or") != NULL,
+          "counter 3 carried out of the grace: the run began 3 epochs before its end");
     scan_view(&v);
 }
 
@@ -873,10 +1141,22 @@ static void t_helpers(void)
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strstr(v.need[1].value, "You have 412 GB on drive C.") != NULL &&
-          strcmp(v.need[1].label, "50 GB free") == 0 && v.need[1].tone == 0, "enough space");
+          strcmp(v.need[1].label, "150 GB free") == 0 && v.need[1].tone == 0 &&
+          strstr(v.need[1].value, "The files grow by about 0.5 to 0.8 GB a day.") != NULL,
+          "enough space: the number is 150 GB and the line says how fast files grow");
     f.free_bytes = 12ull << 30;
     nsv_compute(&f, &v);
     CHECK(strstr(v.need[1].value, "only 12 GB") != NULL && v.need[1].tone == 2, "not enough space");
+    f.free_bytes = 149ull << 30;
+    nsv_compute(&f, &v);
+    CHECK(NSV_NEED_FREE_GB == 150u && strstr(v.need[1].value, "only 149 GB") != NULL &&
+          v.need[1].tone == 2, "149 GB is not enough");
+    f.free_bytes = 150ull << 30;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.need[1].value, "You have 150 GB on drive C.") != NULL &&
+          v.need[1].tone == 0, "150 GB is enough");
+    f.free_bytes = 12ull << 30;
+    nsv_compute(&f, &v);
     f.free_known = 0;
     nsv_compute(&f, &v);
     CHECK(strstr(v.need[1].value, "could not be read") != NULL, "space unknown");
@@ -1453,7 +1733,7 @@ static void t_pace(void)
         f.run.closed_since_unix = NOW - 60;
         nsv_compute(&f, &v);
         all_text(&v, txt, sizeof(txt));
-        nsv_closed_cost(NOW - 60, NOW, 54, paces[i], &c);
+        nsv_closed_cost(NOW - 60, NOW, 54, paces[i], OLD_L, 0, &c);
         nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, per, sizeof(per));
         snprintf(want, sizeof(want), "within %s", per);
         CHECK(strstr(txt, want) != NULL, "the time that is sure, from the pace");
@@ -1525,6 +1805,7 @@ int main(void)
     t_order();
     t_hours();
     t_grace();
+    t_storage_rule();
     t_pace();
     t_helpers();
     t_second_check();

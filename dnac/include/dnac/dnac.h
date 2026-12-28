@@ -1096,8 +1096,46 @@ typedef enum {
                                           *   CHAIN_CONFIG path: the vote
                                           *   mechanism does not exist
                                           *   before its own height. */
-    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_RULESET_GEN_GOV
+    DNAC_CFG_STORAGE_FAIL_LIMIT    = 28, /**< Storage-offline rule (plan
+                                          *   docs/plans/approved/2026-12-25-
+                                          *   storage-offline.md §1.5, §5.1;
+                                          *   decision docs/plans/decisions/
+                                          *   2026-12-25-storage-offline-
+                                          *   rule.md): L, the number of
+                                          *   failed storage epochs in a row
+                                          *   after which a member is
+                                          *   skipped for placement. A row
+                                          *   with a value in
+                                          *   [DNAC_CFG_MIN_STORAGE_FAIL_
+                                          *   LIMIT, DNAC_CFG_MAX_STORAGE_
+                                          *   FAIL_LIMIT] and an effective
+                                          *   block <= X puts the new
+                                          *   storage rule in force at X;
+                                          *   no row, or a value outside
+                                          *   that range, leaves the old
+                                          *   rule (limit 3, return 15, no
+                                          *   pay in grace). The value is
+                                          *   never compiled in. THIS
+                                          *   PROGRAM KNOWS id 28 (so it
+                                          *   does not stop at a committed
+                                          *   row of it), but generation 8
+                                          *   still does NOT DEFINE it
+                                          *   (dnac_cfg_gen_highest_id
+                                          *   stays 27): the first vote
+                                          *   goes through GOV_PROPOSE as an
+                                          *   undefined id (chain-rule
+                                          *   class, single use, wait
+                                          *   17280, the value not judged
+                                          *   at the proposal). */
+    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_STORAGE_FAIL_LIMIT
 } dnac_chain_config_param_id_t;
+
+/** STORAGE_FAIL_LIMIT (28) range: the value of a row outside
+ *  [MIN, MAX] has NO effect (the old rule stays; plan §1.5 "A voted value
+ *  outside 3..72 has no effect"). 3 is today's limit (DNA_V2_STORAGE_FAIL_
+ *  LIMIT, shared/dnac/ledger_roots_v2.h); 72 = 3 x 24 epochs. */
+#define DNAC_CFG_MIN_STORAGE_FAIL_LIMIT  3u
+#define DNAC_CFG_MAX_STORAGE_FAIL_LIMIT  72u
 
 /** The chain-config parameters the RUNNING consensus reads — the one list
  *  (0.20.3, decision file 2026-09-23-height-activated-upgrades-before-
@@ -1198,7 +1236,18 @@ typedef enum {
  *      capture on at the end of block A-1), the FinalizeBlock
  *      evidence-parameter update of block A-1 (nodus_witness_cmt_app.c)
  *      and the block-judging generation readers of the describers
- *      (nodus_chain_config_slash_active_at).
+ *      (nodus_chain_config_slash_active_at);
+ *    - STORAGE_FAIL_LIMIT (28, storage-offline rule): the storage
+ *      boundary (nodus_witness_v2_storage.c nodus_witness_storage_rule_at:
+ *      settlement at H, placement at B), the state-sync rebuild
+ *      (nodus_witness_ss_storage_rebuild.c) and the light program's
+ *      assignment check (nodus_storage_assign.c) read it through
+ *      nodus_chain_config_get_u64(28, X) — a row with a value in
+ *      [DNAC_CFG_MIN_STORAGE_FAIL_LIMIT, DNAC_CFG_MAX_STORAGE_FAIL_LIMIT]
+ *      and effective <= X puts the new rule in force at X. Under
+ *      generation 8 the id is NOT defined (dnac_cfg_gen_highest_id), so
+ *      its first vote is judged without its value; the range here is
+ *      the reader's own and is the scalar rule of the defined-id path.
  *  No other governed id is votable: 1, 3 and 16 are RETIRED (above), 2
  *  (BLOCK_INTERVAL_SEC) is not read on this lane. RETIRED 16
  *  (RULESET_GEN_STORAGE) is off this list, so no new param-16 row can be
@@ -1239,7 +1288,8 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
            param_id == (uint8_t)DNAC_CFG_RULESET_GEN_TRIE ||
            param_id == (uint8_t)DNAC_CFG_STORAGE_COPIES ||
            param_id == (uint8_t)DNAC_CFG_RULESET_GEN_SLASH ||
-           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_GOV;
+           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_GOV ||
+           param_id == (uint8_t)DNAC_CFG_STORAGE_FAIL_LIMIT;
 }
 
 /** Value range bounds — consensus-critical (client + witness reject out-of-range).
@@ -1870,7 +1920,9 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
  *                20 POWER_CAP_BPS, 21 STORAGE_BOND, 25 STORAGE_COPIES —
  *                values every running program already reads: yes > no;
  *    CHAIN_RULE  every other id (7, 8, 9, 14, 17, 18, 22, 23, 24, 26, 27
- *                and any id not listed, e.g. a later fork's 28): yes >=
+ *                and any id not listed, e.g. a later fork's 29; 28
+ *                STORAGE_FAIL_LIMIT is chain rule here, and stays so at
+ *                the count while generation 8 does not define it): yes >=
  *                2/3 of (yes + no).
  *  Id 0 and the genesis-only band 200-202 fall to CHAIN_RULE here and are
  *  refused by the id rules of the proposal (step 1a), not by this table. */
@@ -1907,7 +1959,11 @@ static inline dnac_gov_class_t dnac_cfg_gov_class(uint8_t param_id) {
  *  transition the committee-approved CHAIN_CONFIG path accepts only ids
  *  defined by the COMMITTED generation, so a later fork's activation id
  *  can come only through GOV_PROPOSE. A compiled table, one row per
- *  generation that defines new ids; generation 8 -> 27. A generation above
+ *  generation that defines new ids; generation 8 -> 27 (NOT 28: this
+ *  program KNOWS id 28, DNAC_CFG_PARAM_MAX_ID, but generation 8 does not
+ *  define it, so every binary judges a proposal of 28 as an undefined id
+ *  — chain-rule class, single use, wait 17280 — until a later step
+ *  defines it). A generation above
  *  the table's last row keeps that row's value (the table is extended by
  *  the fork that defines new ids, in the same change). Generations below 8
  *  are not gated (the gate runs from generation 8 only). */
@@ -2159,9 +2215,14 @@ _Static_assert(DNAC_CFG_RULESET_GEN_TRIE == 24 &&
                "HF-9 param ids (plan §7.1: next free id 23 -> 24, 25)");
 _Static_assert(DNAC_CFG_RULESET_GEN_SLASH == 26,
                "HF-10 param id (plan §4.1: next free id 25 -> 26)");
-_Static_assert(DNAC_CFG_RULESET_GEN_GOV == 27 &&
-               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_GOV,
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV == 27,
                "HF-11 param id (plan §2.4: next free id 26 -> 27)");
+_Static_assert(DNAC_CFG_STORAGE_FAIL_LIMIT == 28 &&
+               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_STORAGE_FAIL_LIMIT &&
+               DNAC_CFG_MIN_STORAGE_FAIL_LIMIT == 3u &&
+               DNAC_CFG_MAX_STORAGE_FAIL_LIMIT == 72u,
+               "storage-offline param id (plan §5.1: next free id 27 -> 28) "
+               "and its range [3, 72]");
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D <= 0x7FFFFFFFFFFFFFFFULL,
                "D8 must fit SQLite int64 (top bit cleared by construction)");
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN2_D2 &&

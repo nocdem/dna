@@ -614,10 +614,17 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
             "forward TCP port 4004 to this computer and allow the program in "
             NLCMD_FIREWALL ".";
     } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
-        t = "Skipped: this node failed the network's checks several times in "
-            "a row, so it gets no files and no pay for now. The usual reason "
-            "is a closed port or a computer that was off. Keep the port open "
-            "and wait; your files stay.";
+        if (nlcmd_rule_new_of(s))      /* the storage-offline rule (setting 28) */
+            t = "Skipped: this node failed the network's checks several "
+                "times in a row, so it gets no files and no pay for now. The "
+                "usual reason is a closed port or a computer that was off. "
+                "Keep the port open and the computer on; it gets its place "
+                "back by itself. Your files stay.";
+        else
+            t = "Skipped: this node failed the network's checks several times in "
+                "a row, so it gets no files and no pay for now. The usual reason "
+                "is a closed port or a computer that was off. Keep the port open "
+                "and wait; your files stay.";
     } else {
         switch ((nls_state_t)s->state) {
         case NLS_ST_STARTING:
@@ -759,19 +766,34 @@ int64_t nlcmd_valid_hours(uint64_t blocks, uint32_t block_ms)
 }
 
 uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
-                           uint64_t grace_until)
+                           uint64_t grace_until, int rule_new)
 {
-    uint64_t after;
+    uint64_t after, c, u;
 
     if (grace_until == 0 || E == 0) return 0;
-    if (H < grace_until) return fail_streak + 1u;
+    if (!rule_new) {                   /* the old rule: this function as it was */
+        if (H < grace_until) return fail_streak + 1u;
+        after = H >= grace_until + 2u * E ? (H - 2u * E - grace_until) / E + 1u : 0;
+        return fail_streak > after ? (uint32_t)(fail_streak - after) : 0;
+    }
+    /* the new rule (derivation: the header): the counter at the end of the
+     * grace. `after` = settled epochs that start at or after the end of the
+     * grace (0 while H is below it); they are the ones counted after it. */
     after = H >= grace_until + 2u * E ? (H - 2u * E - grace_until) / E + 1u : 0;
-    return fail_streak > after ? (uint32_t)(fail_streak - after) : 0;
+    if (fail_streak <= after) return 0;     /* it was 0 at the end: stays 0 */
+    c = fail_streak - after;
+    /* grace epochs the row has not settled yet, assumed failed */
+    if (H < grace_until)
+        u = (grace_until - H + E - 1u) / E + 1u;
+    else
+        u = H < grace_until + E ? 1u : 0u;
+    c += u;
+    return c > UINT32_MAX ? UINT32_MAX : (uint32_t)c;
 }
 
 int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
 {
-    char  text[1280];
+    char  text[1536];
     char *p = path_of(dir, NLCMD_STATUS_FILE);
     int   n, rc;
 
@@ -784,7 +806,8 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         "last_block_time=%lld\ndisk=%d\nupdate_required=%d\nskipped=%d\n"
         "locked=%d\ntrust_expired=%d\nno_network=%d\n"
         "closed_since=%lld\ngrace_until=%llu\ngrace_fails=%u\nfiles_last=%u\nopen_last=%lld\n"
-        "block_ms=%u\nnewest_block=%llu\nnewest_block_time=%lld\n",
+        "block_ms=%u\nnewest_block=%llu\nnewest_block_time=%lld\n"
+        "fail_limit=%u\nrule_new=%d\n",
         (long long)s->written_unix, (unsigned)s->pid, s->state, s->port,
         (long long)s->port_since_unix, s->address, (unsigned)s->files_held,
         (unsigned)s->files_assigned, (unsigned long long)s->downloading,
@@ -795,7 +818,8 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         (unsigned long long)s->grace_until, (unsigned)s->grace_fails,
         (unsigned)s->files_last,
         (long long)s->open_unix, (unsigned)s->block_ms,
-        (unsigned long long)s->newest_block, (long long)s->newest_block_unix);
+        (unsigned long long)s->newest_block, (long long)s->newest_block_unix,
+        (unsigned)s->fail_limit, s->rule_new);
     if (n <= 0 || (size_t)n >= sizeof(text)) { free(p); return -1; }
     rc = write_replace(p, text, (size_t)n);
     free(p);
@@ -862,6 +886,9 @@ int nlcmd_status_parse(const char *text, nlcmd_state_t *s)
     GETI("block_ms", block_ms, uint32_t);        /* absent in an older file: 0 */
     GETI("newest_block", newest_block, uint64_t);
     GETI("newest_block_time", newest_block_unix, int64_t);
+    GETI("fail_limit", fail_limit, uint32_t);    /* absent in an older file: 0 =
+                                                  * the old rule's sentences */
+    GETI("rule_new", rule_new, int);
 #undef GETI
     (void)kv_get(text, "address", NULL, s->address, sizeof(s->address));
     s->valid = 1;
@@ -943,6 +970,10 @@ typedef struct {
     uint32_t     held, assigned;
     uint64_t     grace_until;   /* own row of set(H); 0 none / not known      */
     uint32_t     grace_fails;   /* nlcmd_grace_fails of the same row          */
+    uint32_t     fail_limit;    /* the limit of the storage rule at the
+                                 * boundary (nodus_sa_ctx_t.rule_h), 0 = not
+                                 * known yet                                  */
+    int          rule_new;      /* that rule is the new one (setting 28)      */
     uint64_t     polls;
     int          valid;
 } hsnap_t;
@@ -969,7 +1000,7 @@ struct nlcmd_run {
     /* chain thread only */
     int64_t           next_write_ns, last_write_ns;
     nlcmd_state_t     last_written;
-    char              last_sentence[256];
+    char              last_sentence[NLCMD_SENTENCE_MAX];
     int               no_network, trust_expired, locked;
     uint64_t          last_block;
     int64_t           last_block_unix;
@@ -1024,6 +1055,8 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     uint32_t      held = 0, assigned = 0;
     uint32_t      grace_fails = 0;
     uint64_t      grace = 0;
+    uint32_t      fail_limit = 0;
+    int           rule_new = 0;
     nls_ctx_t    *c = NULL;
 
     memset(&h, 0, sizeof(h));
@@ -1036,6 +1069,8 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     assigned = r->hs.assigned;
     grace = r->hs.grace_until;
     grace_fails = r->hs.grace_fails;
+    fail_limit = r->hs.fail_limit;
+    rule_new = r->hs.rule_new;
     h.polls = r->hs.polls;
     pthread_mutex_unlock(&r->mu);
     if (now - *files_at >= NLCMD_FILES_EVERY_NS && r->dbw != NULL) {
@@ -1055,6 +1090,15 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
              * that is not in set(H) has none */
             grace = 0;
             grace_fails = 0;
+            /* the storage rule at the boundary of set(H): what the context
+             * computed once (chain setting 28; the old rule when no row of
+             * it is in effect or its value is outside 3..72) */
+            fail_limit = 0;
+            rule_new = 0;
+            if (c->sa != NULL) {
+                fail_limit = c->sa->rule_h.fail_limit;
+                rule_new = c->sa->rule_h.paid_in_grace != 0;
+            }
             if (c->sa != NULL && c->sa->have_set_h &&
                 c->sa->set_h.grace_until != NULL)
                 for (size_t i = 0; i < c->sa->set_h.n; i++)
@@ -1064,7 +1108,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
                             grace_fails = nlcmd_grace_fails(
                                 c->sa->set_h.epoch_start,
                                 (uint64_t)DNAC_EPOCH_LENGTH,
-                                c->sa->set_h.fail_streak[i], grace);
+                                c->sa->set_h.fail_streak[i], grace, rule_new);
                         break;
                     }
             free(ks);
@@ -1075,6 +1119,8 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     h.assigned = assigned;
     h.grace_until = grace;
     h.grace_fails = grace_fails;
+    h.fail_limit = fail_limit;
+    h.rule_new = rule_new;
     h.valid = 1;
     pthread_mutex_lock(&r->mu);
     h.polls = r->hs.polls;
@@ -1139,6 +1185,8 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
     s->port_since_unix = r->port_since;
     s->grace_until = h.grace_until;
     s->grace_fails = h.grace_fails;
+    s->fail_limit = h.fail_limit;
+    s->rule_new = h.rule_new;
     if (h.reach.have_addr)
         snprintf(s->address, sizeof(s->address), "%s:%u", h.reach.ip,
                  (unsigned)h.reach.port);
@@ -1198,7 +1246,7 @@ static void run_pump(void *arg)
 {
     nlcmd_run_t  *r = arg;
     nlcmd_state_t s;
-    char          sentence[256];
+    char          sentence[NLCMD_SENTENCE_MAX];
     int64_t       now = r->src.mono_ns(r->src.user);
     int           changed;
 
@@ -1249,6 +1297,8 @@ static void run_pump(void *arg)
               s.closed_since_unix != r->last_written.closed_since_unix ||
               s.grace_until != r->last_written.grace_until ||
               s.grace_fails != r->last_written.grace_fails ||
+              s.fail_limit != r->last_written.fail_limit ||
+              s.rule_new != r->last_written.rule_new ||
               strcmp(s.address, r->last_written.address) != 0 ||
               s.files_held != r->last_written.files_held ||
               s.files_assigned != r->last_written.files_assigned ||
@@ -3644,7 +3694,7 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
         }
     } else {
         nlcmd_state_t s;
-        char          sentence[256];
+        char          sentence[NLCMD_SENTENCE_MAX];
 
         rc = nlcmd_status_read(&cfg, &s);
         if (rc == NLCMD_E_NO_STATUS) {
