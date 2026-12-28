@@ -499,7 +499,7 @@ export const UNSAVED_SUMMARY_TEXT = 'This wallet is not saved on this device: a 
 export function unsavedNoteText(viewOnly) {
   const ends = viewOnly ? 'If you lock it' : 'If you lock it or close this tab';
   return `This wallet is not saved on this device. ${ends}, your messages are deleted here. ` +
-    'If you do that before the other person has read what you wrote today, and then write to them again, they will not receive the earlier message. ' +
+    'If you do that before the other person has read what you wrote today, and then write to them again the same day, they will not receive the earlier message. ' +
     'People who write to you also cannot see that their messages arrived. ' +
     'To avoid this, save the wallet in Device & settings, then lock it and open it again.';
 }
