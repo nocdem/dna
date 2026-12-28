@@ -861,7 +861,7 @@ with the latest block on https://scan.nodusnetwork.io
 
 When the two are close, register the node:
   1. Open https://connect.nodusnetwork.io with the wallet that will own it.
-  2. Go to More -> Nodus -> "Become a storage node" (bond 1,000,000 NODUS)
+  2. Go to More -> Nodus -> "Become a storage node" (bond 100,000 NODUS)
      or "Become a witness" (bond 2,000,000 NODUS or more).
   3. Run the one command it shows on THIS machine, and paste the answer
      back into the page.
