@@ -6,7 +6,7 @@ const turkish = {
   "nav.developers": "Geliştiriciler",
   "hero.eyebrow": "Dijital hayatın için altyapı",
   "hero.title": "Senin dünyan.<br><span>Senin ağın.</span>",
-  "hero.description": "Bugün verileri dağıtık olarak saklıyor; sırada bant genişliği ve hesaplama gücü var.<br>Kuantum bilgisayarlara dayanıklı kriptografiyle geliştirilen bir ağ.",
+  "hero.description": "Bugün verileri dağıtık olarak saklıyor; sırada bant genişliği ve hesaplama gücü var.<br> Kuantum bilgisayarlara dayanıklı kriptografiyle geliştirilen bir ağ.",
   "hero.explore": "Ürünlere göz at",
   "hero.meet": "Neden Nodus?",
   "hero.note": "Ayrı uygulamalar, tek altyapı.",
@@ -98,7 +98,7 @@ const turkish = {
   "docs.walletSource": "Cüzdanın özellikleri ve desteklediği ağlar ↗",
   "docs.networkBody": "Nodus bir kaynak ağıdır; bugünkü temeli depolamadır. Uygulamaların imzalı kayıtları, zincirde görevi olan node’ların oluşturduğu DHT’de (dağıtık kayıt tablosu) tutulur. Node bulma, çevrimiçi bilgisi ve node’lar üzerinden aktarım, uygulamaları bu altyapıya bağlar.",
   "docs.networkOne": "Nodus Node, sunucu yazılımıdır. Uygulamalar C client SDK’sıyla veri saklar, kayıt arar ve veri aktarır.",
-  "docs.networkTwo": "Her kayıt, anahtarına en yakın 8 node’da durur. Kaydın üzerinde en fazla 30 gün sonrasını gösteren imzalı bir bitiş zamanı vardır; sahibi süreyi yenileyebilir. Zincirde kayıtlı bir adı olanlar süresiz kayıt da yayınlayabilir. Medya dosyaları henüz DHT’de saklanmıyor.",
+  "docs.networkTwo": "Her kayıt, anahtarına en yakın 8 node’da durur. Kaydın üzerinde en fazla 30 gün sonrasını gösteren imzalı bir bitiş zamanı vardır; sahibi süreyi yenileyebilir. Kayıtlı bir ismi olanlar süresiz kayıt da yayınlayabilir. Medya dosyaları henüz DHT’de saklanmıyor.",
   "docs.networkThree": "Bağlantı API’sinde, istenirse iki uç arasında şifreli çalışan bir mod vardır. Aradaki node’lar yine de kimin kime bağlandığını görür; bu bir onion routing ağı değildir.",
   "docs.networkSource": "Ağın, node yazılımının ve SDK’nın kaynak kodu ↗",
   "docs.chainTitle": "Nodus Chain ve NODUS",
@@ -108,9 +108,9 @@ const turkish = {
   "docs.sourceTitle": "Sıradakini birlikte yapalım.",
   "docs.sourceBody": "Bütün kod tek depoda: C motoru, Flutter uygulaması, ağ sunucusu ve SDK, zincir client’ı, blok gezgini, web-wallet/ klasöründe tarayıcı cüzdanı (geliştirme önizlemesi: <a href=\"https://wallet.nodusnetwork.io/\" target=\"_blank\" rel=\"noopener noreferrer\">wallet.nodusnetwork.io</a>), website/ klasöründe bu site ve ortak kriptografi kodu. Her bileşenin README dosyası ve yukarıdaki API belgeleri iyi bir başlangıç noktasıdır.",
   "docs.sourceCta": "GitHub’da aç ↗",
-  "identity.category": "ADIN DA KİMLİĞİN DE SENİN",
+  "identity.category": "İSMİN DE KİMLİĞİN DE SENİN",
   "identity.artLabel": "ANAHTARLARINA BAĞLI BİR İSİM",
-  "identity.description": "Kimliğin kendi anahtarlarına dayanır. İnsanları telefon numarası veya e-posta olmadan, adlarıyla bulursun.",
+  "identity.description": "Kimliğin kendi anahtarlarına dayanır. İnsanları telefon numarası veya e-posta olmadan, isimleriyle bulursun.",
   "identity.tag": "Kimlik ve kurtarma",
   "scan.category": "ZİNCİRDE NELER OLUYOR?",
   "scan.artLabel": "TESTNET KAYITLARINA GÖZ AT",
@@ -130,7 +130,7 @@ const turkish = {
   "everyday.networksTitle": "Bütün ağların tek yerde.",
   "everyday.networksBody": "Ethereum, BNB Smart Chain, Solana, TRON ve Cellframe; testnet’te de Nodus’un kendi coin’i NODUS. Testnet’te NODUS’u web cüzdanından ya da Nodus Connect’in web önizlemesinden gönderebilirsin.",
   "everyday.recoveryTitle": "Anahtarların en baştan sende.",
-  "everyday.recoveryBody": "Kimliğini 24 kurtarma kelimesiyle oluştur ya da geri yükle. Bir ad kaydettirdiğinde tanıdıkların seni bu adla bulur.",
+  "everyday.recoveryBody": "Kimliğini 24 kurtarma kelimesiyle oluştur ya da geri yükle. Bir isim kaydettirdiğinde tanıdıkların seni bu isimle bulur.",
   "soon.label": "NODUS CONNECT / ÖNİZLEME",
   "soon.title": "Web’de kullanıma açık (önizleme).",
   "soon.body": "Nodus Connect’in önizlemesi web’de: cüzdanın ve mesajların connect.nodusnetwork.io adresinde, tek uygulamada. Kimliğin varsa aynı 24 kurtarma kelimesiyle açılır. DNA Connect uygulamaları artık dağıtılmıyor.",
@@ -147,7 +147,7 @@ const turkish = {
   "faq.securityLink": "Güvenlik neyi kapsıyor? ↗",
   "closing.body": "Kod yaz, tasarımı güzelleştir, uygulamayı çevir, öğrendiklerini belgele ya da ağın testlerine yardım et. Katkı vermenin tek bir yolu yok.",
   "soon.nav": "Nodus Connect — önizleme",
-  "docs.identityBody": "Kimliğin bir telefon numarasıyla ya da e-posta hesabıyla değil, cihazında üretilen anahtarlarla başlar. Kaydettirdiğin ad, Nodus DHT’sindeki kimlik kayıtlarına bağlanır; tanıdıkların da seni bu adla bulur.",
+  "docs.identityBody": "Kimliğin bir telefon numarasıyla ya da e-posta hesabıyla değil, cihazında üretilen anahtarlarla başlar. Kaydettirdiğin isim, Nodus DHT’sindeki kimlik kayıtlarına bağlanır; tanıdıkların da seni bu isimle bulur.",
   "docs.starterNav": "Başlangıç paketi",
   "docs.starterLabel": "GELİŞTİRİCİ BAŞLANGIÇ PAKETİ / TESTNET ÖNİZLEMESİ",
   "docs.starterTitle": "Hazır bir Node.js projesiyle başla.",
@@ -159,8 +159,8 @@ const turkish = {
   "docs.starterQuickstart": "Hızlı başlangıç rehberini aç",
   "docs.starterChecksum": "SHA-256 dosyası",
   "docs.starterScope": "Bu paket bir testnet önizlemesidir. Akıllı sözleşmeler dışarıdan bir güvenlik denetiminden geçmedi; bu adımlar canlı ağda baştan sona henüz denenmedi. Kaynak kodu ve ayrıntılı anlatım arşivin içinde. Paket npm’de yayınlanmıyor.",
-  "docs.identity.create": "Yeni bir kimlik oluştur ya da 24 kelimelik BIP39 kurtarma kelimelerinle eskisini geri yükle.",
-  "docs.identity.name": "Kendine bir ad kaydettir; profilini, fotoğrafını ve kısa tanıtımını hazırla.",
+  "docs.identity.create": "Yeni bir kimlik oluştur ya da 24 kurtarma kelimenle (BIP39) eskisini geri yükle.",
+  "docs.identity.name": "Kendine bir isim kaydettir; profilini, fotoğrafını ve kısa tanıtımını hazırla.",
   "docs.identity.use": "Kişilerinle, imzalı paylaşımlarında ve cüzdan adresini bulmalarında hep aynı kimliği kullan.",
   "docs.identityRecovery": "Kurtarma kelimeleri anahtarlarını ve onlardan üretilen hesapları geri getirir. Cihazındaki her dosyanın ya da her mesajın geri geleceği anlamına gelmez; saklanan ve eşitlenen verilerin de bir süresi ve sınırı vardır.",
   "docs.identitySource": "Kimlik ve kurtarma kaynak kodu ↗",
@@ -405,7 +405,7 @@ const turkish = {
   "footer.privacy": "Gizlilik",
   "nav.tokenomics": "Token ekonomisi",
   "tok.label": "TOKEN EKONOMİSİ / TESTNET",
-  "tok.title": "Toplam kaç NODUS var, kimde?",
+  "tok.title": "NODUS arzı ve dağılımı.",
   "tok.intro": "Nodus Chain şu anda bir test ağı. Coin’i NODUS’un toplam miktarı 1.000.000.000 olarak zincirin ilk bloğuna yazıldı; sonradan yeni coin basılmıyor. Bu sayfada bu miktarın nasıl paylaştırıldığını ve witness ödüllerinin nasıl ödendiğini anlatıyoruz. Güncel rakamlar için Scan’e bak.",
   "tok.supplyNav": "Sabit miktar",
   "tok.allocationNav": "Dağılım",
@@ -436,7 +436,7 @@ const turkish = {
   "tok.poolsTitle": "Kim ne alıyor?",
   "tok.poolsBody": "On bir pay üç gruba ayrılıyor: zincirin kendi kurallarıyla ödediği ödüller, Nodus Foundation’ın kararıyla dağıtılan programlar ve diğer paylar. Toplamı 500.000.000 + 200.000.000 + 300.000.000 = 1.000.000.000 NODUS. Hiçbir payda zamana yayılmış bir kilit (vesting) yok.",
   "tok.groupProtocolTitle": "Zincirin kendiliğinden ödediği ödüller",
-  "tok.groupProtocolBody": "Toplam 500.000.000 NODUS tutan bu beş havuzun anahtarı yoktur. Kimse elini uzatıp buradan para alamaz; ödemeyi yalnızca zincirin kuralı yapar. Yeni bir kural da ancak witness’ların oylayıp kabul ettiği bir hard fork ile gelir.",
+  "tok.groupProtocolBody": "Toplam 500.000.000 NODUS tutan bu beş havuzun anahtarı yoktur. Hiç kimse buradan kendi eliyle para çıkaramaz; ödemeyi yalnızca zincirin kuralı yapar. Yeni bir kural da ancak witness’ların oylayıp kabul ettiği bir hard fork ile gelir.",
   "tok.lblFrom": "Nereden ödeniyor",
   "tok.lblToday": "Bugün",
   "tok.lblHow": "Nasıl başlıyor",
@@ -601,7 +601,7 @@ const turkish = {
   "team.label": "EKİP",
   "team.title": "Nodus’un arkasında kim var?",
   "team.founderRole": "Kurucu ve Baş Mimar, Nodus Foundation",
-  "team.cfoRole": "Mali İşler Direktörü (CFO), Nodus Foundation",
+  "team.cfoRole": "CFO, Nodus Foundation",
   "legal.label": "YASAL METİNLER",
   "legal.email": "<strong>E-posta:</strong> <a href=\"mailto:legal@nodusnetwork.io\">legal@nodusnetwork.io</a>",
   "legal.website": "<strong>Web sitesi:</strong> <a href=\"https://nodusnetwork.io/\">nodusnetwork.io</a>",
@@ -616,7 +616,7 @@ const turkish = {
   "terms.s2.p1": "Nodus Connect’i kullanmak için en az 13 yaşında olmanız gerekir. Yaşadığınız yerin hukukuna göre reşit değilseniz ebeveyninizin veya yasal vasinizin onayını almalısınız. Uygulamayı kullanmakla bu koşulları karşıladığınızı beyan ve taahhüt edersiniz.",
   "terms.s2.p2": "Bulunduğunuz ülkede veya bölgede yürürlükte olan bütün yasalara uymanız gerekir. Uygulama, yerel yasaların yasakladığı yerlerde kullanılamaz.",
   "terms.s3.title": "3. Hesabınız ve Kurtarma Kelimeleriniz",
-  "terms.s3.p1": "Nodus Connect hiçbir sunucuda kullanıcı hesabı tutmaz. Kimliğiniz, 24 kelimelik BIP39 kurtarma kelimelerinizden türetilen ve cihazınızda oluşturulan kuantum sonrası bir kriptografik anahtar çiftidir.",
+  "terms.s3.p1": "Nodus Connect hiçbir sunucuda kullanıcı hesabı tutmaz. Kimliğiniz, 24 kurtarma kelimenizden (BIP39) türetilen ve cihazınızda oluşturulan kuantum sonrası bir kriptografik anahtar çiftidir.",
   "terms.s3.p2": "<strong>Kurtarma kelimelerinizden yalnızca siz sorumlusunuz.</strong> Cihazınızı kaybederseniz kimliğinize, mesajlarınıza, kişilerinize ve cüzdanlarınıza yeniden erişmenin tek yolu bu kelimelerdir. Bunları hiç kimseyle paylaşmayınız. Sizin yerinize kurtarmamız mümkün değildir; hiçbir destek ekibinin, yardım masasının veya merkezi hizmetin bu kelimelere erişimi yoktur.",
   "terms.s3.li1": "Kurtarma kelimelerinizi kaybetmeniz, kimliğinize ve ona bağlı kripto para bakiyelerinize erişiminizi kalıcı olarak kaybetmeniz demektir.",
   "terms.s3.li2": "Kurtarma kelimelerinizi öğrenen bir üçüncü kişi kimliğinize, mesajlarınıza ve cüzdanlarınıza tam erişim kazanır.",
@@ -893,7 +893,28 @@ const turkish = {
   "evm.start.example": "Depodaki örnek token’la başla: <a href=\"https://github.com/nocdem/dna/tree/main/nodus/tools/evm/examples\" target=\"_blank\" rel=\"noopener noreferrer\">NodusToken.sol</a>. ERC-20’ye benzeyen, küçük bir token’dır; sözleşmeyi yayınlayana 1.000.000 token verir.",
   "evm.callout": "Nodus EVM, blob ve set-code işlemleri dışında Ethereum’un Prague kurallarını uygular. EVM’in içinde 1 NODUS = 10<sup>18</sup> wei’dir.",
   "evm.guideButton": "Akıllı sözleşme rehberini oku ↗",
-  "detail.next.evm": "Nodus Chain"
+  "detail.next.evm": "Nodus Chain",
+  "label.orbitStorage": "Depolama <i></i>",
+  "label.orbitBandwidth": "<i></i> Bant genişliği",
+  "label.orbitCompute": "Hesaplama <i></i>",
+  "label.resources": "DEPOLAMA / BANT GENİŞLİĞİ / HESAPLAMA",
+  "label.storage": "Depolama",
+  "label.bandwidth": "Bant genişliği",
+  "label.compute": "Hesaplama",
+  "label.build": "03 / GELİŞTİR",
+  "label.extension": "04 / EKLENTİ",
+  "label.swap": "05 / TAKAS",
+  "tok.v200000000": "200.000.000",
+  "tok.v20pct": "%20",
+  "tok.v100000000": "100.000.000",
+  "tok.v10pct": "%10",
+  "tok.v50000000": "50.000.000",
+  "tok.v5pct": "%5",
+  "tok.v150000000": "150.000.000",
+  "tok.v15pct": "%15",
+  "tok.v1000000000": "1.000.000.000",
+  "tok.v100pct": "%100",
+  "tok.v1000000": "1.000.000",
 };
 
 const sitePages = new Set(["/","/index.html","/ecosystem.html","/network.html","/manifesto.html","/roadmap.html","/docs.html","/connect.html","/connect-soon.html","/wallet.html","/identity.html","/chain.html","/evm.html","/scan.html","/terms.html","/privacy.html","/tokenomics.html","/airdrop.html"]);
@@ -977,6 +998,11 @@ function setLanguage(next) {
   if(filters)filters.setAttribute('aria-label',language==='tr'?'Yol haritasını filtrele':'Filter roadmap');
   const sidebar=document.querySelector('.docs-sidebar');
   if(sidebar)sidebar.setAttribute('aria-label',language==='tr'?'Bu sayfada':'On this page');
+  const regionLabels={'NODUS allocation':'NODUS dağılımı','Roles':'Roller','Explore more':'Diğer sayfalar'};
+  document.querySelectorAll('.table-scroll[aria-label],.page-next[aria-label]').forEach(region=>{
+    region.dataset.labelEn??=region.getAttribute('aria-label');
+    region.setAttribute('aria-label',language==='tr'?(regionLabels[region.dataset.labelEn]??region.dataset.labelEn):region.dataset.labelEn);
+  });
   const art=document.querySelector('.hero-art');
   if(art)art.setAttribute('aria-label',language==='tr'?'Soyut, örgü biçiminde bir ağ heykeli':'An abstract woven network sculpture');
   const scroll=document.querySelector('.hero-bottom>a');

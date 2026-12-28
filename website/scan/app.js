@@ -85,7 +85,7 @@
   const position = item => typeof item.position === 'string' ? item.position : '—';
   // A block with no items is a heartbeat: the chain commits one while idle
   // (create_empty_blocks_interval) — shown as such instead of "0" (operator 2026-10-01).
-  const itemCount = n => Number(n) === 0 ? el('span', 'Heartbeat', 'badge') : n;
+  const itemCount = n => Number(n) === 0 ? el('span', t('Heartbeat', 'Boş blok'), 'badge') : n;
   // The index API does not percent-decode: a height, a hex id or a "height:index" position is
   // sent as it is (all of [0-9a-f:], legal in a path and a query); anything else is encoded.
   const apiValue = value => /^[0-9a-f:]+$/.test(String(value)) ? String(value) : encodeURIComponent(value);
