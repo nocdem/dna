@@ -1312,13 +1312,23 @@ void nodus_server_udp_message(const uint8_t *payload, size_t len,
          * unauthenticated, and its source address can be forged. At most
          * NODUS_UDP_LIMIT_PER_SEC answers per source address and second;
          * the rest are dropped silently. The limiter's clock is node-local
-         * (monotonic seconds) and reaches nothing but this decision. */
-        if (!nodus_udp_limit_allow(&srv->udp_limit, from_ip,
+         * (monotonic seconds) and reaches nothing but this decision.
+         * A configured peer's address and port are answered without the
+         * limit: forged pings under them could otherwise use it up, the real
+         * peer would get no pong and take this node for dead. Only for a ping
+         * at least as long as its answer, as every node's is (same layout,
+         * same number): a forger then gains nothing over sending to that peer
+         * itself. A shorter one (no id) stays under the limit. */
+        size_t rlen = 0;
+        if (nodus_t1_pong(msg.txn_id, &srv->identity.node_id,
+                          resp_buf, sizeof(resp_buf), &rlen) != 0)
+            return;
+        bool peer_ping = len >= rlen &&
+            nodus_cluster_is_peer_addr(&srv->cluster, from_ip, from_port);
+        if (!peer_ping &&
+            !nodus_udp_limit_allow(&srv->udp_limit, from_ip,
                                    nodus_time_mono_ms() / 1000))
             return;
-        size_t rlen = 0;
-        nodus_t1_pong(msg.txn_id, &srv->identity.node_id,
-                       resp_buf, sizeof(resp_buf), &rlen);
         nodus_udp_send(&srv->udp, resp_buf, rlen, from_ip, from_port);
 
     } else if (strcmp(msg.method, "pong") == 0) {

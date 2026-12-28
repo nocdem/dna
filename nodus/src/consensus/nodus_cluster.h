@@ -96,6 +96,13 @@ void nodus_cluster_seed_placeholder_id(const char *ip, uint16_t udp_port,
 void nodus_cluster_tick(nodus_cluster_t *cluster);
 
 /**
+ * True if `ip` and `udp_port` are exactly those of a configured peer. This is
+ * no proof of the sender: a UDP source address can be forged.
+ */
+bool nodus_cluster_is_peer_addr(const nodus_cluster_t *cluster,
+                                const char *ip, uint16_t udp_port);
+
+/**
  * Called when a PONG is received.
  *
  * The pong counts only if it comes from a peer's configured address and UDP

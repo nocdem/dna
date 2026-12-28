@@ -920,8 +920,11 @@ typedef enum {
    source IPv4 address: 64 per second, from a fixed table of 1024 counters addressed by a
    keyed hash of the address text (`nodus_udp_limit.c`; the key is random per process, so
    addresses cannot be chosen to share a counter; addresses that happen to share one share
-   its limit). Over the limit a ping is dropped silently. The limiter's clock (monotonic
-   seconds) and key are node-local; nothing here reaches consensus.
+   its limit). Over the limit a ping is dropped silently. A ping under the address
+   and port of a configured peer is answered without this limit if it is at least as long as
+   its answer, as every node's ping is: forged pings could otherwise use the limit up, and
+   the real peer, left without a pong, would take this node for dead. The
+   limiter's clock (monotonic seconds) and key are node-local; nothing here reaches consensus.
 4. On each tick, peer health is evaluated:
    - `< 30s` since last seen → **ALIVE**
    - `30-60s` since last seen → **SUSPECT**
@@ -1291,7 +1294,8 @@ Server configuration via JSON file (default: `/etc/nodus.conf`):
 
 **Ports:**
 - **UDP 4000** — cluster heartbeat, `ping` / `pong` only (Tier 1); ping answers limited to
-  64 per second per source address, a pong counts only with the number of our own ping
+  64 per second per source address (a full-length ping from a configured peer's address and port excepted),
+  a pong counts only with the number of our own ping
   (section 8)
 - **TCP 4001** — Client DHT operations (`dput`, `dget`) + auth (Tier 2)
 - **TCP 4002** — Inter-node DHT messages and cluster traffic (encrypted session)
@@ -3477,7 +3481,7 @@ refuse, nothing changed. The layout's units are stopped, binaries installed atom
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 4000 | UDP | Cluster heartbeat (ping/pong only; other UDP messages are dropped). Ping answers: 64 per second per source address; a pong counts only with the number of our own ping |
+| 4000 | UDP | Cluster heartbeat (ping/pong only; other UDP messages are dropped). Ping answers: 64 per second per source address, a full-length ping from a configured peer's address and port excepted; a pong counts only with the number of our own ping |
 | 4001 | TCP | Client connections (T2: `dput`, `dget`, chain methods) + circuit relay |
 | 4002 | TCP | Inter-node: DHT messages (`kfn`, `kst`, `kgt`, `kof`), heartbeat, circuit forwarding |
 | 4003 | TCP | Legacy channel service; listener compiled out by `NODUS_CHANNELS_DISABLED` in the repository CMake target |

@@ -2,9 +2,10 @@
  * Nodus — UDP answer limiter (port 4000)
  *
  * Bounds how many pings one source IPv4 address gets answered per second, so
- * the node cannot be used as a reflector at an address that sends it forged
- * pings. Fixed memory: NODUS_UDP_LIMIT_SLOTS counters, addressed by a keyed
- * hash of the address text. The key is drawn once per process (random), so a
+ * the node cannot be used as a reflector at an address under which it is sent
+ * forged pings. The caller answers the full-length pings of its configured peers
+ * without asking here (nodus_server_udp_message). Fixed memory:
+ * NODUS_UDP_LIMIT_SLOTS counters, addressed by a keyed hash of the address text. The key is drawn once per process (random), so a
  * sender cannot choose addresses that share one counter with a victim.
  * Addresses that happen to share a counter share its limit. Nothing grows with
  * the number of senders and there is no list walk; the hash of one packet uses

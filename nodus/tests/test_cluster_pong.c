@@ -22,7 +22,11 @@
  *      the second addresses are searched for by slot index, so no run depends
  *      on a random key. Through the handler: 1000 pings from one address get at
  *      least 64 and at most 64 answers for every second the loop touched, and a
- *      ping from another address is still answered.
+ *      ping from another address is still answered. A configured peer's
+ *      address and port are outside the limit: 1000 pings under them are all
+ *      answered (its address can be forged, and a used-up limit would make the
+ *      real peer look dead). Another port of the same address is limited, and
+ *      so is a ping without an id, which is shorter than its answer.
  *   3. The leader (lowest id among the alive and self) follows a peer whose id
  *      changes while it is alive.
  *
@@ -428,6 +432,58 @@ out:
     close(b.fd);
 }
 
+static void test_forged_pings_cannot_silence_a_peer(void) {
+    TEST("handler: a configured peer is answered however many pings bear its address");
+    peer_sock_t ps, other;
+    CHECK(peer_open(&ps, PEER_IP) == 0, "peer socket");
+    CHECK(peer_open(&other, PEER_IP) == 0, "second socket on the peer's address");
+    nodus_server_t *srv = make_server();
+    CHECK(srv != NULL, "server");
+    add_peer(srv, &ps);
+
+    nodus_key_t caller = id_of(0x66);
+    enum { PINGS = 1000 };
+    /* {"q": "ping"}: decodes as a ping, far shorter than the pong. */
+    static const uint8_t SHORT_PING[] = {0xA1, 0x61, 'q', 0x64, 'p', 'i', 'n', 'g'};
+    int peer_got = 0, other_got = 0, short_got = 0;
+    uint64_t s0 = nodus_time_mono_ms() / 1000;
+    for (int i = 0; i < PINGS; i++) {
+        feed(srv, false, (uint32_t)(i + 1), &caller, PEER_IP, other.port);
+        other_got += peer_drain_count(&other);
+        feed(srv, false, (uint32_t)(i + 1), &caller, PEER_IP, ps.port);
+        peer_got += peer_drain_count(&ps);
+    }
+    /* A loop of its own with its own bound. Its first second may be the last one
+     * above, whose counter is then used up already: fewer answers, never more. */
+    uint64_t s1 = nodus_time_mono_ms() / 1000;
+    for (int i = 0; i < PINGS; i++) {
+        nodus_server_udp_message(SHORT_PING, sizeof(SHORT_PING), PEER_IP, ps.port, srv);
+        short_got += peer_drain_count(&ps);
+    }
+    uint64_t short_most = (nodus_time_mono_ms() / 1000 - s1 + 1) * NODUS_UDP_LIMIT_PER_SEC;
+    uint64_t seconds = s1 - s0 + 1;
+    uint64_t most = seconds * NODUS_UDP_LIMIT_PER_SEC;
+    if (most >= PINGS || short_most >= PINGS) { FAIL("the loop was too slow to show a limit"); goto out; }
+    if ((uint64_t)short_got > short_most) { FAIL("short pings under the peer's address are not limited"); goto out; }
+    if (peer_got != PINGS) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "the peer got %d of %d answers", peer_got, PINGS);
+        FAIL(msg);
+        goto out;
+    }
+    if (other_got < NODUS_UDP_LIMIT_PER_SEC || (uint64_t)other_got > most) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "another port: %d answers in %llu second(s)", other_got, (unsigned long long)seconds);
+        FAIL(msg);
+        goto out;
+    }
+    PASS();
+out:
+    free_server(srv);
+    close(ps.fd);
+    close(other.fd);
+}
+
 static void test_leader_follows_a_changed_id(void) {
     TEST("leader: an alive peer's changed id elects again");
     peer_sock_t ps;
@@ -461,6 +517,7 @@ int main(void) {
     test_limiter_shared_counter();
     test_limiter_zero_key();
     test_handler_limits_ping_answers();
+    test_forged_pings_cannot_silence_a_peer();
 
     printf("\n  %d passed, %d failed\n\n", passed, failed);
     return failed == 0 ? 0 : 1;

@@ -209,6 +209,17 @@ void nodus_cluster_tick(nodus_cluster_t *cluster) {
         elect_leader(cluster);
 }
 
+bool nodus_cluster_is_peer_addr(const nodus_cluster_t *cluster,
+                                const char *ip, uint16_t udp_port) {
+    if (!cluster || !ip) return false;
+    for (int i = 0; i < cluster->peer_count; i++) {
+        if (cluster->peers[i].udp_port == udp_port &&
+            strcmp(cluster->peers[i].ip, ip) == 0)
+            return true;
+    }
+    return false;
+}
+
 void nodus_cluster_on_pong(nodus_cluster_t *cluster,
                              const nodus_key_t *real_node_id,
                              const char *from_ip, uint16_t from_port,
