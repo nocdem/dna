@@ -461,7 +461,7 @@ const turkish = {
   "tok.streamWitnessHow": "Zaten çalışıyor; ilk bloktan beri zincirin kurallarında var.",
   "tok.streamStorageTitle": "Depolama ödülü",
   "tok.streamStorageFrom": "Depolama havuzu: 100.000.000 (%10). Bir epoch’ta havuzun en fazla 1/65.536’sı ödenir.",
-  "tok.streamStorageToday": "Testnet’te 176.100. bloktan beri ödeniyor. 1.000.000 NODUS teminat yatırıp depolama node’u olarak kaydolanlar, blok arşivinin kendilerine düşen parçalarını sakladıkları için kazanır; ödül, sakladıkları blok sayısıyla orantılıdır. Parçaların gerçekten durup durmadığını witness’lar her epoch kontrol eder. Witness olmak bu ödülü kazandırmaz, ama aynı makine hem witness hem depolama node’u olabilir.",
+  "tok.streamStorageToday": "Testnet’te 176.100. bloktan beri ödeniyor. 100.000 NODUS teminat yatırıp depolama node’u olarak kaydolanlar, blok arşivinin kendilerine düşen parçalarını sakladıkları için kazanır; ödül, sakladıkları blok sayısıyla orantılıdır. Parçaların gerçekten durup durmadığını witness’lar her epoch kontrol eder. Witness olmak bu ödülü kazandırmaz, ama aynı makine hem witness hem depolama node’u olabilir.",
   "tok.streamStorageHow": "HF-6 ile başladı. Katılmak için bir node çalıştırıp kaydettir: <a href=\"https://wiki.nodusnetwork.io/network.html#node\">Node çalıştırma rehberi</a>.",
   "tok.streamComputeTitle": "Hesaplama ödülü",
   "tok.streamComputeFrom": "Hesaplama havuzu: 100.000.000 (%10).",
@@ -516,7 +516,7 @@ const turkish = {
   "tok.earnBody": "Bugün testnet’te NODUS kazanmanın üç yolu var: witness çalıştırmak, bir witness’a NODUS delege etmek ya da depolama node’u çalıştırmak. İlk ikisi ödül yedeğinden, üçüncüsü depolama havuzundan ödenir. Aşağıda her biri için neyin gerektiğini, ödülün nasıl hesaplandığını ve ne zaman ödendiğini bulacaksın. Planlandığı özellikle belirtilmeyen her şey bugün zincirde geçerli olan kuraldır.",
   "tok.earnValidator": "<strong>Witness çalıştır.</strong> Kendi NODUS’unu teminat olarak yatırır, blokları imzalayan bir node çalıştırırsın. Her epoch ödülünden stake’in kadar pay, sana delege edenlerin payından da komisyon alırsın.",
   "tok.earnDelegate": "<strong>Delege et.</strong> NODUS’unu başkasının çalıştırdığı bir witness’a bağlarsın. O witness’ın ödülünden, komisyonu düşüldükten sonra payını alırsın. Node çalıştırman gerekmez.",
-  "tok.earnStorage": "<strong>Depolama node’u çalıştır.</strong> 1.000.000 NODUS teminat yatırır, blok arşivinin sana düşen parçalarını saklarsın. Sakladığın blok sayısı kadar depolama havuzundan kazanırsın. Ayrıntısı <a href=\"#roles\">Roller</a> bölümünde.",
+  "tok.earnStorage": "<strong>Depolama node’u çalıştır.</strong> 100.000 NODUS teminat yatırır, blok arşivinin sana düşen parçalarını saklarsın. Sakladığın blok sayısı kadar depolama havuzundan kazanırsın. Ayrıntısı <a href=\"#roles\">Roller</a> bölümünde.",
   "tok.earnLive": "Yedekte ne kaldığı ve diğer canlı rakamlar Scan’de; aşağıdaki <a href=\"#live\">Güncel rakamlar</a> bölümüne bak.",
   "tok.epochsTitle": "Epoch ve ödeme günü.",
   "tok.epochsBody": "Ödül epoch epoch hesaplanır, ödeme gününde yatırılır.",
@@ -923,7 +923,7 @@ const turkish = {
   "tok.v15pct": "%15",
   "tok.v1000000000": "1.000.000.000",
   "tok.v100pct": "%100",
-  "tok.v1000000": "1.000.000",
+  "tok.v100000": "100.000",
 };
 
 const sitePages = new Set(["/","/index.html","/ecosystem.html","/network.html","/manifesto.html","/roadmap.html","/docs.html","/connect.html","/connect-soon.html","/wallet.html","/identity.html","/chain.html","/evm.html","/scan.html","/terms.html","/privacy.html","/tokenomics.html","/airdrop.html"]);

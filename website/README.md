@@ -1067,3 +1067,7 @@ new section on the storage node for home computers, marked "being prepared" (not
 DHT (23 December), state proofs (25 December), the home storage node ("now"). Corrected: the security texts spoke of UDP
 discovery traffic; since the new DHT, UDP carries only the nodes' ping and pong (`nodus/src/server/nodus_server.c`,
 `handle_udp_message`; `nodus/docs/DHT.md` section 1). Not published: the site deploy needs the operator's word.
+Corrected as well: the storage node's bond. The site, the Wiki and Scan said 1,000,000 NODUS; the bond in force is 100,000 NODUS
+since block 308573 (chain setting 21, voted in block 307845; `docs/plans/decisions/2026-10-22-storage-bond-100k.md`), read again
+on 2026-12-29 from `/api/governance` and from a live node's `chain_config_history`. The programs read the bond from the chain and
+were right.

@@ -2478,7 +2478,8 @@ registry row's owner, whoever signs. UNSTAKE (`validator_id ‖ owner_fp`, 128 B
   own lifetime (tip + 90), e.g. tip + 150. Inside its window the same owner may use one consent again
   (deliberate, design §11.3); at the shipped epoch length every re-registration is more than 720 blocks
   after the exit, so it always needs a fresh consent.
-- **The owner pays.** The bond — **exactly** 10^14 raw = 1 000 000 NODUS today (the chain refuses any
+- **The owner pays.** The bond — **exactly** the value of chain setting 21 in force: 10^13 raw = 100 000
+  NODUS on the testnet since block 308573 (compiled default, without a row: 1 000 000; the chain refuses any
   other amount) — and the fee (≈ 0.48 NODUS at the current gas price) come from coins the `--keys`
   identity owns. The storage reward accrues to the owner and pays out on paydays; after an exit the bond
   comes back to the owner. There is no separate payee.
