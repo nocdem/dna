@@ -54,7 +54,8 @@ import {
   shortId, inspectUntrusted,
   updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
   contactLine, roundDoneLine,
-  acceptedSalt, responseAnswers, oldFormatShown, OLD_FORMAT_REQUESTS_TEXT, OLD_FORMAT_OWN_TEXT
+  acceptedSalt, responseAnswers, oldFormatShown, OLD_FORMAT_REQUESTS_TEXT, OLD_FORMAT_OWN_TEXT,
+  UNSAVED_SUMMARY_TEXT, unsavedNoteText
 } from './text.js';
 import { el, untrusted, untrustedLinked, button, website, fillAvatar } from './dom.js';
 import {
@@ -439,7 +440,7 @@ async function openLocal(gen) {
 
   if (ui) {
     ui.ownId.textContent = ownFp;
-    ui.memoryNote.hidden = store.persistent;
+    showUnsavedNote(!store.persistent, false);
     ui.erase.hidden = !store.persistent;
   }
   fillProfile();
@@ -1474,6 +1475,12 @@ async function finishContactCheck({ contact, id, salt, days, publishedBefore, re
   return complete;
 }
 
+// The unsaved-wallet note of the conversation and of the profile page.
+function showUnsavedNote(shown, viewOnly) {
+  ui.memoryNote.textContent = ui.unsavedText.textContent = unsavedNoteText(viewOnly);
+  ui.memoryNote.hidden = ui.unsavedNote.hidden = !shown;
+}
+
 // A module call that needs a contact's verified keys (W-10, 0.1.100): the
 // module keeps at most 64 (connect/nc_wasm.c NC_PEERS_MAX) and overwrites the
 // oldest when full, while `profiles` here still has the contact, so
@@ -1967,7 +1974,11 @@ function mountMessages(root, options = {}) {
   u.sendForm = el('form', { className: 'composer' }, u.replyBar, el('div', { className: 'composer-row' }, u.composer, u.sendButton), el('div', { className: 'composer-foot' }, el('small', { className: 'composer-hint', text: 'Enter to send · Shift+Enter for a new line' }), u.counter), u.offlineNote, u.sendStatus);
   u.sendForm.id = 'nc-send-form';
   u.notReady = el('p', { className: 'hint composer-closed', text: 'Messaging with this contact is not ready yet. It is checked again automatically.' });
-  u.conversationView = el('div', { className: 'messenger-view messenger-conversation' }, u.convHead, u.convNote, u.convDiag, u.messageWrap, u.sendForm, u.notReady);
+  // Shown where the message is written, and in full on the profile page.
+  u.unsavedText = el('p', { className: 'conversation-unsaved-text' });
+  u.unsavedNote = el('details', { className: 'hint conversation-unsaved' }, el('summary', { text: UNSAVED_SUMMARY_TEXT }), u.unsavedText);
+  u.unsavedNote.hidden = true;
+  u.conversationView = el('div', { className: 'messenger-view messenger-conversation' }, u.convHead, u.convNote, u.convDiag, u.messageWrap, u.unsavedNote, u.sendForm, u.notReady);
   u.pane = el('div', { className: 'messenger-pane' }, u.emptyView, u.conversationView, groupsView.view);
 
   // Add contact (add_contact_dialog.dart): a modal dialog.
@@ -2043,7 +2054,7 @@ function mountMessages(root, options = {}) {
     ...field('nc-bio', 'About you', u.bio), ...field('nc-location', 'Location', u.location),
     ...field('nc-website', 'Website (https:// only)', u.website), profileSubmit, u.profileStatus);
   u.profileForm.id = 'nc-profile-form';
-  u.memoryNote = el('p', { className: 'notice', text: 'This wallet is not saved on this device: messages are not kept after you lock, and senders are not told their messages arrived. Save the wallet in Device & settings, then lock and open it again to keep messages.' });
+  u.memoryNote = el('p', { className: 'notice' });
   u.memoryNote.hidden = true;
   u.erase = button('Delete message history on this device', () => void erase(), 'secondary small messenger-erase');
   u.erase.hidden = true;
@@ -3589,7 +3600,7 @@ function applySnapshot(value) {
   };
   if (ui) {
     ui.ownId.textContent = ownFp || '';
-    ui.memoryNote.hidden = remotePersistent; ui.erase.hidden = !remotePersistent;
+    showUnsavedNote(!remotePersistent, true); ui.erase.hidden = !remotePersistent;
     ui.stateTitle.textContent = stateTitle || 'Messages'; ui.stateText.textContent = stateText || '';
     ui.retry.hidden = !retryLocal;
     ui.stateView.dataset.kind = phase;

@@ -282,6 +282,9 @@
 .composer-counter { font-variant-numeric: tabular-nums; }
 .composer-status { margin: 6px 8px 0; }
 .composer-status:empty { display: none; }
+.conversation-unsaved { flex-shrink: 0; margin: 0; padding: 8px 16px; border-top: 1px solid #d5f99814; }
+.conversation-unsaved summary { cursor: pointer; }
+.conversation-unsaved-text { margin: 6px 0 0; overflow-wrap: anywhere; }
 .composer-closed { flex-shrink: 0; margin: 0; padding: 14px 16px; border-top: 1px solid #d5f99814; }
 
 /* Screens opened on their own: Contacts (with Requests) and Your ID & profile. */

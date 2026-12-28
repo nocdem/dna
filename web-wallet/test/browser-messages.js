@@ -322,10 +322,23 @@ try {
     return t.getBoundingClientRect().height > lineHeight * 1.5;
   }).map(t => t.textContent));
   assert.deepEqual(squeezed, [], 'a short message wraps inside its own bubble');
+  const shots = process.env.SCREENSHOT_DIR || '';
+  // The unsaved-wallet note (BUGS W-14, operator 2026-12-29): this session has
+  // no vault id, so the conversation shows it above the composer, closed; open
+  // it names the loss, stays inside the 360 px page and leaves the composer in
+  // view. Could pass falsely for a saved wallet, which this harness never is.
+  const unsaved = page.locator('.conversation-unsaved');
+  assert.equal(await unsaved.isVisible(), true, 'an unsaved wallet is told in the conversation');
+  assert.equal(await page.locator('.conversation-unsaved-text').isVisible(), false, 'the long text is closed at first');
+  await unsaved.locator('summary').click();
+  assert.match(await page.locator('.conversation-unsaved-text').innerText(), /will not receive the earlier message/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'the note does not widen the page');
+  assert.equal(await page.locator('#nc-send-text').evaluate(n => n.getBoundingClientRect().bottom <= innerHeight), true, 'the composer stays in view');
+  if (shots) await page.screenshot({ path: `${shots}/messages-unsaved-360.png` });
+  await unsaved.locator('summary').click();
   await page.setViewportSize({ width: 1280, height: 900 });
   assert.ok((await page.locator('.message-gone .message-text').allTextContents()).includes('This message was deleted by the sender.'));
   assert.equal(await page.locator('.reaction-chip').first().textContent(), '❤️');
-  const shots = process.env.SCREENSHOT_DIR || '';
   if (shots) await page.screenshot({ path: `${shots}/messages-conversation.png` });
 
   // Right click: the menu; no "for everyone" on a received message; Esc closes.

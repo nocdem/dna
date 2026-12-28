@@ -489,6 +489,21 @@ export function ackAllowed({ persistent, complete, lost }) {
   return persistent === true && complete === true && !lost;
 }
 
+// What an unsaved wallet is told about its messages (operator 2026-12-29,
+// BUGS W-14): its messages live in memory only, and today's outbox value is
+// replaced by the next send (pendingOutbox below), so a message the contact
+// has not read yet is gone when the wallet was locked in between. `viewOnly`:
+// the wallet is held outside this window (the extension), so closing the
+// window loses nothing.
+export const UNSAVED_SUMMARY_TEXT = 'This wallet is not saved on this device: a message can be lost.';
+export function unsavedNoteText(viewOnly) {
+  const ends = viewOnly ? 'If you lock it' : 'If you lock it or close this tab';
+  return `This wallet is not saved on this device. ${ends}, your messages are deleted here. ` +
+    'If you do that before the other person has read what you wrote today, and then write to them again, they will not receive the earlier message. ' +
+    'People who write to you also cannot see that their messages arrived. ' +
+    'To avoid this, save the wallet in Device & settings, then lock it and open it again.';
+}
+
 // The WHOLE pending set of own messages to one contact (the blob replaces
 // today's previous one, core.outboxPublish): outgoing, not yet delivered
 // (isDelivered above) or delivered less than DELIVERED_GRACE_SECONDS ago,

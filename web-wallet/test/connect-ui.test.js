@@ -23,7 +23,7 @@ import {
 import {
   parseContactId, parseContactInput, requestRefusal, shortId, inspectUntrusted, httpsLink, linkSegments, profilePatch, profileStatusText, senderClockLabel, shownAt,
   recentDays, isDelivered, pendingOutbox, OUTBOX_MAX, compareLocal, receivedKey,
-  publishedSeqs, markPublished, markDelivered, ackToSend, ackAllowed, messageStatus,
+  publishedSeqs, markPublished, markDelivered, ackToSend, ackAllowed, messageStatus, unsavedNoteText,
   hasUndelivered, DELIVERED_GRACE_SECONDS, avatarSource, AVATAR_MAX_B64, avatarPatch, AVATAR_UPLOAD_MAX_B64,
   needFullSync, fullDays, SMART_SYNC_FULL_SECONDS, contactNeedsFullSync, contactDays, checkOrder, profileFresh, PROFILE_CACHE_SECONDS,
   CHECK_STAGES, updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
@@ -457,6 +457,21 @@ test('the status shown for an own message follows its flags', () => {
   assert.equal(messageStatus({}), 'waiting to send');
   assert.equal(messageStatus({ published: true }), 'sent');
   assert.equal(messageStatus({ published: true, delivered: true }), 'delivered');
+});
+
+// Proves the wording rule of the unsaved-wallet note: it names the loss and
+// the way out, and speaks of closing the tab only where closing it ends the
+// wallet. Could pass falsely if the page showed another text (the browser
+// check of the conversation screen covers that).
+test('unsaved wallet: the note says when a message is lost and how to avoid it', () => {
+  const page = unsavedNoteText(false), view = unsavedNoteText(true);
+  for (const text of [page, view]) {
+    assert.match(text, /not saved on this device/);
+    assert.match(text, /will not receive the earlier message/);
+    assert.match(text, /save the wallet in Device & settings/);
+  }
+  assert.match(page, /lock it or close this tab/);
+  assert.doesNotMatch(view, /close this tab/);
 });
 
 test('an ACK is published only from a saved store, with every message verified and every day bucket read (W-11)', () => {
