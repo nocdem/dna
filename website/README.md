@@ -1060,3 +1060,10 @@ and HF-11; all three are in force (parameters 24, 26 and 27 in `/api/governance`
 samples and numbers compared by script; every page opened in both languages at 1440 and 390 pixels. Publishing it
 also publishes the `install-node.sh` of 2026-12-25, because the Wiki prints that file's SHA-256. Not published:
 the site deploy needs the operator's word.
+
+**2026-12-29 — the last changes described, in English and Turkish.** Wiki "Contacts & groups": only the recipient can read
+a contact request (0.1.185). Wiki "The Nodus network": the witnesses' own connection attempt to port 4004 (0.27.3), and a
+new section on the storage node for home computers, marked "being prepared" (not published, no download). Roadmap: the new
+DHT (23 December), state proofs (25 December), the home storage node ("now"). Corrected: the security texts spoke of UDP
+discovery traffic; since the new DHT, UDP carries only the nodes' ping and pong (`nodus/src/server/nodus_server.c`,
+`handle_udp_message`; `nodus/docs/DHT.md` section 1). Not published: the site deploy needs the operator's word.
