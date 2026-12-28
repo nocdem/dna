@@ -328,20 +328,23 @@ meant for it, belongs to this chain and names the list of this epoch with the ri
 question alone an in-time answer of that kind from the node's registered key gives the bit 1; the
 answer "here are the samples" never does. For a files question it is the other way round: only valid
 samples give the bit 1, so a node that holds files and answers "nothing to answer for" gets bit 0.
-The bit goes through the same closed-port condition as every other bit, so a node whose port is
-closed is not seen. A node whose counter in the frozen set of an epoch was still below L is not asked
-in that epoch: its bit is 0 and its counter goes on toward L + 11.
+The bit goes through the same payment condition as every other bit: until the payment release
+([runbook §2.6 item 7](DEPLOY_RUNBOOK.md); `NODUS_STPAY_REQUIRED` is 0 in this tree) the answer alone
+decides, so a node with a closed port that reaches the validators from its own side is still seen;
+from that release on a node whose port is closed is not seen. A node whose counter in the frozen set
+of an epoch was still below L is not asked in that epoch: its bit is 0 and its counter goes on
+toward L + 11.
 
-**When files move and when they come back, for a port that closes at the start of epoch 0.** The
-files move at epoch L + 1 (counted from the start of epoch 0). From then on the node has no files and
-no pay. If the port is open again by epoch L + 11, the node is placed again at epoch L + 13: it was
-**12 epochs without files**. If the port is opened later, the node stays without files until the
+**When files move and when they come back, for a computer that is switched off (from the payment
+release on also: a port that closes) at the start of epoch 0.** The files move at epoch L + 1 (counted from the start of epoch 0). From then on the node has no files and
+no pay. If the computer is back (the port open) by epoch L + 11, the node is placed again at epoch L + 13: it was
+**12 epochs without files**. If it is back later, the node stays without files until the
 first epoch in which it was seen has been settled, which is two epochs after that epoch started:
 **longer than 12 epochs, and gone at L + 1 either way.** One case is shorter: a node is still asked
 for its old files in the epoch in which they moved. If it is back and answers correctly for them in
 that epoch (L + 1) or in the one before (L), its counter goes to 0 when that epoch is settled and it
-is placed again at epoch L + 3 or L + 2: one or two epochs without files. After it is placed again it takes over
-older files and gets grace, in which it is paid when its answers are correct. Example, as
+is placed again at epoch L + 3 or L + 2: one or two epochs without files. After it is placed again it
+takes over older files and gets grace, in which it is paid when its answers are correct. Example, as
 arithmetic and not as a statement about the chain: with L = 24 the files move 25 epochs after the
 first failed epoch started and the node is without files for 12 epochs; at about 56 minutes an
 epoch (4.7 s a block) that is about 23 hours and about 11 hours, and on a quiet chain
