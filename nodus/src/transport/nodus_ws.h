@@ -42,14 +42,18 @@ extern "C" {
 #define NODUS_WS_HS_MAX              8192
 
 /** Upgrade requests still in progress per transport. A slow Upgrade holds a
- *  pool slot; this caps how many the proxy can hold at once. */
+ *  pool slot; this caps how many the proxy can hold at once. A newcomer over
+ *  this limit is refused and closes nobody, even on a full pool. */
 #define NODUS_WS_MAX_HANDSHAKING     64
 
 /** WebSocket connections per transport, Upgrades in progress and open ones
  *  together. The WS entry shares the NODUS_TCP_MAX_CONNS (1024) pool with the
- *  plain 4001 listener; this cap keeps at least 1024 - 256 = 768 slots for
- *  the plain clients (decision 2026-09-25-web-wallet-nodus-send-transport,
- *  operator 2026-09-28 "havuz modeli"). Enforced in handle_accept_ws. */
+ *  plain 4001 listener; the plain connections of a transport that has a WS
+ *  listener are in turn limited to 1024 - 256 = 768 slots (decision
+ *  2026-09-25-web-wallet-nodus-send-transport, operator 2026-09-28 "havuz
+ *  modeli"). Enforced in handle_accept_ws and handle_accept. On the client
+ *  port (nodus_tcp_t.evict_when_full) a full share does not refuse the
+ *  newcomer: one open connection of the same class is closed instead. */
 #define NODUS_WS_MAX_CONNS           256
 
 /** Seconds from accept (conn->connected_at) within which the Upgrade must

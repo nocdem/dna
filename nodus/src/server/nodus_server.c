@@ -413,8 +413,11 @@ static void handle_t2_circ_open(nodus_server_t *srv, nodus_session_t *sess,
          * ALIVE (find_cluster_peer_by_idx); its node_id is trusted
          * discovery, the same class as the republish pin: it comes from an
          * unsigned UDP pong (nodus_cluster_on_pong writes it), not from a
-         * proof. The pin binds the channel to that id; it does not prove
-         * the id belongs to the member. */
+         * signature. That pong is accepted only from the member's own
+         * address and port and only if it echoes the number of our last
+         * ping to it, so an off-path sender that cannot read our pings
+         * cannot set it. The pin binds the channel to that id; it does not
+         * prove the id belongs to the member. */
         nodus_tcp_conn_t *pconn = nodus_server_inter_dial(
             srv, peer_node->ip, peer_node->tcp_port, &peer_node->node_id);
         if (!pconn) {
@@ -1294,9 +1297,9 @@ static void dispatch_t2(nodus_server_t *srv, nodus_session_t *sess,
 
 /* ── Tier 1 UDP handler (cluster heartbeat) ──────────────────────── */
 
-static void handle_udp_message(const uint8_t *payload, size_t len,
-                                const char *from_ip, uint16_t from_port,
-                                void *ctx) {
+void nodus_server_udp_message(const uint8_t *payload, size_t len,
+                              const char *from_ip, uint16_t from_port,
+                              void *ctx) {
     nodus_server_t *srv = (nodus_server_t *)ctx;
 
     nodus_tier1_msg_t msg;
@@ -1305,18 +1308,24 @@ static void handle_udp_message(const uint8_t *payload, size_t len,
         return;
 
     if (strcmp(msg.method, "ping") == 0) {
-        /* Respond with PONG */
+        /* A ping is answered and changes nothing else: the sender is
+         * unauthenticated, and its source address can be forged. At most
+         * NODUS_UDP_LIMIT_PER_SEC answers per source address and second;
+         * the rest are dropped silently. The limiter's clock is node-local
+         * (monotonic seconds) and reaches nothing but this decision. */
+        if (!nodus_udp_limit_allow(&srv->udp_limit, from_ip,
+                                   nodus_time_mono_ms() / 1000))
+            return;
         size_t rlen = 0;
         nodus_t1_pong(msg.txn_id, &srv->identity.node_id,
                        resp_buf, sizeof(resp_buf), &rlen);
         nodus_udp_send(&srv->udp, resp_buf, rlen, from_ip, from_port);
 
-        /* A received PING proves the peer is alive, as a PONG does. */
-        nodus_cluster_on_pong(&srv->cluster, &msg.node_id, from_ip, from_port);
-
     } else if (strcmp(msg.method, "pong") == 0) {
-        /* Cluster health (IP-aware for seed discovery) */
-        nodus_cluster_on_pong(&srv->cluster, &msg.node_id, from_ip, from_port);
+        /* Cluster health: acted on only if it echoes the number of our last
+         * ping to that peer and comes from its address and port. */
+        nodus_cluster_on_pong(&srv->cluster, &msg.node_id, from_ip, from_port,
+                              msg.txn_id);
     }
     /* The DHT has no UDP message (4.3): fn, fn_r, sv and fv of nodes not yet
      * updated are dropped here. */
@@ -1952,6 +1961,13 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
     /* Init cluster membership (heartbeat, leader election) */
     nodus_cluster_init(&srv->cluster, srv);
 
+    /* Ping-answer limiter of UDP 4000 (per-process random key). Without a
+     * random key the table is unusable, so the node does not start. */
+    if (nodus_udp_limit_init(&srv->udp_limit) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "UDP answer limiter: no random key");
+        goto fail;
+    }
+
     /* Init TCP transport (own epoll) */
     if (nodus_tcp_init(&srv->tcp, -1) != 0)
         goto fail;
@@ -1966,12 +1982,17 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
      * transport below sets neither. */
     srv->tcp.out_pause_bytes   = NODUS_CLIENT_OUT_PAUSE_BYTES;
     srv->tcp.out_ceiling_bytes = NODUS_CLIENT_OUT_CEILING_BYTES;
+    /* Client port only (BUGS.md D-19): a full pool, or a full WebSocket
+     * share, closes one connection of the newcomer's own class instead of
+     * refusing the newcomer, so a few addresses holding connections cannot
+     * shut everyone else out. The inter-node transport below keeps refusing. */
+    srv->tcp.evict_when_full = true;
 
     /* Init UDP transport (own epoll — udp_poll uses non-blocking recvfrom) */
     if (nodus_udp_init(&srv->udp, -1) != 0)
         goto fail;
     have_udp = true;
-    srv->udp.on_recv = handle_udp_message;
+    srv->udp.on_recv = nodus_server_udp_message;
     srv->udp.cb_ctx = srv;
 
     /* Init inter-node TCP transport (own epoll — shared epoll not possible
@@ -2168,8 +2189,9 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
      * itself included; without this skip the node registers a phantom
      * peer for its own address, heartbeats itself, and injects a
      * placeholder-id entry for itself into its own routing table, where
-     * it consumes a replication slot forever (nodus_cluster_on_pong
-     * rewrites the cluster row's id but never the routing entry). */
+     * it consumes a replication slot forever (nodus_cluster_on_pong,
+     * which answers only to the ping it sent, rewrites the cluster row's
+     * id but never the routing entry). */
     {
         const char *self_ip = config->external_ip[0] ? config->external_ip
                                                      : config->bind_ip;

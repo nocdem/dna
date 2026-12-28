@@ -39,8 +39,12 @@
  *      without a 101, an address in 2001:db8:1:3::/64 is served.
  *   9. The WS entry holds at most NODUS_WS_MAX_CONNS (256) connections: with
  *      exactly 256 in the pool (one XFF address each, so the per-IP limit
- *      cannot be what refuses) the 257th is closed at accept, without a
- *      101, and the pool still holds 256.
+ *      cannot be what refuses) the 257th is ADMITTED (101) and one open WS
+ *      connection is closed to make room — the server sets evict_when_full
+ *      on the client transport (BUGS D-19; before that the 257th was closed
+ *      at accept). The pool still holds 256. The one closed is the youngest
+ *      member of the largest address group among the younger half, here the
+ *      last connection of the fill (test_tcp_evict.c has the full rules).
  *
  * Requires: a default build (no compile flags, no environment). Uses the
  * test-unique ports 15300-15305 (see nodus/CMakeLists.txt parallel-safety
@@ -162,6 +166,19 @@ static int rx_http_head(int fd, rx_t *rx) {
         if (rx->eof) return -1;
     }
     return -1;
+}
+
+/* True when the server has closed this connection (EOF or reset), looking at
+ * what is already queued; anything it sent before is read away first. */
+static int peer_gone(int fd) {
+    uint8_t b[512];
+    for (;;) {
+        ssize_t r = recv(fd, b, sizeof(b), MSG_DONTWAIT);
+        if (r > 0) continue;
+        if (r == 0) return 1;
+        if (errno == EINTR) continue;
+        return errno != EAGAIN && errno != EWOULDBLOCK;
+    }
 }
 
 /* Wait until the server closes the connection. Returns 1 when it did. */
@@ -507,16 +524,26 @@ static void test_total_cap(void) {
     }
 
     /* Without the full pool above, the next check would pass for any
-     * reason a connection can fail; it is only meaningful after a PASS. */
-    TEST("257th WS connection is closed at accept, no 101");
+     * reason a connection can fail; it is only meaningful after a PASS.
+     * The server evicts when full (D-19): the 257th is admitted and exactly
+     * one of this test's open connections is closed, the last one opened. */
+    TEST("257th WS connection is admitted; the youngest of the fill is closed");
     int got = 0;
     int fd = ws_open_conn("198.19.0.1", rx, &got);
-    int closed = fd >= 0 && !got && rx_until_eof(fd, rx) == 1;
+    for (int i = 0; i < 20; i++) pump_once();
+    int closed_n = 0, last_closed = 0;
+    for (int i = 0; i < nfds; i++) {
+        if (peer_gone(fds[i])) {
+            closed_n++;
+            if (i == nfds - 1) last_closed = 1;
+        }
+    }
     int after = pool_ws_count();
-    if (before == NODUS_WS_MAX_CONNS && closed && after == NODUS_WS_MAX_CONNS)
+    if (before == NODUS_WS_MAX_CONNS && fd >= 0 && got &&
+        closed_n == 1 && last_closed && after == NODUS_WS_MAX_CONNS)
         PASS();
     else
-        FAIL("cap not enforced");
+        FAIL("the 257th was refused, or not exactly the youngest connection was closed");
     if (fd >= 0) close(fd);
 
     for (int i = 0; i < nfds; i++) close(fds[i]);

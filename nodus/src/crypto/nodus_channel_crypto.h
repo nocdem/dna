@@ -41,10 +41,11 @@ extern "C" {
  * distinct devices shall share the same fixed field ... Compliance with these
  * two requirements implies compliance with the uniqueness requirement on IVs."
  *
- * Values are NON-ZERO on purpose: 0x00 is what a legacy (pre-fix) peer emits,
- * so an upgraded node must never pick it — otherwise a new initiator and a
- * legacy peer would collide on nonce[8]=0x00 during migration, reinstating the
- * very bug this closes.
+ * Values are NON-ZERO on purpose: 0x00 is what peers before 0.18.12 emitted
+ * (they had no direction marker). We never send it, and nodus_channel_decrypt
+ * refuses a frame carrying it (or any value other than INITIATOR and
+ * RESPONDER) before any decryption, changing no counter: those versions can no
+ * longer open a session with a current node.
  *
  * The role MUST be a static per-callsite constant (who dialed/opened vs who
  * accepted/attached) and MUST NEVER be computed by comparing fingerprints:
@@ -52,12 +53,12 @@ extern "C" {
  * both ends and the separation collapses.
  */
 typedef enum {
-    NODUS_CHANNEL_ROLE_LEGACY    = 0x00,  /* pre-fix peer; never chosen by us */
+    NODUS_CHANNEL_ROLE_LEGACY    = 0x00,  /* pre-0.18.12 peers; never sent, refused on receive */
     NODUS_CHANNEL_ROLE_INITIATOR = 0x01,  /* dialed / opened the channel */
     NODUS_CHANNEL_ROLE_RESPONDER = 0x02   /* accepted / attached */
 } nodus_channel_role_t;
 
-#define NODUS_CHANNEL_ROLE_COUNT   3      /* legacy(0) + initiator(1) + responder(2) */
+#define NODUS_CHANNEL_ROLE_COUNT   3      /* size of the rx_counter array, indexed by role byte (slot 0 stays unused) */
 
 typedef struct {
     bool     established;
@@ -66,7 +67,7 @@ typedef struct {
     uint64_t tx_counter;                    /* Monotonic nonce counter (send) */
     /* Minimum expected counter (receive), tracked PER observed role byte so the
      * two directions cannot alias in the replay window. Indexed by the role byte
-     * (0..NODUS_CHANNEL_ROLE_COUNT-1). */
+     * (0..NODUS_CHANNEL_ROLE_COUNT-1); only the peer's role slot is ever written. */
     uint64_t rx_counter[NODUS_CHANNEL_ROLE_COUNT];
 } nodus_channel_crypto_t;
 

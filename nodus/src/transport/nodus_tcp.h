@@ -68,6 +68,58 @@ extern "C" {
 #define NODUS_TCP_UNIX_UID_SELF   UINT32_MAX
 #define NODUS_TCP_UNIX_PATH_MAX   108   /* sizeof(sockaddr_un.sun_path) on Linux */
 
+/* ── Full pool: which connection to close (BUGS D-19) ───────────────
+ *
+ * A transport with evict_when_full set (nodus_tcp_t, below) closes one
+ * existing connection to admit a newcomer when its pool or class is full,
+ * instead of refusing the newcomer. The choice is a pure function over a plain
+ * array of candidates, so it can be tested without sockets:
+ *   1. the longest-connected half of the candidates is protected (the half
+ *      rounded down: one candidate is not protected);
+ *   2. of the rest, the network group with the most connections is chosen;
+ *      between groups of equal size, the group whose youngest member is the
+ *      youngest of all;
+ *   3. the youngest member of that group is the one to close.
+ * "Youngest" is exact: a candidate's age is the accept counter value its
+ * transport gave it (nodus_tcp_conn_t.accept_seq; larger = younger), never
+ * seconds. */
+
+/** Network group of an address: IPv4 by its first 16 bits, IPv6 by its first
+ *  32 bits, an IPv4-mapped IPv6 address as its IPv4. family 0 = no address. */
+typedef struct {
+    uint8_t family;    /* 4, 6, or 0 */
+    uint8_t b[4];      /* IPv4: o1, o2, 0, 0; IPv6: first 4 bytes */
+} nodus_evict_group_t;
+
+typedef struct {
+    nodus_evict_group_t group;
+    uint64_t            seq;     /* accept counter value; larger = younger */
+} nodus_evict_cand_t;
+
+/** Group of an IPv4 address given as its 4 bytes in network order. */
+void nodus_evict_group_v4(const uint8_t a[4], nodus_evict_group_t *g);
+/** Group of an IPv6 address given as its 16 bytes (::ffff:a.b.c.d = IPv4). */
+void nodus_evict_group_v6(const uint8_t a[16], nodus_evict_group_t *g);
+/** Group from a nodus_ws_ip_bucket_t (family 4: 4 bytes; family 6: the /64
+ *  prefix, of which the first 32 bits are used). */
+void nodus_evict_group_from_bucket(uint8_t family, const uint8_t key[8],
+                                   nodus_evict_group_t *g);
+
+/**
+ * Pick the candidate to close. Returns its index in cands[0..n), or -1 if
+ * n == 0 (or on allocation failure, in which case nobody is closed).
+ * O(n log n).
+ */
+int nodus_evict_select(const nodus_evict_cand_t *cands, size_t n);
+
+/* One log line per interval at most, with the number of events since the
+ * previous line (used for connection closes and refusals under pressure). */
+typedef struct {
+    uint64_t last_ms;    /* nodus_time_mono_ms() of the last line */
+    uint64_t events;     /* events since the last line */
+    bool     logged;     /* a line was written at least once */
+} nodus_tcp_lograte_t;
+
 /* ── Connection ──────────────────────────────────────────────────── */
 
 typedef enum {
@@ -199,6 +251,15 @@ typedef struct nodus_tcp_conn {
     uint64_t            last_activity;
     int                 slot;        /* Index in pool */
     uint64_t            generation;  /* session generation, never reused */
+
+    /* Full-pool choice (nodus_evict_select). accept_seq: the value of
+     * nodus_tcp_t.accept_counter when a listener of this transport accepted
+     * the connection (1, 2, ...); 0 = not accepted by a listener (outbound,
+     * Unix socket), which makes it never a candidate. group: network group of
+     * the client's address — of the socket peer for a plain connection, of
+     * the real client address once a WebSocket Upgrade completed. */
+    uint64_t            accept_seq;
+    nodus_evict_group_t group;
 
     /* Opt-in 4002 stream session. The owner alone opens its admission gate;
      * channel_crypto remains unestablished on this path. */
@@ -510,6 +571,28 @@ typedef struct nodus_tcp {
     size_t                    out_ceiling_bytes;
     _Atomic int               out_overflow_count;   /* read like out_overflow */
     uint64_t                  out_overflow_closed;
+
+    /* Full pool (BUGS D-19). false (every transport but the client port): a
+     * newcomer is refused when the pool, or the WebSocket share, is full.
+     * true (nodus_server.c sets it on the client transport only): the
+     * newcomer is admitted and one connection of ITS OWN class is closed
+     * (nodus_evict_select), through nodus_tcp_disconnect so the usual
+     * callbacks run. Two classes, each evicting only its own members:
+     * plain connections (at most NODUS_TCP_MAX_CONNS - NODUS_WS_MAX_CONNS
+     * slots when the transport has a WebSocket listener, all of them
+     * otherwise) and OPEN WebSocket connections (NODUS_WS_MAX_CONNS).
+     * Unix-socket connections, outbound ones, connections already closing or
+     * condemned, and WebSocket connections whose Upgrade is unfinished are
+     * never candidates. The per-address limits and the 64-Upgrade limit are
+     * checked first: a newcomer they refuse costs no connection. A
+     * WebSocket newcomer's real address is only known after its Upgrade, so
+     * its eviction happens at accept, before that check.
+     * accept_counter: last accept_seq handed out. */
+    bool                      evict_when_full;
+    uint64_t                  accept_counter;
+    nodus_tcp_lograte_t       evict_log;       /* summary of closes */
+    nodus_tcp_lograte_t       ws_full_log;     /* WebSocket share refusals */
+    nodus_tcp_lograte_t       ws_upgrade_log;  /* too many Upgrades pending */
 } nodus_tcp_t;
 
 /**

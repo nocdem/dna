@@ -16,7 +16,8 @@
 #include "nodus/nodus_types.h"
 #include "transport/nodus_tcp.h"
 #include "transport/nodus_udp.h"
-#include "dht/nodus_dht.h"                  /* session slots, DHT types (S4) */
+#include "transport/nodus_udp_limit.h"
+#include "dht/nodus_dht.h"                 /* session slots, DHT types (S4) */
 #include "server/nodus_dht_backend.h"       /* srv->dht */
 #include "channel/nodus_channel_server.h"
 #include "channel/nodus_channel_replication.h"
@@ -275,6 +276,10 @@ typedef struct nodus_server {
      * 4004) is DELETED: 4004 is the witness's p2p host
      * (witness->p2p, nodus_witness_p2p.h). */
     nodus_udp_t             udp;
+    /* Ping answers on UDP 4000, per source address (nodus_udp_limit.h).
+     * Initialised by nodus_server_init_ex; a zeroed one (tests that never
+     * call it) has an all-zero key, which limits the same way. */
+    nodus_udp_limit_t       udp_limit;
 
     /* The DHT, behind the DHT backend (server/nodus_dht_backend.h). Set by
      * nodus_server_init. */
@@ -522,6 +527,17 @@ void nodus_server_stop(nodus_server_t *srv);
  * Clean up all resources.
  */
 void nodus_server_close(nodus_server_t *srv);
+
+/**
+ * The UDP 4000 handler (the nodus_udp_recv_fn of srv->udp; ctx is the
+ * server). Exposed so a test can feed it datagrams without a running loop.
+ * A ping is answered (at most NODUS_UDP_LIMIT_PER_SEC per source address and
+ * second) and changes nothing else; a pong reaches the cluster, which acts
+ * only on one that echoes the number of its own last ping to that peer.
+ */
+void nodus_server_udp_message(const uint8_t *payload, size_t len,
+                              const char *from_ip, uint16_t from_port,
+                              void *ctx);
 
 /* ── S4 DHT seam ──────────────────────────────────────────────────────
  *

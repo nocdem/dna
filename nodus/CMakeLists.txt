@@ -789,6 +789,8 @@ if(NOT WIN32)
         # the host lock, the registration read. POSIX only (fork, flock).
         src/client/nodus_node_package.c
         src/transport/nodus_udp.c
+        # Per-source answer limit of UDP 4000 (D-08).
+        src/transport/nodus_udp_limit.c
         # WebSocket entry of the client port (RFC 6455 handshake + frame
         # codec; pure, no sockets). Server-side only, like the listener
         # that uses it (nodus_tcp.c ws_listen_fd).
@@ -2180,6 +2182,16 @@ add_test(NAME test_tcp_out_limit COMMAND test_tcp_out_limit)
 add_executable(test_tcp_listen_portable tests/test_tcp_listen_portable.c)
 target_link_libraries(test_tcp_listen_portable nodus dsa nodus)
 add_test(NAME test_tcp_listen_portable COMMAND test_tcp_listen_portable)
+
+# D-19 — a full pool closes one connection of the newcomer's own class
+# instead of refusing the newcomer (nodus_tcp_t.evict_when_full): the pure
+# choice function (hand-computed cases) and real loopback sockets, source
+# addresses 127.a.b.c by bind(). Listens on 127.0.0.1:0 and a WebSocket
+# listener on port 0 (kernel-chosen), no environment. Holds ~2100
+# descriptors; raises RLIMIT_NOFILE and FAILS if that is impossible.
+add_executable(test_tcp_evict tests/test_tcp_evict.c)
+target_link_libraries(test_tcp_evict nodus dsa nodus)
+add_test(NAME test_tcp_evict COMMAND test_tcp_evict)
 
 # Client-port front door (operator's simple version, 2026-10-14): the
 # dnac_spend cost formula and the per-session chain budget with an injected
@@ -4002,6 +4014,14 @@ target_link_libraries(test_cluster_seed_identity nodus dsa nodus)
 add_test(NAME test_cluster_seed_identity
          COMMAND test_cluster_seed_identity)
 
+# D-08 — UDP 4000: a pong counts only from the peer's address and port with
+# the number of our own ping; a ping changes nothing; dead peers are pinged;
+# ping answers are limited per source address. Real loopback UDP sockets on
+# 127.0.0.1-127.0.0.5, kernel-chosen ports, no environment.
+add_executable(test_cluster_pong tests/test_cluster_pong.c)
+target_link_libraries(test_cluster_pong nodus dsa nodus)
+add_test(NAME test_cluster_pong COMMAND test_cluster_pong)
+
 # O15B.1 — a SIGTERM delivered during nodus_server_init() must not be
 # overwritten by nodus_server_run()'s `running = true`. When it was, the
 # process ignored the signal forever and hung stagef_up.sh in `wait`.
@@ -4670,7 +4690,7 @@ target_link_libraries(test_channel_encrypted nodus dsa nodus)
 add_test(NAME test_channel_encrypted COMMAND test_channel_encrypted)
 
 add_executable(test_channel_crypto tests/test_channel_crypto.c)
-target_link_libraries(test_channel_crypto nodus dsa kem nodus)
+target_link_libraries(test_channel_crypto nodus dsa kem nodus OpenSSL::Crypto)
 add_test(NAME test_channel_crypto COMMAND test_channel_crypto)
 
 # Faz 1 KEM migration (docs/plans/decisions/2026-09-23-kem-mlkem-migration.md)

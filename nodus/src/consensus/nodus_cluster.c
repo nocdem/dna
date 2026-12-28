@@ -71,6 +71,38 @@ static void sync_ring(nodus_cluster_t *cluster, nodus_cluster_peer_t *peer,
     }
 }
 
+/**
+ * Ping one peer with a fresh random non-zero transaction number and remember
+ * it in the peer. If no number can be drawn, nothing is sent and no number
+ * stays outstanding.
+ */
+static void ping_peer(nodus_cluster_t *cluster, nodus_cluster_peer_t *peer) {
+    nodus_server_t *srv = (nodus_server_t *)cluster->srv;
+
+    peer->ping_txn = 0;
+
+    /* A zero number means "none", so it is drawn again; four draws of zero in
+     * a row have probability 2^-128, so a failure here is a random-source
+     * failure and not bad luck. */
+    uint32_t txn = 0;
+    for (int tries = 0; tries < 4 && txn == 0; tries++) {
+        if (nodus_random((uint8_t *)&txn, sizeof(txn)) != 0) {
+            fprintf(stderr, "CLUSTER: no random number for the ping to %s:%d, "
+                    "not sent\n", peer->ip, peer->udp_port);
+            return;
+        }
+    }
+    if (txn == 0) return;
+
+    uint8_t buf[256];
+    size_t len = 0;
+    if (nodus_t1_ping(txn, &srv->identity.node_id, buf, sizeof(buf), &len) != 0)
+        return;
+
+    peer->ping_txn = txn;
+    nodus_udp_send(&srv->udp, buf, len, peer->ip, peer->udp_port);
+}
+
 /* ── Public API ──────────────────────────────────────────────────── */
 
 void nodus_cluster_init(nodus_cluster_t *cluster, struct nodus_server *srv) {
@@ -134,25 +166,16 @@ void nodus_cluster_add_peer(nodus_cluster_t *cluster,
 }
 
 void nodus_cluster_tick(nodus_cluster_t *cluster) {
-    nodus_server_t *srv = (nodus_server_t *)cluster->srv;
     uint64_t now = nodus_time_now();
 
-    /* Send heartbeats every NODUS_CLUSTER_HEARTBEAT_SEC */
+    /* Send heartbeats every NODUS_CLUSTER_HEARTBEAT_SEC, to every peer: a
+     * dead one comes back only through the pong to our own ping (a ping it
+     * sends us changes nothing here). */
     if (now - cluster->last_tick >= NODUS_CLUSTER_HEARTBEAT_SEC) {
         cluster->last_tick = now;
 
-        uint8_t buf[256];
-        size_t len = 0;
-
-        for (int i = 0; i < cluster->peer_count; i++) {
-            nodus_cluster_peer_t *peer = &cluster->peers[i];
-            if (peer->state == NODUS_NODE_DEAD)
-                continue;  /* Don't ping dead nodes (save bandwidth) */
-
-            len = 0;
-            nodus_t1_ping(0, &srv->identity.node_id, buf, sizeof(buf), &len);
-            nodus_udp_send(&srv->udp, buf, len, peer->ip, peer->udp_port);
-        }
+        for (int i = 0; i < cluster->peer_count; i++)
+            ping_peer(cluster, &cluster->peers[i]);
     }
 
     /* Check peer health */
@@ -188,28 +211,33 @@ void nodus_cluster_tick(nodus_cluster_t *cluster) {
 
 void nodus_cluster_on_pong(nodus_cluster_t *cluster,
                              const nodus_key_t *real_node_id,
-                             const char *from_ip, uint16_t from_port) {
-    /* First try exact node_id match (already-discovered peer) */
-    nodus_cluster_peer_t *peer = find_peer(cluster, real_node_id);
+                             const char *from_ip, uint16_t from_port,
+                             uint32_t txn) {
+    if (!cluster || !real_node_id || !from_ip || txn == 0)
+        return;
 
-    /* If not found, search by IP + port (seed with placeholder node_id) */
-    if (!peer) {
-        for (int i = 0; i < cluster->peer_count; i++) {
-            if (strcmp(cluster->peers[i].ip, from_ip) == 0 &&
-                cluster->peers[i].udp_port == from_port) {
-                peer = &cluster->peers[i];
-
-                /* Update placeholder node_id to real one */
-                peer->node_id = *real_node_id;
-
-                fprintf(stderr, "CLUSTER: discovered real node_id for %s:%d\n",
-                        from_ip, from_port);
-                break;
-            }
+    /* The peer is found by address and port AND the number of our last ping
+     * to it; the claimed node_id plays no part in finding it. */
+    nodus_cluster_peer_t *peer = NULL;
+    for (int i = 0; i < cluster->peer_count; i++) {
+        nodus_cluster_peer_t *p = &cluster->peers[i];
+        if (p->ping_txn == txn && p->udp_port == from_port &&
+            strcmp(p->ip, from_ip) == 0) {
+            peer = p;
+            break;
         }
     }
-
     if (!peer) return;
+
+    peer->ping_txn = 0;   /* used once */
+
+    bool id_changed = nodus_key_cmp(&peer->node_id, real_node_id) != 0;
+    if (id_changed) {
+        /* Replaces a seed's placeholder id (or an id that changed) */
+        peer->node_id = *real_node_id;
+        fprintf(stderr, "CLUSTER: discovered real node_id for %s:%d\n",
+                from_ip, from_port);
+    }
 
     nodus_node_state_t old_state = peer->state;
     peer->last_seen = nodus_time_now();
@@ -217,8 +245,10 @@ void nodus_cluster_on_pong(nodus_cluster_t *cluster,
     if (old_state != NODUS_NODE_ALIVE) {
         peer->state = NODUS_NODE_ALIVE;
         sync_ring(cluster, peer, old_state);
-        elect_leader(cluster);
     }
+    /* The leader is the lowest id among the alive: a changed id counts too. */
+    if (old_state != NODUS_NODE_ALIVE || id_changed)
+        elect_leader(cluster);
 }
 
 uint64_t nodus_cluster_peer_offline_secs(const nodus_cluster_t *cluster,

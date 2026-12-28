@@ -219,6 +219,8 @@ nodus/
 │   ├── test_tcp.c               # TCP transport tests
 │   ├── test_seg_file_win.c    # Windows-only (no ctest): nodus_fs + the segment reader / build on Windows over a Linux fixture (storage P-B4; exit 2 = not run, not a pass)
 │   ├── test_tcp_listen_portable.c # Plain listener through the public API only (127.0.0.1 port 0 read back, accept, one frame each way, close; NODUS_MAX_CONNS_PER_IP + 1 → one refused; a second listen refused; keepalive idle/interval/count read back on both ends); same source meant for the Linux epoll and the mingw select loop
+│   ├── test_tcp_evict.c       # Full pool: nodus_evict_select (hand-computed) + real loopback sockets, both classes, flag off refuses (D-19)
+│   ├── test_cluster_pong.c    # UDP 4000: pong only with our ping's number from the peer's address/port, ping changes nothing, dead peers pinged, answer limiter (D-08)
 │   ├── test_client.c          # Client SDK tests
 │   ├── test_client_pin.c      # Client server-key pin (fail-closed matrix, ML-KEM only) + monotonic timeouts
 │   ├── test_client_spend_status.c # dnac_spend reply without a uint "status" -> PROTOCOL_ERROR, never APPROVED
@@ -903,18 +905,36 @@ typedef enum {
 
 ### Heartbeat Protocol
 
-1. Every **10 seconds** (`NODUS_CLUSTER_HEARTBEAT_SEC`), each node sends UDP PING to all
-   non-dead peers
-2. On PONG, the peer's `last_seen` timestamp is updated
-3. On each tick, peer health is evaluated:
+1. Every **10 seconds** (`NODUS_CLUSTER_HEARTBEAT_SEC`), each node sends UDP PING to **every**
+   peer, dead ones included. Each ping carries a fresh random non-zero 32-bit transaction
+   number (`nodus_random`; if none can be drawn, no ping is sent), kept in the peer's
+   `ping_txn`.
+2. A PONG counts only if it comes from that peer's configured address and UDP port **and**
+   echoes the number of our last ping to it (the pong has always echoed the ping's number,
+   so released versions interoperate). Then the peer's `last_seen` timestamp is updated, its
+   node_id is set to the one in the pong, and the number is used up: the same pong again
+   changes nothing. A pong with another number, from another address or port, or with
+   number 0, is ignored.
+3. A received PING is answered with a PONG and changes nothing else (before this it also
+   marked the sender alive and could replace a seed's node_id). Answers are limited per
+   source IPv4 address: 64 per second, from a fixed table of 1024 counters addressed by a
+   keyed hash of the address text (`nodus_udp_limit.c`; the key is random per process, so
+   addresses cannot be chosen to share a counter; addresses that happen to share one share
+   its limit). Over the limit a ping is dropped silently. The limiter's clock (monotonic
+   seconds) and key are node-local; nothing here reaches consensus.
+4. On each tick, peer health is evaluated:
    - `< 30s` since last seen → **ALIVE**
    - `30-60s` since last seen → **SUSPECT**
-   - `> 60s` since last seen → **DEAD** (removed from hash ring, no more pings)
+   - `≥ 60s` since last seen → **DEAD** (still pinged, and it comes back with the pong to
+     that ping)
+
+Tests: `test_cluster_pong` (right / wrong / repeated / foreign-address / foreign-port pongs,
+a ping changing nothing, a dead peer pinged and returning, the limiter).
 
 ### Leader Election
 
 Leader = lowest `node_id` (lexicographic comparison of 64-byte keys) among all ALIVE nodes
-plus self. Re-elected whenever a peer's state changes. The leader's `view` number increments
+plus self. Re-elected whenever a peer's state or node_id changes. The leader's `view` number increments
 on each leadership change.
 
 ### Seed Node Discovery
@@ -923,9 +943,8 @@ Seed nodes are configured by IP:port. On startup, their node_ids are unknown —
 `SHA3-512(ip_string)` is used. When the seed responds to PING with its real node_id in the
 PONG, the cluster module:
 
-1. Finds the peer by IP + port match
-2. Replaces the placeholder node_id with the real one
-3. Updates the hash ring (remove old, add new)
+1. Finds the peer by IP + port match **and** the transaction number of our last ping to it
+2. Replaces the placeholder node_id with the real one and re-elects the leader
 
 ### DHT Pubkey Registry
 
@@ -1271,7 +1290,9 @@ Server configuration via JSON file (default: `/etc/nodus.conf`):
 ```
 
 **Ports:**
-- **UDP 4000** — cluster heartbeat, `ping` / `pong` only (Tier 1)
+- **UDP 4000** — cluster heartbeat, `ping` / `pong` only (Tier 1); ping answers limited to
+  64 per second per source address, a pong counts only with the number of our own ping
+  (section 8)
 - **TCP 4001** — Client DHT operations (`dput`, `dget`) + auth (Tier 2)
 - **TCP 4002** — Inter-node DHT messages and cluster traffic (encrypted session)
 - **TCP 4003** — Channel system: client posts + inter-node replication (dedicated)
@@ -1380,12 +1401,40 @@ by `test_ws_frame` / `test_ws_upgrade`:
 
 | Limit | Value | Where |
 |---|---|---|
-| Total connections | the pool is `NODUS_TCP_MAX_CONNS` (1024), shared with the plain 4001 listener; WebSocket connections (Upgrading + open) take at most 256 of it (`NODUS_WS_MAX_CONNS`), so at least 768 slots stay for 4001 clients (operator 2026-09-28, appended to the decision) | `handle_accept_ws` |
+| Total connections | the pool is `NODUS_TCP_MAX_CONNS` (1024), shared with the plain 4001 listener; WebSocket connections (Upgrading + open) take at most 256 of it (`NODUS_WS_MAX_CONNS`), so at least 768 slots stay for 4001 clients (operator 2026-09-28, appended to the decision). When the share is full a newcomer is **not** refused on the client port (`evict_when_full`): one OPEN WebSocket connection is closed instead (see "Full pool" below). The inter-node port, the channel server and the local Unix-socket transports still refuse | `handle_accept_ws` |
 | Per socket IP at accept | none — every peer is 127.0.0.1 | `handle_accept_ws` |
-| Upgrades in progress | 64 (`NODUS_WS_MAX_HANDSHAKING`) | `handle_accept_ws` |
+| Upgrades in progress | 64 (`NODUS_WS_MAX_HANDSHAKING`); a newcomer over it is refused and costs no connection, even on a full pool | `handle_accept_ws` |
 | Upgrade deadline | 10 s from accept (`NODUS_WS_HANDSHAKE_TIMEOUT_S`) | `nodus_tcp_ws_sweep`, called every loop iteration |
 | Per real IP | 20 open WebSocket connections (`NODUS_WS_MAX_CONNS_PER_IP`), counted after `X-Forwarded-For`. IPv4 by the whole address; IPv6 by its /64 prefix (one host owns a /64); an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as the IPv4 it carries — `nodus_ws_ip_bucket`, stored per connection in `conn->ws_bucket`; `conn->ip` keeps the full normalised address for the logs. Plain TCP connections are counted separately (the 4001 CRIT-5 count skips `is_ws`) | `ws_try_upgrade`, `handle_accept` |
 | After the Upgrade | the ordinary client limits: 15 s unauthenticated / 180 s authenticated idle sweep, session rules | `idle_timeout_sweep` |
+
+**Plain listener (4001) limits.** Per peer IP at accept: 20 plain connections
+(`NODUS_MAX_CONNS_PER_IP`; WebSocket and Unix-socket connections are not counted),
+checked first. On a transport with a WebSocket listener the plain connections may hold at
+most `NODUS_TCP_MAX_CONNS - NODUS_WS_MAX_CONNS` = 768 slots; without one, all 1024.
+
+**Full pool (client port only, BUGS D-19 and the connection part of D-30).**
+`srv->tcp.evict_when_full` is set by `nodus_server.c` on the client transport and on no
+other. When the plain class (768 / 1024 slots) or the WebSocket class (256) is full, the
+newcomer is admitted and one connection of ITS OWN class is closed through
+`nodus_tcp_disconnect` (so `on_disconnect` runs); the classes never evict each other.
+Candidates are connections a listener accepted, not Unix-socket, not closing or
+condemned, and — for WebSocket — with the Upgrade done (the real client address decides,
+never the proxy's 127.0.0.1). Choice (`nodus_evict_select`, pure, O(n log n)):
+1. the longest-connected half of the candidates is protected (half rounded down: a single
+   candidate is not protected);
+2. of the rest, the network group with the most connections — IPv4 by its first 16 bits,
+   IPv6 by its first 32 bits, an IPv4-mapped IPv6 address as its IPv4; between groups of
+   equal size the group whose youngest member is the youngest of all;
+3. the youngest member of that group is closed.
+Age is exact: each accepted connection takes the next value of the transport's accept
+counter (`accept_seq`), no seconds are compared. The per-address limits (20 + 20) and the
+64-Upgrade limit are checked first and refuse without closing anyone; with no candidate
+the newcomer is refused. One caveat: a WebSocket newcomer's real address is only known
+after its own Upgrade, so a WebSocket newcomer later refused by the per-real-IP limit has
+already cost one connection. Under pressure the log carries at most one summary line per
+10 s per transport (`WebSocket|plain connections full: N connection(s) closed …`), and the
+refusal lines are limited the same way.
 
 After the Upgrade the connection runs the shared encrypted session before
 client operations (`dnac_*`, put/get). Legacy `hello` / `auth` / `key_init`
@@ -1395,8 +1444,9 @@ nothing in it reaches block content, votes or state.
 
 **Logs** (tag `NODUS_TCP`, one line per event, never echoing request bytes):
 `ws: upgrade ok slot=… ip=…`, `ws: upgrade refused slot=… status=…: <check>`,
-`ws: per-IP limit 20 reached for <ip>`, `ws: N WebSocket connections open, new
-connection refused`, `ws: N upgrades pending, new connection refused`, `ws: upgrade not completed within 10s`, `ws: closing slot=… code=…:
+`ws: per-IP limit 20 reached for <ip>`, `ws: N WebSocket connections open, M new
+connection(s) refused since the last line` and `ws: N upgrades pending, M new
+connection(s) refused since the last line` (each at most once per 10 s), `ws: upgrade not completed within 10s`, `ws: closing slot=… code=…:
 <reason>`, `ws: peer closed`.
 
 End-to-end coverage: `test_ws_server` (real server with `ws_port`, loopback client:
@@ -1406,7 +1456,11 @@ Origin (`chrome-extension://…`) answered 101 and its connection leaving the po
 the client closes, the
 21st connection from one `X-Forwarded-For` address, the 21st address in one IPv6 /64
 while another /64 is served, the sweep with a supplied clock, text frame → close
-1003, and the 257th WebSocket connection refused at accept with 256 in the pool).
+1003, and the 257th WebSocket connection admitted with 256 in the pool, one open
+connection closed). `test_tcp_evict` covers the full-pool choice (hand-computed cases of
+`nodus_evict_select`, and real loopback sockets with source addresses 127.a.b.c: both
+classes, a newcomer over its own address limit closing nobody, the same pool without the
+flag refusing).
 Codec coverage: `test_ws_upgrade` (incl. a complete 8193-byte head refused, a bare CR
 in a header line, repeated Host / Version, an absent, foreign, extension, opaque or
 repeated Origin all accepted, the /64 bucket) and
@@ -2248,8 +2302,8 @@ never re-pinned. The pin comes from:
 - circuits — the cluster member's `node_id` (`nodus_server.c:719-720`). The member is
   ALIVE (`find_cluster_peer_by_idx`). Its `node_id` is trusted discovery, the same class
   as the republish pin — not a proof: `nodus_cluster_on_pong` writes it from an
-  unsigned UDP pong, replacing a seed's placeholder id by ip:port
-  (`nodus_cluster.c:216-229`). (Corrected in the S5a review, F3: this text and the
+  unsigned UDP pong, replacing a seed's placeholder id; the pong must come from the
+  member's own ip:port and echo the random number of our last ping to it (section 8). (Corrected in the S5a review, F3: this text and the
   comment at `nodus_server.c:712-718` used to call it "the real one".)
 
 The pin is the routing / cluster `node_id` — the same trust reference replication already
@@ -3112,7 +3166,9 @@ macros mark what each one contains:
 | `__EMSCRIPTEN__` | `poll(…, 0)` | none: `nodus_tcp_listen` / `nodus_tcp_ws_listen` return -1 (below) |
 
 - **The same accept code as Linux.** `handle_accept` is shared: pool cap
-  `NODUS_TCP_MAX_CONNS` (1024), `NODUS_MAX_CONNS_PER_IP` (20, CRIT-5 — moved from
+  `NODUS_TCP_MAX_CONNS` (1024; a full pool refuses the newcomer unless the transport sets
+  `evict_when_full`, which only `nodus_server.c` does, on the client transport),
+  `NODUS_MAX_CONNS_PER_IP` (20, CRIT-5 — moved from
   `nodus_tcp.c` to `nodus_tcp.h`; plain-listener connections only, WebSocket and
   Unix-socket connections are not counted), and the same frame cap and read budget. Only
   the event registration differs: Linux `epoll_add`s the accepted socket; Windows
@@ -3421,7 +3477,7 @@ refuse, nothing changed. The layout's units are stopped, binaries installed atom
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 4000 | UDP | Cluster heartbeat (ping/pong only; other UDP messages are dropped) |
+| 4000 | UDP | Cluster heartbeat (ping/pong only; other UDP messages are dropped). Ping answers: 64 per second per source address; a pong counts only with the number of our own ping |
 | 4001 | TCP | Client connections (T2: `dput`, `dget`, chain methods) + circuit relay |
 | 4002 | TCP | Inter-node: DHT messages (`kfn`, `kst`, `kgt`, `kof`), heartbeat, circuit forwarding |
 | 4003 | TCP | Legacy channel service; listener compiled out by `NODUS_CHANNELS_DISABLED` in the repository CMake target |

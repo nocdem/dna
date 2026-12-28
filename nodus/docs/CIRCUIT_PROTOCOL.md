@@ -176,11 +176,12 @@ When a circuit is opened with `nodus_circuit_open_e2e()`:
    field: `0x01` = initiator (dialed/opened), `0x02` = responder
    (accepted/attached), per NIST SP 800-38D §8.2.1 ("no two distinct devices
    shall share the same fixed field"). Values are non-zero because `0x00` is what
-   a legacy peer emits. The role MUST be a static per-callsite constant, never
+   versions before 0.18.12 sent. The role MUST be a static per-callsite constant, never
    derived by comparing fingerprints (a self-connection would collapse both ends
-   to the same role). The nonce is transmitted, so the scheme is
-   **self-describing**: a legacy peer decrypts a role-tagged frame fine and vice
-   versa — no flag day, no coordinated cutover.
+   to the same role). Only `0x01` and `0x02` are valid on receive: a frame with
+   `0x00` or any other value is refused before any decryption and changes no
+   counter. Versions before 0.18.12 cannot open a session with today's nodes, so
+   no working peer sends it.
 
    **Reflection guard.** A receiver rejects any frame whose role byte equals its
    OWN role — a node never legitimately receives a frame it could have sent.
@@ -188,9 +189,8 @@ When a circuit is opened with `nodus_circuit_open_e2e()`:
    it would authenticate (shared key) and dispatch as peer-origin, and its
    counter would advance the replay window against the real peer. The check runs
    on the plaintext wire nonce before any GCM work (denying a decrypt CPU-DoS).
-   Residual: legacy↔legacy (both `0x00`) is unguarded until both ends upgrade; an
-   upgraded node is guarded even against a legacy peer. The replay window is
-   tracked per role, so the two directions cannot advance each other's baseline.
+   The replay window is tracked per role, so the two directions cannot advance
+   each other's baseline.
 6. **AEAD completeness (v0.18.10).** On an `e2e_active` circuit **every**
    inbound `circ_data` frame must authenticate: the receive path decrypts any
    frame of `len >= NODUS_CHANNEL_OVERHEAD` (28 B — note a 28-byte frame is a

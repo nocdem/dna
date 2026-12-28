@@ -2,7 +2,9 @@
  * Nodus — Cluster Membership & Heartbeat
  *
  * Heartbeat-based failure detection and leader election:
- * - UDP PING every 10s, suspect after 30s, dead after 60s
+ * - UDP PING every 10s (to dead peers too), suspect after 30s, dead after 60s
+ * - a peer changes only by the PONG to our own ping (address, port and the
+ *   ping's random number must match); a received ping changes nothing
  * - Deterministic leader election (lowest alive node_id)
  * - View changes when leader fails
  *
@@ -31,8 +33,12 @@ typedef struct {
     char                ip[64];
     uint16_t            udp_port;
     uint16_t            tcp_port;
-    uint64_t            last_seen;     /* Last heartbeat received (unix ts) */
+    uint64_t            last_seen;     /* Last pong that counted (unix ts) */
     nodus_node_state_t  state;
+    /* Transaction number of our last ping to this peer (random, non-zero),
+     * 0 = none outstanding. Only a pong from this peer's address and port
+     * that echoes it changes the peer; it is used once. */
+    uint32_t            ping_txn;
 } nodus_cluster_peer_t;
 
 struct nodus_server;
@@ -81,19 +87,30 @@ void nodus_cluster_seed_placeholder_id(const char *ip, uint16_t udp_port,
 
 /**
  * Called from server run loop every iteration.
- * Sends heartbeats (every NODUS_CLUSTER_HEARTBEAT_SEC),
- * checks peer health.
+ * Sends a ping to EVERY peer, dead ones included (every
+ * NODUS_CLUSTER_HEARTBEAT_SEC), each with a fresh random non-zero
+ * transaction number kept in the peer's `ping_txn`, then checks peer health.
+ * A peer is never pinged without such a number: if none can be drawn, no
+ * ping is sent.
  */
 void nodus_cluster_tick(nodus_cluster_t *cluster);
 
 /**
- * Called when a PONG is received from a peer.
- * Uses IP to match seed peers whose node_id was a placeholder,
- * then updates to the real node_id from the PONG.
+ * Called when a PONG is received.
+ *
+ * The pong counts only if it comes from a peer's configured address and UDP
+ * port AND `txn` equals the number of our last ping to that peer (non-zero;
+ * pings carry a fresh random one, nodus_cluster_tick). Then the peer's
+ * node_id becomes `real_node_id` (this replaces a seed's placeholder), it is
+ * marked alive, and the number is consumed: the same pong again changes
+ * nothing. Anything else — a wrong or repeated number, another address or
+ * port, a zero `txn` — is ignored. The pong is unsigned: the number proves
+ * the sender received our ping, not that the id belongs to it.
  */
 void nodus_cluster_on_pong(nodus_cluster_t *cluster,
                              const nodus_key_t *real_node_id,
-                             const char *from_ip, uint16_t from_port);
+                             const char *from_ip, uint16_t from_port,
+                             uint32_t txn);
 
 /**
  * Get seconds since a peer was last seen (by node_id).

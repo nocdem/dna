@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <openssl/evp.h>
 
 #include "crypto/nodus_channel_crypto.h"
 #include "crypto/enc/qgp_kyber.h"
@@ -404,6 +405,107 @@ static void test_secure_clear(void)
     PASS();
 }
 
+/* ── Test 11: legacy role byte 0x00 is refused ──────────────────────
+ *
+ * What it proves: a frame whose nonce carries role 0x00 (what peers before
+ * 0.18.12 sent) or any value other than INITIATOR / RESPONDER is refused by
+ * nodus_channel_decrypt although its AES-GCM tag is valid, changes no
+ * counter, and the next valid frame still decrypts. The frame is sealed here
+ * with the session key through OpenSSL EVP (the nonce layout of
+ * counter_to_nonce: 8 bytes counter LE, role byte, 3 zero bytes), so only the
+ * role byte differs from a frame the library would produce.
+ * Flags: none.
+ * How it could pass falsely: if the hand-built sealer produced a bad tag, the
+ * refusals would pass for the wrong reason. The positive control guards that:
+ * the same sealer with the peer's role must reproduce the library's own
+ * ciphertext byte for byte and decrypt. */
+static int seal_raw(const uint8_t key[NODUS_CHANNEL_KEY_LEN], uint64_t counter,
+                    uint8_t role, const uint8_t *pt, size_t pt_len,
+                    uint8_t *out, size_t *out_len)
+{
+    uint8_t nonce[NODUS_CHANNEL_NONCE_LEN];
+    memset(nonce, 0, sizeof(nonce));
+    for (int i = 0; i < 8; i++) nonce[i] = (uint8_t)(counter >> (i * 8));
+    nonce[8] = role;
+    memcpy(out, nonce, sizeof(nonce));
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return -1;
+    int len = 0, ok = -1;
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, nonce) == 1 &&
+        EVP_EncryptUpdate(ctx, out + NODUS_CHANNEL_NONCE_LEN, &len, pt, (int)pt_len) == 1 &&
+        EVP_EncryptFinal_ex(ctx, out + NODUS_CHANNEL_NONCE_LEN + len, &len) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, NODUS_CHANNEL_TAG_LEN,
+                            out + NODUS_CHANNEL_NONCE_LEN + pt_len) == 1) {
+        *out_len = pt_len + NODUS_CHANNEL_OVERHEAD;
+        ok = 0;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
+static bool counters_zero(const nodus_channel_crypto_t *cc)
+{
+    for (int r = 0; r < NODUS_CHANNEL_ROLE_COUNT; r++)
+        if (cc->rx_counter[r] != 0) return false;
+    return true;
+}
+
+static void test_legacy_role_refused(void)
+{
+    TEST("role byte 0x00 refused, counters untouched");
+
+    uint8_t ss[32], nc[32], ns[32];
+    memset(ss, 0x5A, 32); memset(nc, 0x01, 32); memset(ns, 0x02, 32);
+
+    nodus_channel_crypto_t enc_cc, dec_cc;
+    CHECK(nodus_channel_crypto_init(&enc_cc, ss, nc, ns,
+                                     NODUS_CHANNEL_ROLE_INITIATOR) == 0, "enc init");
+    CHECK(nodus_channel_crypto_init(&dec_cc, ss, nc, ns,
+                                     NODUS_CHANNEL_ROLE_RESPONDER) == 0, "dec init");
+
+    const uint8_t msg[] = "legacy-role probe";
+    uint8_t lib_frame[128], hand_frame[128], out[128];
+    size_t lib_len = 0, hand_len = 0, out_len = 0;
+
+    /* Positive control: the hand-built sealer with the peer's role equals the
+     * library's counter-0 frame byte for byte; that frame is delivered last,
+     * so the counter checks below start from zero. */
+    CHECK(nodus_channel_encrypt(&enc_cc, msg, sizeof(msg), lib_frame,
+                                sizeof(lib_frame), &lib_len) == 0, "lib encrypt");
+    CHECK(seal_raw(dec_cc.key, 0, NODUS_CHANNEL_ROLE_INITIATOR, msg, sizeof(msg),
+                   hand_frame, &hand_len) == 0, "hand seal");
+    CHECK(hand_len == lib_len && memcmp(hand_frame, lib_frame, lib_len) == 0,
+          "hand-built sealer differs from the library's frame");
+
+    /* Valid tag, role 0x00 at a counter above zero: refused. */
+    CHECK(seal_raw(dec_cc.key, 5, 0x00, msg, sizeof(msg), hand_frame, &hand_len) == 0,
+          "seal legacy");
+    CHECK(nodus_channel_decrypt(&dec_cc, hand_frame, hand_len, out, sizeof(out),
+                                &out_len) != 0, "role 0x00 was accepted");
+    CHECK(counters_zero(&dec_cc), "a counter moved after a refused 0x00 frame");
+
+    /* Any other value outside INITIATOR / RESPONDER is refused too. */
+    CHECK(seal_raw(dec_cc.key, 0, 0x03, msg, sizeof(msg), hand_frame, &hand_len) == 0,
+          "seal role 3");
+    CHECK(nodus_channel_decrypt(&dec_cc, hand_frame, hand_len, out, sizeof(out),
+                                &out_len) != 0, "role 0x03 was accepted");
+    CHECK(counters_zero(&dec_cc), "a counter moved after a refused 0x03 frame");
+
+    /* The next valid frame still decrypts, and only the peer's slot moves. */
+    CHECK(nodus_channel_decrypt(&dec_cc, lib_frame, lib_len, out, sizeof(out),
+                                &out_len) == 0, "valid frame after the refusals");
+    CHECK(out_len == sizeof(msg) && memcmp(out, msg, sizeof(msg)) == 0, "plaintext");
+    CHECK(dec_cc.rx_counter[NODUS_CHANNEL_ROLE_INITIATOR] == 1 &&
+          dec_cc.rx_counter[0] == 0 &&
+          dec_cc.rx_counter[NODUS_CHANNEL_ROLE_RESPONDER] == 0,
+          "rx counters after the valid frame");
+
+    nodus_channel_crypto_clear(&enc_cc);
+    nodus_channel_crypto_clear(&dec_cc);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== Channel Crypto Tests ===\n\n");
@@ -419,6 +521,7 @@ int main(void)
     test_empty_payload();
     test_key_derivation_determinism();
     test_secure_clear();
+    test_legacy_role_refused();
 
     printf("\n=== Results: %d passed, %d failed ===\n",
            tests_passed, tests_failed);

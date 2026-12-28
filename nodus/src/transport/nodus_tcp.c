@@ -272,6 +272,123 @@ static int set_exclusiveaddruse(int fd) {
 }
 #endif
 
+/* ── Full pool: which connection to close (BUGS D-19) ────────────────
+ *
+ * The pure part, over plain arrays and without sockets (the rules are in
+ * nodus_tcp.h above nodus_evict_group_t): the longest-connected half of the
+ * candidates is protected; of the rest the network group with the most
+ * connections is chosen, between equal groups the one whose youngest member
+ * is the youngest of all; its youngest member is the one to close. */
+
+void nodus_evict_group_v4(const uint8_t a[4], nodus_evict_group_t *g) {
+    memset(g, 0, sizeof(*g));
+    g->family = 4;
+    g->b[0] = a[0];
+    g->b[1] = a[1];
+}
+
+void nodus_evict_group_v6(const uint8_t a[16], nodus_evict_group_t *g) {
+    static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (memcmp(a, mapped, sizeof(mapped)) == 0) {
+        nodus_evict_group_v4(a + 12, g);
+        return;
+    }
+    memset(g, 0, sizeof(*g));
+    g->family = 6;
+    memcpy(g->b, a, 4);
+}
+
+void nodus_evict_group_from_bucket(uint8_t family, const uint8_t key[8],
+                                   nodus_evict_group_t *g) {
+    if (family == 4) {
+        nodus_evict_group_v4(key, g);
+    } else if (family == 6) {
+        memset(g, 0, sizeof(*g));
+        g->family = 6;
+        memcpy(g->b, key, 4);
+    } else {
+        memset(g, 0, sizeof(*g));
+    }
+}
+
+typedef struct {
+    nodus_evict_group_t group;
+    uint64_t            seq;
+    size_t              idx;     /* position in the caller's array */
+} evict_item_t;
+
+/* Younger first (larger seq first); equal seq falls back to the caller's
+ * order so the result never depends on qsort's. */
+static int evict_cmp_young_first(const void *pa, const void *pb) {
+    const evict_item_t *a = pa, *b = pb;
+    if (a->seq != b->seq) return a->seq > b->seq ? -1 : 1;
+    if (a->idx != b->idx) return a->idx < b->idx ? -1 : 1;
+    return 0;
+}
+
+/* By group, and within a group younger first. */
+static int evict_cmp_group(const void *pa, const void *pb) {
+    const evict_item_t *a = pa, *b = pb;
+    int c = memcmp(&a->group, &b->group, sizeof(a->group));
+    if (c != 0) return c;
+    return evict_cmp_young_first(pa, pb);
+}
+
+int nodus_evict_select(const nodus_evict_cand_t *cands, size_t n) {
+    if (!cands || n == 0) return -1;
+    evict_item_t *w = malloc(n * sizeof(*w));
+    if (!w) return -1;
+    for (size_t i = 0; i < n; i++) {
+        w[i].group = cands[i].group;
+        w[i].seq = cands[i].seq;
+        w[i].idx = i;
+    }
+
+    /* Youngest first: the oldest n/2 end up last and are protected, so the
+     * first m = n - n/2 entries are the ones that can be chosen. */
+    qsort(w, n, sizeof(*w), evict_cmp_young_first);
+    size_t m = n - n / 2;
+
+    /* Runs of one group, each run youngest first. Most connections wins; on a
+     * tie the run whose first (youngest) member is the youngest of all. */
+    qsort(w, m, sizeof(*w), evict_cmp_group);
+    size_t best = 0, best_len = 0;
+    for (size_t i = 0; i < m; ) {
+        size_t j = i + 1;
+        while (j < m && memcmp(&w[j].group, &w[i].group, sizeof(w[i].group)) == 0)
+            j++;
+        size_t len = j - i;
+        if (len > best_len || (len == best_len && w[i].seq > w[best].seq)) {
+            best = i;
+            best_len = len;
+        }
+        i = j;
+    }
+
+    int chosen = (int)w[best].idx;
+    free(w);
+    return chosen;
+}
+
+/* One log line per NODUS_TCP_LOG_INTERVAL_MS at most. Counts the event; true
+ * when a line is due, with the events counted since the previous line. The
+ * clock is node-local logging housekeeping. */
+#define NODUS_TCP_LOG_INTERVAL_MS  10000
+
+#ifdef NODUS_TCP_LISTEN   /* only the accept paths log under pressure */
+static bool lograte_event(nodus_tcp_lograte_t *r, uint64_t *events) {
+    uint64_t now = nodus_time_mono_ms();
+    r->events++;
+    if (r->logged && now - r->last_ms < NODUS_TCP_LOG_INTERVAL_MS)
+        return false;
+    *events = r->events;
+    r->events = 0;
+    r->last_ms = now;
+    r->logged = true;
+    return true;
+}
+#endif
+
 /* ── Connection management ───────────────────────────────────────── */
 
 /* Phase 3: forward declarations so conn_free can release pending frames. */
@@ -1452,6 +1569,55 @@ static void handle_connect_complete(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
 
 #ifdef NODUS_TCP_LISTEN
 
+/* Which class a full pool evicts from (nodus_tcp_t.evict_when_full). */
+typedef enum { EVICT_CLASS_PLAIN, EVICT_CLASS_WS } evict_class_t;
+
+/* May `c` be closed to make room for a newcomer of class `cls`? Only a
+ * connection a listener of this transport accepted (accept_seq != 0) that is
+ * not a Unix-socket one, is not already closing (close_pending) or condemned
+ * (out_overflow), and — in the WebSocket class — has finished its Upgrade, so
+ * its real client address is known. */
+static bool evict_candidate(const nodus_tcp_conn_t *c, evict_class_t cls) {
+    if (!c || c->accept_seq == 0 || c->is_unix || c->close_pending ||
+        c->out_overflow)
+        return false;
+    return cls == EVICT_CLASS_WS ? (c->is_ws && c->ws_open) : !c->is_ws;
+}
+
+/* Close one connection of class `cls`, chosen by nodus_evict_select. Returns
+ * false if the class has no candidate (nothing is closed).
+ *
+ * The close goes through nodus_tcp_disconnect, so on_disconnect runs and the
+ * pool slot and count are released at once; the memory is parked until the
+ * outermost nodus_tcp_poll returns (poll_depth, "Deferred close" in
+ * nodus_tcp.h). Callers run inside that poll (handle_accept and
+ * handle_accept_ws are only reached from it) and never touch the closed
+ * connection again; on_disconnect is arbitrary code, so they re-read the pool
+ * state afterwards instead of trusting numbers taken before. */
+static bool evict_one(nodus_tcp_t *tcp, evict_class_t cls) {
+    nodus_evict_cand_t cands[NODUS_TCP_MAX_CONNS];
+    int slots[NODUS_TCP_MAX_CONNS];
+    size_t n = 0;
+    for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++) {
+        const nodus_tcp_conn_t *c = tcp->pool[i];
+        if (!evict_candidate(c, cls)) continue;
+        cands[n].group = c->group;
+        cands[n].seq = c->accept_seq;
+        slots[n++] = i;
+    }
+    int k = nodus_evict_select(cands, n);
+    if (k < 0) return false;
+
+    uint64_t closed = 0;
+    if (lograte_event(&tcp->evict_log, &closed))
+        QGP_LOG_WARN(LOG_TAG_TCP, "%s connections full: %llu connection(s) closed "
+                     "to admit new ones since the last line",
+                     cls == EVICT_CLASS_WS ? "WebSocket" : "plain",
+                     (unsigned long long)closed);
+    nodus_tcp_disconnect(tcp, tcp->pool[slots[k]]);
+    return true;
+}
+
 /* The plain listener's accept: the same code on Linux/Android (one call per
  * EPOLLIN of the level-triggered listener) and Windows (one call per poll in
  * which select reports the listener readable). Only the event registration
@@ -1462,7 +1628,9 @@ static void handle_accept(nodus_tcp_t *tcp) {
     int fd = sock_fit(accept(tcp->listen_fd, (struct sockaddr *)&addr, &addr_len));
     if (fd < 0) return;
 
-    if (tcp->count >= NODUS_TCP_MAX_CONNS) {
+    /* A transport that evicts decides below, after the per-address limit, so
+     * a newcomer refused by its own address costs nobody a connection. */
+    if (!tcp->evict_when_full && tcp->count >= NODUS_TCP_MAX_CONNS) {
         close(fd);
         return;
     }
@@ -1470,18 +1638,37 @@ static void handle_accept(nodus_tcp_t *tcp) {
     /* CRIT-5: Per-IP connection limit. WebSocket connections share this
      * pool but are counted separately (after their real IP is known, in
      * ws_try_upgrade) — decision 2026-09-25-web-wallet-nodus-send-transport
-     * "IP sayacı": 20 plain + 20 WS per IP. */
+     * "IP sayacı": 20 plain + 20 WS per IP. One walk also counts the plain
+     * class (connections this listener accepted) for the full check below. */
     char new_ip[64];
     inet_ntop(AF_INET, &addr.sin_addr, new_ip, sizeof(new_ip));
-    int ip_count = 0;
+    int ip_count = 0, plain_count = 0;
     for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++) {
-        if (tcp->pool[i] && !tcp->pool[i]->is_ws && !tcp->pool[i]->is_unix &&
-            strcmp(tcp->pool[i]->ip, new_ip) == 0)
-            ip_count++;
+        const nodus_tcp_conn_t *c = tcp->pool[i];
+        if (!c || c->is_ws || c->is_unix) continue;
+        if (c->accept_seq != 0) plain_count++;
+        if (strcmp(c->ip, new_ip) == 0) ip_count++;
     }
     if (ip_count >= NODUS_MAX_CONNS_PER_IP) {
         close(fd);
         return;
+    }
+
+    if (tcp->evict_when_full) {
+        /* With a WebSocket listener the plain class has the rest of the pool
+         * after the WebSocket share; without one, all of it. */
+        int plain_limit = tcp->ws_listen_fd >= 0
+                          ? NODUS_TCP_MAX_CONNS - NODUS_WS_MAX_CONNS
+                          : NODUS_TCP_MAX_CONNS;
+        if (plain_count >= plain_limit || tcp->count >= NODUS_TCP_MAX_CONNS) {
+            /* Full: close one plain connection instead of the newcomer. No
+             * candidate, or still no room after on_disconnect ran: refuse. */
+            if (!evict_one(tcp, EVICT_CLASS_PLAIN) ||
+                tcp->count >= NODUS_TCP_MAX_CONNS) {
+                close(fd);
+                return;
+            }
+        }
     }
 
     set_nonblocking(fd);
@@ -1495,6 +1682,8 @@ static void handle_accept(nodus_tcp_t *tcp) {
     conn->state = NODUS_CONN_CONNECTED;
     conn->port = ntohs(addr.sin_port);
     snprintf(conn->ip, sizeof(conn->ip), "%s", new_ip);
+    conn->accept_seq = ++tcp->accept_counter;
+    nodus_evict_group_v4((const uint8_t *)&addr.sin_addr, &conn->group);
     conn->connected_at = nodus_time_now();
     conn->last_activity = conn->connected_at;
 
@@ -1723,6 +1912,7 @@ static bool ws_try_upgrade(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
 
     snprintf(conn->ip, sizeof(conn->ip), "%s", res.real_ip);
     conn->ws_bucket = bucket;
+    nodus_evict_group_from_bucket(bucket.family, bucket.key, &conn->group);
     nodus_ws_parser_init(&conn->ws);
     conn->ws_open = true;
     QGP_LOG_INFO(LOG_TAG_TCP, "ws: upgrade ok slot=%d ip=%s%s",
@@ -1917,7 +2107,7 @@ static void handle_accept_ws(nodus_tcp_t *tcp) {
     int fd = accept(tcp->ws_listen_fd, (struct sockaddr *)&addr, &addr_len);
     if (fd < 0) return;
 
-    if (tcp->count >= NODUS_TCP_MAX_CONNS) {
+    if (!tcp->evict_when_full && tcp->count >= NODUS_TCP_MAX_CONNS) {
         close(fd);
         return;
     }
@@ -1935,15 +2125,29 @@ static void handle_accept_ws(nodus_tcp_t *tcp) {
         if (!c->ws_open)
             handshaking++;
     }
-    if (ws_total >= NODUS_WS_MAX_CONNS) {
-        QGP_LOG_WARN(LOG_TAG_TCP, "ws: %d WebSocket connections open, new connection refused",
-                     ws_total);
-        close(fd);
-        return;
+    uint64_t refused = 0;   /* refusals since the last log line */
+    if (ws_total >= NODUS_WS_MAX_CONNS || tcp->count >= NODUS_TCP_MAX_CONNS) {
+        /* The WebSocket share (or the pool) is full. A transport that evicts
+         * closes one OPEN WebSocket connection instead — unless too many
+         * Upgrades are pending, which refuses the newcomer without costing
+         * anyone a connection. Its real address is unknown until its own
+         * Upgrade, so the per-address check cannot come first here. */
+        if (!tcp->evict_when_full || handshaking >= NODUS_WS_MAX_HANDSHAKING ||
+            !evict_one(tcp, EVICT_CLASS_WS) ||
+            tcp->count >= NODUS_TCP_MAX_CONNS) {
+            if (lograte_event(&tcp->ws_full_log, &refused))
+                QGP_LOG_WARN(LOG_TAG_TCP, "ws: %d WebSocket connections open, "
+                             "%llu new connection(s) refused since the last line",
+                             ws_total, (unsigned long long)refused);
+            close(fd);
+            return;
+        }
     }
     if (handshaking >= NODUS_WS_MAX_HANDSHAKING) {
-        QGP_LOG_WARN(LOG_TAG_TCP, "ws: %d upgrades pending, new connection refused",
-                     handshaking);
+        if (lograte_event(&tcp->ws_upgrade_log, &refused))
+            QGP_LOG_WARN(LOG_TAG_TCP, "ws: %d upgrades pending, %llu new "
+                         "connection(s) refused since the last line",
+                         handshaking, (unsigned long long)refused);
         close(fd);
         return;
     }
@@ -1962,6 +2166,7 @@ static void handle_accept_ws(nodus_tcp_t *tcp) {
         conn->ip[0] = '\0';
     conn->connected_at = nodus_time_now();
     conn->last_activity = conn->connected_at;
+    conn->accept_seq = ++tcp->accept_counter;   /* its group is set at Upgrade */
     conn->is_ws = true;
     conn->ws_open = false;
     nodus_ws_parser_init(&conn->ws);

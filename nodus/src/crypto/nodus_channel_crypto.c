@@ -34,8 +34,8 @@ int nodus_channel_crypto_init(nodus_channel_crypto_t *cc,
     if (!cc || !shared_secret || !nonce_c || !nonce_s)
         return -1;
 
-    /* C1: we must never emit the legacy all-zero fixed field — that is what a
-     * pre-fix peer uses, and picking it would collide with them. */
+    /* C1: we must never emit the legacy all-zero fixed field — decrypt refuses
+     * it, so the peer would drop every frame we sent. */
     if (role != NODUS_CHANNEL_ROLE_INITIATOR &&
         role != NODUS_CHANNEL_ROLE_RESPONDER) {
         QGP_LOG_ERROR(LOG_TAG, "init: invalid role %d", (int)role);
@@ -195,18 +195,24 @@ int nodus_channel_decrypt(nodus_channel_crypto_t *cc,
         msg_counter = (msg_counter << 8) | nonce[i];
     uint8_t msg_role = nonce[8];
 
-    /* C1 reflection guard. Both directions share one key, and the receiver must
-     * accept whatever role the wire carries (a legacy peer sends 0x00, an
-     * upgraded peer sends the opposite role) — that is what keeps the migration
-     * coordination-free. The one thing we can always reject is our OWN role: a
-     * node never legitimately receives a frame it could have sent. Without this,
-     * an on-path attacker could reflect our own ciphertext back at us and it
+    /* Valid wire roles are INITIATOR and RESPONDER only. 0x00 was what peers
+     * before 0.18.12 sent; those versions cannot open a session with a
+     * current node any more, so a frame carrying it is refused here, before
+     * any decryption and without touching a counter. Any other value is
+     * refused the same way. */
+    if (msg_role != NODUS_CHANNEL_ROLE_INITIATOR &&
+        msg_role != NODUS_CHANNEL_ROLE_RESPONDER) {
+        QGP_LOG_ERROR(LOG_TAG, "Invalid role byte 0x%02x in nonce",
+                      (unsigned)msg_role);
+        return -1;
+    }
+
+    /* C1 reflection guard. Both directions share one key, so the receiver
+     * accepts exactly one role: the OPPOSITE of its own. A node never
+     * legitimately receives a frame it could have sent. Without this, an
+     * on-path attacker could reflect our own ciphertext back at us and it
      * would authenticate (same key) and dispatch as peer-origin, and its counter
-     * would advance our replay window against the real peer.
-     *
-     * Residual (documented): legacy<->legacy (both 0x00) stays unguarded until
-     * both ends upgrade; an upgraded node is guarded even when talking to a
-     * legacy peer. */
+     * would advance our replay window against the real peer. */
     if (msg_role == cc->my_role) {
         QGP_LOG_ERROR(LOG_TAG,
                       "Reflection rejected: frame carries OUR role=0x%02x "
@@ -215,14 +221,8 @@ int nodus_channel_decrypt(nodus_channel_crypto_t *cc,
         return -1;
     }
 
-    if (msg_role >= NODUS_CHANNEL_ROLE_COUNT) {
-        QGP_LOG_ERROR(LOG_TAG, "Invalid role byte 0x%02x in nonce",
-                      (unsigned)msg_role);
-        return -1;
-    }
-
-    /* Replay window is tracked PER role, so the peer's stream and a legacy
-     * stream cannot advance each other's baseline. */
+    /* Replay window is tracked PER role (indexed by the role byte), so the
+     * two directions cannot advance each other's baseline. */
     if (msg_counter < cc->rx_counter[msg_role]) {
         QGP_LOG_ERROR(LOG_TAG,
                       "Replay detected: role=0x%02x counter=%llu < expected=%llu cc=%p tx=%llu",
