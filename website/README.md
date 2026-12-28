@@ -1071,3 +1071,9 @@ Corrected as well: the storage node's bond. The site, the Wiki and Scan said 1,0
 since block 308573 (chain setting 21, voted in block 307845; `docs/plans/decisions/2026-10-22-storage-bond-100k.md`), read again
 on 2026-12-29 from `/api/governance` and from a live node's `chain_config_history`. The programs read the bond from the chain and
 were right.
+
+**2026-12-29 — `install-node.sh` names the storage bond in force, and the Wiki prints its new checksum.** The script's
+closing text said 1,000,000 NODUS; the bond is 100,000 NODUS. The script's SHA-256 in `wiki/content.mjs` (both languages) is
+now `81c3d3c069aed44c298fe3664807b329af157250df46b1a173436ab72a3edab5`; the page and the search index are rebuilt.
+`test/install-node-checksum.test.mjs` fails when the script changes and the printed value does not. The script and the Wiki
+have to be uploaded together.
