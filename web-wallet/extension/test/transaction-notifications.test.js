@@ -164,3 +164,12 @@ test('Algorand uses its PQ display name and drains pending/final notification qu
   assert.equal(f.shown.length,2);assert.ok(f.shown.every(note=>note.message.startsWith('Algorand (mainnet)')));
   assert.equal(f.scheduled.has(TRANSACTION_NOTIFICATIONS_ALARM),false);
 });
+
+// Final review, 2026-12-29: a payment that ends as "could not be checked" may have been made. "unverified" and an id told nobody that.
+test('a payment that could not be checked says so in plain words, and what to do before sending again', async t => {
+  const f = fixture(), notifier = await createTransactionNotifications(f.options); t.after(() => notifier.destroy());
+  await notifier.observe([row()]); await notifier.observe([row('nodus', 'unverified')]);
+  assert.equal(f.shown.at(-1).title, 'Nodus Connect — could not be checked');
+  assert.match(f.shown.at(-1).message, /^It could not be checked whether this was carried out\. Ask the recipient before you send it again\.\n/);
+  assert.ok(f.shown.at(-1).message.endsWith(row().hash));
+});

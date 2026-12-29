@@ -11,7 +11,7 @@ import {validCkbPending} from './pq/ckb-pending.js';
 import {asentumTransferBody} from './pq/asentum-sign.js';
 import {validateAsentumSignedPayload} from './pq/asentum-recovery.js';
 import {observeAsentumSubmission} from './pq/asentum-transfer.js';
-import { validCreated } from './nodus/coin-proofs.js';
+import { validCreated, validOrigins } from './nodus/coin-proofs.js';
 import { CHAINS } from './config.js';
 import { rpc, request, endpointUrl, formatUnits } from './core.js';
 import { observeSplendorSubmission } from './pq/splendor-transfer.js';
@@ -155,6 +155,8 @@ export function recordActivity(transfer, details) {
     if (typeof details.base === 'string' && /^(0|[1-9]\d{0,19})$/.test(details.base)) record.base = details.base;
     // the height each input was proven present at, from the coin book when the record is made (plan 9.3): known from the first check on
     if (Array.isArray(details.proven) && details.proven.length === details.inputs.length && details.proven.every(h => Number.isSafeInteger(h) && h >= 0) && details.proven.some(h => h > 0)) record.proven = [...details.proven];
+    // which coin each of them was, for the proven ones: it never changes once the record is made (src/nodus/coin-proofs.js inputState)
+    if (record.proven && validOrigins(details.origins, details.inputs)) record.origins = [...details.origins];
     // which kind of transaction it is, for the words of its end ("Delegation made: checked."); kept with the saved record
     if (PROOF_KINDS.includes(details.proofKind)) record.proofKind = details.proofKind;
     if (details.leaves && typeof details.leaves === 'object') record.leaves = details.leaves;

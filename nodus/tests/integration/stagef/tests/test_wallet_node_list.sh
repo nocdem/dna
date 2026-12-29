@@ -91,7 +91,7 @@
 #     (hours); otherwise the parts that need the storage node in the list
 #     (a: "the storage node is in it", b, g) say "99 needs an epoch change"
 #     by name.
-#   * what a part cannot do is 99 with its reason (d4 on two surfaces, g2).
+#   * what a part cannot do is 99 with its reason (g2).
 #
 # WHAT IT LEAVES BEHIND: this script takes back what it changed, in an EXIT
 # trap and in the order: the eighth node stopped, the eight Caddy processes

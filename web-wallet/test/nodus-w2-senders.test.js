@@ -230,12 +230,13 @@ for (const kind of KINDS) {
       : [{ id: CHANGE_ID, amount: change, self: true, index: 3 }]);
     assert.equal(details.refund, REFUND); assert.equal(details.proofKind, kind.proofKind);
     assert.deepEqual(details.inputs, [hex(1)]); assert.deepEqual(details.proven, [990]);
+    assert.deepEqual(details.origins, [hex(0x41).slice(0, 32)], 'and which coin it was: the transaction that made it');
     assert.equal(details.base, '1000', 'the verified height the expiry counts from');
   });
 
   test(`${kind.id}: no proven coin: the record has no proven heights`, async () => {
     const { details } = await confirmed(kind, world(kind, { book: createCoinBook() }));
-    assert.equal(details.proven, undefined);
+    assert.equal(details.proven, undefined); assert.equal(details.origins, undefined, 'a listing alone does not say which coin it is');
   });
 }
 

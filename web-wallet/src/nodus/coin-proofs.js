@@ -55,7 +55,8 @@ export const PROOF_TEXTS = Object.freeze({
 // ── the decision of 9.1 ─────────────────────────────────────────────────────────────────────────────────────────────
 // states: one of PRESENT, DIFFERENT, GONE, ABSENT_NOT_AFTER, ABSENT_NEVER_SEEN (src/nodus/light.js COIN_STATE), each
 // counted only when the proof's class was RIGHT (the caller does not pass anything else).
-//   inputs   the states of the input coins, in the record's order
+//   inputs   the states of the input coins, in the record's order, as inputState gives them (below): PRESENT is the very coin the
+//            payment was to spend; REMADE and THERE are a coin with its id that is not, or not known to be, that coin
 //   created  the states of the coins this payment creates ([] = this kind of record has no list of them)
 //   refund   the state of the refund coin, or null when it was not asked
 //   h        the height of the proof; expiry E (BigInt or number); sentHeight: the verified height the expiry counts
@@ -63,23 +64,41 @@ export const PROOF_TEXTS = Object.freeze({
 //            said (null = nothing)
 // -> { step, final: null | 'confirmed' | 'failed' | 'expired' | 'unverified', status, note, free: [index of an input],
 //      resend: boolean }
-// A coin is freed only when the proof found its id in the state (PRESENT, or DIFFERENT: the id is there, only the fields the
-// wallet expected are not its own). At or after E that is enough: a payment that was carried out would have used the coin up,
-// and its id would be gone. DIFFERENT is not a rare case: after a restart, or when the connected node listed the coin with
-// wrong fields, the wallet does not know the coin's fields; without this the coins of such a payment would stay held for ever.
+// TWO QUESTIONS, answered apart:
+//   "Was the payment made?" Only PRESENT says no, at or after E: the coin it was to spend is still there. An id alone says nothing:
+//     a coin's id is made of its owner and a seed anybody can read in the transaction that made it, and the chain lets an id come
+//     back once its coin was spent. So whoever was paid could spend at once, send the payer a coin with the id of a used-up input,
+//     and the payer would read "not carried out" and pay again (plan 9.1: always the whole leaf, never presence alone).
+//   "Which coins may be used again?" At or after E every coin whose id is there: the payment can take none of them any more. Without
+//     this the coins of a payment whose inputs the wallet cannot tell apart would stay held for ever.
 // ABSENT_NEVER_SEEN says nothing (a coin that was never proven may never have existed), GONE says it is spent, and
 // ABSENT_NOT_AFTER (absent in a proof that is not newer than the one that found it) asks for another proof.
+//
+// inputState: what the module says about an input, read against the coin the payment was built with. `origin`: the start of the id of
+// the transaction that made that coin, kept in the record when the coin was PROVEN before the payment left the wallet (originOf; '' =
+// it was not); a transaction id never comes twice, so another one is another coin. `txHash`: the transaction in the leaf that was compared.
+//   PRESENT and the same transaction -> PRESENT; another one -> REMADE (the coin of the payment was spent); no origin -> THERE
+export const ORIGIN_CHARS = 32;               // 128 of the 512 bits: nobody finds a transaction whose id begins like a given one
+export const originOf = txHash => (typeof txHash === 'string' && HEX128.test(txHash) ? txHash.slice(0, ORIGIN_CHARS) : '');
+export const validOrigins = (origins, inputs) => Array.isArray(origins) && Array.isArray(inputs) && origins.length === inputs.length &&
+  origins.every(o => o === '' || (typeof o === 'string' && o.length === ORIGIN_CHARS && /^[0-9a-f]+$/.test(o))) && origins.some(o => o !== '');
+export function inputState(state, origin, txHash) {
+  if (state !== 'PRESENT') return state;
+  if (!origin) return 'THERE';
+  return originOf(txHash) === origin ? 'PRESENT' : 'REMADE';
+}
+const IS_THERE = ['PRESENT', 'REMADE', 'THERE', 'DIFFERENT'];
 export function judgePayment({ inputs, created = [], refund = null, h, expiry, sentHeight = 0, lastResend = 0, reportedBlock = null }) {
   const E = BigInt(expiry), H = BigInt(h);
-  const at = state => inputs.map((s, i) => (s === state ? i : -1)).filter(i => i >= 0);
-  const present = at('PRESENT'), gone = at('GONE');
-  // the inputs whose id is in the state, whatever fields the wallet expected
-  const there = inputs.map((s, i) => (s === 'PRESENT' || s === 'DIFFERENT' ? i : -1)).filter(i => i >= 0);
+  const at = (...states) => inputs.map((s, i) => (states.includes(s) ? i : -1)).filter(i => i >= 0);
+  // `present`: the payment's own coins that are still there; `gone`: those that were spent; `there`: every input whose id is there
+  const present = at('PRESENT'), gone = at('GONE', 'REMADE'), there = at(...IS_THERE);
   const base = { free: [], resend: false };
   const pendingStatus = reportedBlock !== null ? 'included' : 'pending';
   // step 3: a coin this payment created is there with exactly the expected leaf
   if (created.some(s => s === 'PRESENT')) {
-    return { ...base, step: 3, final: 'confirmed', status: 'confirmed', note: PROOF_TEXTS.made };
+    // its inputs are used up: a coin that is there under one of their ids is another one and free
+    return { ...base, step: 3, final: 'confirmed', status: 'confirmed', note: PROOF_TEXTS.made, free: there };
   }
   // step 4: the refund coin of a failed payment is there; the input coins that are still there are free
   if (refund === 'PRESENT') {
@@ -89,8 +108,8 @@ export function judgePayment({ inputs, created = [], refund = null, h, expiry, s
   if (gone.length > 0) {
     if (H >= E) {
       // another input is still there: the payment needs all its inputs and no block after E may contain it (step 7)
-      if (there.length > 0) return { ...base, step: 7, final: 'expired', status: 'expired', note: PROOF_TEXTS.notCarried, free: there };
-      return { ...base, step: 5, final: 'unverified', status: 'unverified', note: reportedBlock !== null ? PROOF_TEXTS.spentReport(reportedBlock) : PROOF_TEXTS.spent };
+      if (present.length > 0) return { ...base, step: 7, final: 'expired', status: 'expired', note: PROOF_TEXTS.notCarried, free: there };
+      return { ...base, step: 5, final: 'unverified', status: 'unverified', note: reportedBlock !== null ? PROOF_TEXTS.spentReport(reportedBlock) : PROOF_TEXTS.spent, free: there };
     }
     // before E: nothing is sent again, the payment goes on being checked
     return { ...base, step: 5, final: null, status: pendingStatus, note: reportedBlock !== null ? PROOF_TEXTS.spentReport(reportedBlock) : PROOF_TEXTS.spent };
@@ -98,14 +117,15 @@ export function judgePayment({ inputs, created = [], refund = null, h, expiry, s
   // no input is gone
   if (H >= E) {
     // at or after E: an input that is still there proves that the payment cannot be carried out any more (step 7)
-    if (there.length > 0) return { ...base, step: 7, final: 'expired', status: 'expired', note: PROOF_TEXTS.freeAgain(E), free: there };
+    if (present.length > 0) return { ...base, step: 7, final: 'expired', status: 'expired', note: PROOF_TEXTS.freeAgain(E), free: there };
     // a coin that was proven there before is absent in a proof that is not newer: the next proof decides
     if (at('ABSENT_NOT_AFTER').length > 0) return { ...base, step: 9, final: null, status: pendingStatus, note: PROOF_TEXTS.noProof };
-    // no input is proven there and none is gone: nothing can be concluded (step 8)
-    return { ...base, step: 8, final: 'unverified', status: 'unverified', note: PROOF_TEXTS.unknown };
+    // no input is known to be the payment's own coin and none is gone: nothing can be concluded about the payment (step 8)
+    return { ...base, step: 8, final: 'unverified', status: 'unverified', note: PROOF_TEXTS.unknown, free: there };
   }
   // before E and every input is there: send again to another validator, after 6 verified blocks and then every 6 (step 6)
-  const all = present.length === inputs.length && inputs.length > 0;
+  // (THERE counts here: sending the same bytes again can pay nothing twice)
+  const all = at('PRESENT', 'THERE').length === inputs.length && inputs.length > 0;
   const from = Math.max(Number(lastResend) || 0, Number(sentHeight) || 0);
   if (all && sentHeight > 0 && Number(H) >= from + RESEND_EVERY_BLOCKS) {
     return { ...base, step: 6, final: null, status: pendingStatus, note: reportedBlock !== null ? PROOF_TEXTS.seen(reportedBlock) : PROOF_TEXTS.waiting(E), resend: true };
@@ -155,12 +175,14 @@ export function createCoinBook(saved) {
     // proof keeps both (a coin does not become foreign, and its first height does not move). In memory every coin counts: the
     // limit of BOOK_MAX_COINS is for the saved list only (toSaved).
     prove(id, leaf, height, { own = false } = {}) {
-      const before = coins.get(id);
+      const known = coins.get(id);
+      // the same id made by another transaction is another coin: nothing of the old one is kept
+      const before = known && known.txHash === leaf.txHash && known.outputIndex === leaf.outputIndex ? known : undefined;
       const next = {
         amount: String(leaf.amount), tokenId: leaf.tokenId ?? ZERO128, txHash: leaf.txHash, outputIndex: leaf.outputIndex, unlockBlock: String(leaf.unlockBlock ?? '0'),
         height: Number(height), first: before ? before.first : Number(height), own: own || before?.own === true
       };
-      if (!before || JSON.stringify(before) !== JSON.stringify(next)) { coins.set(id, next); version++; if (!before) moves++; }
+      if (!known || JSON.stringify(known) !== JSON.stringify(next)) { coins.set(id, next); version++; if (!before) moves++; }
       return true;
     },
     forget(id) { if (coins.delete(id)) { version++; moves++; } },
@@ -222,9 +244,11 @@ export function markProvenIncoming(rows, book) {
     if (row.dir !== 'in' || typeof row.units !== 'string' || row.units === '0') return row;
     const token = typeof row.token === 'string' && HEX128.test(row.token) ? row.token : ZERO128;
     // A line of block N counts only with a coin that is NOT the wallet's own (change, refund) and was first proven at or after N:
-    // an invented line cannot borrow the proof of a coin the wallet knew before. What this cannot tell: the leaf holds no block
-    // number, so for coins first seen when a wallet is opened on a new device it says only that the coin is there, not since
-    // when; the block and the payer of a line stay what one node reported (plan 9, "Account history").
+    // an invented line of a NEW block cannot borrow the proof of a coin the wallet knew before. What this cannot tell: N is the
+    // node's word, so an invented line of an OLD block can stand in the place of the true line of an old coin of the same amount
+    // (each coin counts for one line); and the leaf holds no block number, so for coins first seen when a wallet is opened on a
+    // new device it says only that the coin is there, not since when. The block and the payer of a line stay what one node
+    // reported (plan 9, "Account history").
     const block = /^(0|[1-9]\d{0,15})$/.test(String(row.height)) ? Number(row.height) : Infinity;
     for (const [id, coin] of book.entries()) {
       if (used.has(id) || coin.own || coin.amount !== row.units || coin.tokenId !== token || coin.first < block) continue;
@@ -381,13 +405,15 @@ export function createPaymentProofs(ctx) {
     const refundWanted = typeof row.refund === 'string' && HEX128.test(row.refund);
     const created = validCreated(row.created) ? row.created : [];
     // the refund coin's amount is taken from the coin list (the node's word) and confirmed by the proof (plan 9.1 step 4)
-    let listed = new Map();
+    let listed = new Map(), noListing = false;
     try {
       const listing = await client.list();
       listed = new Map((listing.coins ?? []).map(c => [c.nullifier, c]));
-    } catch { /* no listing: the refund coin is not asked */ }
+    } catch { noListing = true; /* the refund coin is not asked */ }
     const address = ctx.address;
     if (typeof address !== 'string' || !HEX128.test(address)) return { unavailable: 'no-address' };
+    // An input whose leaf only a listing can tell cannot be told apart without one: that must not end a payment.
+    if (noListing && inputs.some(id => !book.has(id) && !row.leaves?.[id])) return { unavailable: 'no-listing' };
     const keys = [], expect = [];
     const add = (id, leaf) => { keys.push(hexToBytes(id)); expect.push(leaf); };
     inputs.forEach((id, i) => add(id, book.leaf(id, address) ?? inputLeaf(row, id, listed.get(id), address, Number(row.proven?.[i]) || 0) ?? unknownLeaf(id, address, Number(row.proven?.[i]) || 0)));
@@ -402,21 +428,24 @@ export function createPaymentProofs(ctx) {
     const result = await askCoins(keys, expect, { owner: row.hash });
     if (result.unavailable) return result;
     const states = result.states;
+    // an input counts as "still there" only as the very coin the payment was built with
+    const own = inputs.map((id, i) => inputState(states[i], row.origins?.[i] ?? '', bytesToHex(expect[i].txHash)));
     const judged = judgePayment({
-      inputs: states.slice(0, inputs.length), created: states.slice(inputs.length, inputs.length + created.length),
+      inputs: own, created: states.slice(inputs.length, inputs.length + created.length),
       refund: refundAt >= 0 ? states[refundAt] : null, h: result.height, expiry: row.expiryHeight,
       sentHeight: Number(row.base ?? 0), lastResend: Number(row.lastResend ?? 0), reportedBlock
     });
     remember(row, inputs, created, states, expect, result.height, refundAt);
     // A payment that was carried out used all its inputs up. A node that showed it as carried out in a block at or below the
-    // proof's height, while an input is proven there, showed a false page (plan 9.1; the scan reports only successful ones).
-    if (reportedBlock !== null && reportedBy !== '' && BigInt(reportedBlock) <= BigInt(result.height) && states.slice(0, inputs.length).includes('PRESENT')) {
+    // proof's height, while an input (that very coin, not one that came back under its id) is proven there, showed a false page
+    // (plan 9.1; the scan reports only successful ones).
+    if (reportedBlock !== null && reportedBy !== '' && BigInt(reportedBlock) <= BigInt(result.height) && own.includes('PRESENT')) {
       log('a node showed a payment as made that was not');
       ctx.markBad?.(reportedBy);
     }
     // the heights each input was proven present at (0 = not proven there): saved with the record (9.3)
     const proven = inputs.map((id, i) => (states[i] === 'PRESENT' ? Number(result.height) : (Number(row.proven?.[i]) || 0)));
-    return { ...judged, height: result.height, states, proven };
+    return { ...judged, height: result.height, states: [...own, ...states.slice(inputs.length)], proven };
   }
 
   // The leaf of an input coin from what this tab saw when it built the payment (kept in memory on the record, never
@@ -597,8 +626,8 @@ export function createPaymentProofs(ctx) {
     return { checking: unproven(), ...(unavailable ? { unavailable } : {}), ...(open ? { missingOpen: true } : {}) };
   }
 
-  // -> whether a missing coin is still open (no answer yet: asked again later). GONE: the coin leaves the book. PRESENT: it stays, and the node that left it out is marked when the proof is of
-  // the listing's height or a later one (a coin spent after the listing says nothing about the node); no answer: it stays, and is
+  // -> whether a missing coin is still open (no answer yet: asked again later). GONE: the coin leaves the book. PRESENT: it stays, and the node that left it out is marked when the coin was
+  // proven at or below the listing's height and is there at it or later (a coin spent after the listing, or made after the node's tip, says nothing about the node); no answer: it stays, and is
   // asked again at the next listing. The coins of a payment that is not final are left to that payment's own check.
   function missingFrom(listedIds) {
     const pending = ctx.pendingInputs?.() ?? new Set();
@@ -623,7 +652,11 @@ export function createPaymentProofs(ctx) {
       missing.forEach(([id], i) => {
         if (result.states[i] === 'GONE') book.forget(id);
       });
-      if (result.states.includes('PRESENT') && listedHeight !== null && BigInt(result.height) >= BigInt(listedHeight)) {
+      // The coin was there at the listing's height only when it was proven at or below it and is there at or above it: a node that is a
+      // block behind does not list a coin made after its tip, and that is no lie.
+      const leftOut = listedHeight !== null && BigInt(result.height) >= BigInt(listedHeight) &&
+        missing.some(([, coin], i) => result.states[i] === 'PRESENT' && BigInt(coin.first) <= BigInt(listedHeight));
+      if (leftOut) {
         log('a node left out a coin that is there');
         if (lister !== '') ctx.markBad?.(lister);
       }

@@ -4,8 +4,9 @@
 // WHAT EACH PROVES
 //   judgePayment        every step of the table of 9.1 as the plan words it (1 waiting, 2 included, 3 made, 4 failed with the
 //                       refund coin, 5 a coin was spent, 6 send again after 6 and then every 6 blocks, 7 not carried out,
-//                       8 no conclusion, 9 no proof); only a coin whose id is in the state is freed (PRESENT, and DIFFERENT
-//                       once the payment cannot be carried out any more); ABSENT_* / GONE never are.
+//                       8 no conclusion, 9 no proof); only a coin whose id is in the state is freed, once the payment cannot be
+//                       carried out any more; ABSENT_* / GONE never are. "Not carried out" is said only when the very coin the
+//                       payment was built with is still there (inputState), not when another one came back under its id.
 //   a liar              a node that says "included" (and "expired") while the proof says the coins are gone or present:
 //                       the record is not made, and no coin is freed on the node's word. The test counts the node's answers
 //                       (`asked`, `scans`) so that a pass cannot come from a node that was never asked.
@@ -22,7 +23,7 @@
 // this way (a test program in front of a real node is the H1 package). They leave nothing behind.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { judgePayment, PROOF_TEXTS, createPaymentProofs, createCoinBook, fromSavedCoins, markProvenIncoming, leafOf, hexToBytes, FRESH_SECONDS, RESEND_EVERY_BLOCKS } from '../src/nodus/coin-proofs.js';
+import { judgePayment, inputState, originOf, validOrigins, PROOF_TEXTS, createPaymentProofs, createCoinBook, fromSavedCoins, markProvenIncoming, leafOf, hexToBytes, FRESH_SECONDS, RESEND_EVERY_BLOCKS } from '../src/nodus/coin-proofs.js';
 import { checkNodusActivity, lockedInputs, resolveChainName, NAME_NOT_CONFIRMED_TEXT, balances, expiryHeightFor } from '../src/adapters/nodus.js';
 
 const hex = (n, len = 128) => n.toString(16).padStart(2, '0').repeat(len / 2);
@@ -106,11 +107,12 @@ test('judgePayment step 8 and "no conclusion": a coin that was never proven and 
 });
 
 // Fails on the code before the change: an input whose fields the wallet did not know (after a restart, or listed wrongly by the
-// node) was DIFFERENT, the record ended as "could not be checked" and its coins stayed held for ever.
+// node) was DIFFERENT, the record ended as "could not be checked" and its coins stayed held for ever. The coins come free; what
+// became of the payment stays "could not be checked" (the next test says why).
 test('judgePayment: a coin whose id is in the state after the expiry is free, whatever fields the wallet expected; an absent one never', () => {
   for (const state of ['GONE', 'ABSENT_NOT_AFTER', 'ABSENT_NEVER_SEEN']) assert.deepEqual(judge({ inputs: [state, state], h: E + 3 }).free, [], state);
   const other = judge({ inputs: ['DIFFERENT', 'DIFFERENT'], h: E });
-  assert.deepEqual([other.step, other.final, other.free], [7, 'expired', [0, 1]]);
+  assert.deepEqual([other.step, other.final, other.free, other.note], [8, 'unverified', [0, 1], PROOF_TEXTS.unknown]);
   assert.deepEqual(judge({ inputs: ['DIFFERENT', 'GONE'], h: E }).free, [0]);
   assert.deepEqual(judge({ inputs: ['GONE', 'DIFFERENT'], refund: 'PRESENT' }).free, [1]);
   const early = judge({ inputs: ['DIFFERENT', 'DIFFERENT'], h: E - 1 });
@@ -118,6 +120,39 @@ test('judgePayment: a coin whose id is in the state after the expiry is free, wh
   // absent in a proof that is not newer than the one that found it: no end, the next proof decides
   const again = judge({ inputs: ['ABSENT_NOT_AFTER', 'ABSENT_NEVER_SEEN'], h: E + 1 });
   assert.deepEqual([again.final, again.status, again.note], [null, 'pending', PROOF_TEXTS.noProof]);
+});
+
+// Final review, 2026-12-29 (tasks/node-list/final/redteam-wallet.md, finding 1). The chain lets the id of a spent coin come back: the
+// recipient of a payment without change spends at once, then sends the payer a coin with the id of one of the payment's inputs.
+// Fails on the code before the change: the wallet said "Not carried out ...; its coins are free again" of a payment that was made.
+test('judgePayment: a coin that came back under the id of a spent input never says "not carried out"; it can be spent all the same', () => {
+  for (const state of ['REMADE', 'THERE', 'DIFFERENT']) {
+    const end = judge({ inputs: [state], h: E, reportedBlock: null });
+    assert.deepEqual([end.final, end.status, end.free], ['unverified', 'unverified', [0]], state);
+    assert.doesNotMatch(end.note, /Not carried out|free again/, state);
+    assert.deepEqual([judge({ inputs: [state], h: E - 1 }).final, judge({ inputs: [state], h: E - 1 }).free], [null, []], `${state} before E`);
+    // one of the payment's own coins is still there: that proves it was not carried out, and every coin that is there is free
+    assert.deepEqual([judge({ inputs: [state, 'PRESENT'], h: E }).final, judge({ inputs: [state, 'PRESENT'], h: E }).free], ['expired', [0, 1]], state);
+  }
+  assert.equal(judge({ inputs: ['REMADE'], h: E }).note, PROOF_TEXTS.spent, 'the coin the payment was to spend is spent');
+  assert.equal(judge({ inputs: ['GONE', 'REMADE'], h: E }).final, 'unverified');
+  assert.equal(judge({ inputs: ['REMADE'], h: E, refund: 'PRESENT' }).final, 'failed', 'the refund coin decides first');
+  const made = judge({ inputs: ['REMADE', 'GONE'], h: 1010, created: ['PRESENT'] });
+  assert.deepEqual([made.final, made.free], ['confirmed', [0]], 'so does a coin the payment made; the other coin under the id is not held by it');
+  // sending again: only while nothing says that a coin was spent; a coin that was not proven when the payment was built may be sent again
+  assert.equal(judge({ inputs: ['PRESENT', 'REMADE'], h: 1020 }).resend, false);
+  assert.equal(judge({ inputs: ['PRESENT', 'THERE'], h: 1020 }).resend, true);
+});
+test('inputState: the coin is told by the transaction that made it, as proven before the payment was built', () => {
+  const origin = originOf(hex(0x41));
+  assert.equal(origin.length, 32);
+  assert.equal(inputState('PRESENT', origin, hex(0x41)), 'PRESENT');
+  assert.equal(inputState('PRESENT', origin, hex(0x43)), 'REMADE');
+  assert.equal(inputState('PRESENT', '', hex(0x41)), 'THERE', 'not proven before: no word about the payment');
+  for (const state of ['DIFFERENT', 'GONE', 'ABSENT_NOT_AFTER', 'ABSENT_NEVER_SEEN']) assert.equal(inputState(state, origin, hex(0x41)), state);
+  assert.equal(originOf('41'), ''); assert.equal(originOf(undefined), '');
+  assert.equal(validOrigins([origin, ''], [IN1, IN2]), true);
+  for (const bad of [undefined, [origin], ['', ''], [origin, 'zz'.repeat(16)], [origin, origin.toUpperCase().replace('4', 'A')], [origin, 5]]) assert.equal(validOrigins(bad, [IN1, IN2]), false, JSON.stringify(bad));
 });
 
 // ── lockedInputs: no status frees a coin; `freed` does ───────────────────────────────────────────────────────────────
@@ -175,6 +210,7 @@ const rightStates = (...states) => async () => ({ class: 'RIGHT', height: 98, st
 const row = (extra = {}) => ({
   chain: 'nodus', address: OWN, to: TO, symbol: 'NODUS', amount: '1', hash: INTENT, status: 'pending', inputs: [IN1, IN2], expiryHeight: String(E), fromHeight: '1001',
   created: [{ id: OUT1, amount: '100', self: false }, { id: OUT2, amount: '7', self: true }], refund: REFUND, base: '1000',
+  proven: [990, 990], origins: [originOf(hex(0x41)), originOf(hex(0x42))],
   leaves: { [IN1]: { amount: '60', txHash: hex(0x41), outputIndex: 0, unlockBlock: '0' }, [IN2]: { amount: '50', txHash: hex(0x42), outputIndex: 1, unlockBlock: '0' } }, ...extra
 });
 const makeProofs = (client, nodeList, extra = {}) => createPaymentProofs({ client, address: OWN, nodeList, book: createCoinBook(), alternates: () => [{ host: '203.0.113.1', port: 443, pin: hex(0xe1) }, { host: '203.0.113.2', port: 443, pin: hex(0xe2) }], randomInt: () => 0, now: () => 0, ...extra });
@@ -252,12 +288,12 @@ test('sending again goes only to a validator of the verified set, each time to a
 
 // Plan 9.1 "When a node is marked bad for it".
 test('a node that shows a payment as made while its coin is proven there at that height or later is left; any other report marks nobody', async () => {
-  const run = async ({ block = '97', states, fp = hex(0xf1), moves = false }) => {
+  const run = async ({ block = '97', states, fp = hex(0xf1), moves = false, ...own }) => {
     const marked = [];
     const client = stubClient({ fp, scan: { tip: '1005', found: true, height: block } });
     if (moves) { let n = 0; client.serverFingerprint = () => (n++ % 2 ? hex(0xf2) : fp); }
     const proofs = makeProofs(client, stubNodeList({ read: rightStates(...states) }), { markBad: pin => marked.push(pin) });
-    await checkNodusActivity(row({ fromHeight: '90', expiryHeight: '180' }), { client, proofs });
+    await checkNodusActivity(row({ fromHeight: '90', expiryHeight: '180', ...own }), { client, proofs });
     assert.equal(client.calls.asked.length, 1, 'the proof was asked');
     return marked;
   };
@@ -268,6 +304,43 @@ test('a node that shows a payment as made while its coin is proven there at that
   assert.deepEqual(await run({ states: ['GONE', 'GONE', ...absent] }), [], 'the coins are used up');
   assert.deepEqual(await run({ states: ['DIFFERENT', 'ABSENT_NEVER_SEEN', ...absent] }), [], 'the wallet does not know the coin: nobody is marked');
   assert.deepEqual(await run({ states: ['PRESENT', 'PRESENT', ...absent], moves: true }), [], 'the session moved during the question: nobody is marked');
+  // the payment was made, then coins with its inputs' ids came back: the node told the truth
+  assert.deepEqual(await run({ states: ['PRESENT', 'PRESENT', ...absent], origins: [originOf(hex(0x51)), originOf(hex(0x52))] }), [], 'other coins under the same ids: nobody is marked');
+  assert.deepEqual(await run({ states: ['PRESENT', 'PRESENT', ...absent], origins: undefined }), [], 'coins that were not proven before the payment: nobody is marked');
+});
+
+// The whole way of the finding above, over the record as it is saved: the inputs were spent, a coin with the first one's id is back
+// and the node lists it with its new transaction; the tab is a new one (no `leaves`), the book knows the new coin or nothing.
+test('a payment that was made is not called "not carried out" when a coin with the id of its input came back, after a restart either', async () => {
+  const remade = { nullifier: IN1, amount: '1', txHash: hex(0x77), outputIndex: 0, unlockBlock: '0' };
+  for (const known of [false, true]) {
+    const client = stubClient({ list: [remade] });
+    let compared;
+    const nodeList = stubNodeList({ read: async args => { compared = args.coins[0].txHash; return { class: 'RIGHT', height: E + 1, states: ['PRESENT', 'GONE', 'ABSENT_NEVER_SEEN', 'ABSENT_NEVER_SEEN'] }; }, newest: [E + 3] });
+    const proofs = makeProofs(client, nodeList);
+    if (known) proofs.book.prove(IN1, { amount: '1', txHash: hex(0x77), outputIndex: 0 }, E);
+    const update = await checkNodusActivity(row({ leaves: undefined }), { client, proofs });
+    assert.deepEqual([...compared], [...Buffer.from(hex(0x77), 'hex')], 'the leaf of the coin that is there now was compared');
+    assert.deepEqual([update.status, update.pf, update.freed], ['unverified', true, [IN1]]);
+    assert.doesNotMatch(update.note, /Not carried out|free again/);
+    assert.equal(proofs.book.get(IN1).txHash, hex(0x77), 'the coin that is there now can be spent and is known');
+  }
+  // the same record with its own coin still there: not carried out, as before
+  const client = stubClient({ list: [{ ...remade, amount: '60', txHash: hex(0x41) }] });
+  const own = await checkNodusActivity(row({ leaves: undefined }), { client, proofs: makeProofs(client, stubNodeList({ read: async () => ({ class: 'RIGHT', height: E + 1, states: ['PRESENT', 'DIFFERENT', 'ABSENT_NEVER_SEEN', 'ABSENT_NEVER_SEEN'] }), newest: [E + 3] })) });
+  assert.deepEqual([own.status, own.freed], ['expired', [IN1, IN2]]);
+  // no list of coins could be read and the wallet knows no leaf: nothing is ended by that
+  const mute = stubClient({}); mute.list = async () => { throw new Error('busy'); };
+  const none = await checkNodusActivity(row({ leaves: undefined }), { client: mute, proofs: makeProofs(mute, stubNodeList({ read: rightStates('DIFFERENT', 'DIFFERENT', 'ABSENT_NEVER_SEEN', 'ABSENT_NEVER_SEEN'), newest: [E + 3] })) });
+  assert.equal(none.pf, undefined); assert.equal(none.freed, undefined); assert.equal(mute.calls.asked.length, 0);
+});
+test('the book: a coin that comes back under its id is another coin', () => {
+  const book = createCoinBook();
+  book.prove(IN1, { amount: '60', txHash: hex(0x41), outputIndex: 0 }, 90, { own: true });
+  book.prove(IN1, { amount: '60', txHash: hex(0x41), outputIndex: 0 }, 95);
+  assert.deepEqual([book.get(IN1).first, book.get(IN1).own, book.get(IN1).height], [90, true, 95], 'the same coin keeps its first height');
+  book.prove(IN1, { amount: '1', txHash: hex(0x77), outputIndex: 0 }, 120);
+  assert.deepEqual([book.get(IN1).first, book.get(IN1).own, book.get(IN1).height], [120, false, 120]);
 });
 
 test('step 3 end to end: a created coin proven makes the record final, free coins listed, the module\'s copy wiped', async () => {
@@ -440,10 +513,10 @@ test('a coin not seen before is "being checked" until its leaf is proven; the pr
 // Plan 9, row "A coin the wallet knew is missing": "at a height at or above the height of that node's list, and that list said it
 // was complete". Fails on the code before the change: a coin spent after the listing marked an honest node.
 test('a missing coin that is still there: it stays, and the node is marked only for a complete listing that is not newer than the proof', async () => {
-  const run = async ({ height, pending = new Set() }) => {
+  const run = async ({ height, pending = new Set(), first = 90 }) => {
     const marks = [], client = stubClient({ fp: hex(0xf1) });
     const proofs = makeProofs(client, stubNodeList({ read: rightStates('PRESENT') }), { markBad: pin => marks.push(pin), pendingInputs: () => pending });
-    proofs.book.prove(hex(0x71), { amount: '500', txHash: hex(0x61), outputIndex: 0 }, 90);
+    proofs.book.prove(hex(0x71), { amount: '500', txHash: hex(0x61), outputIndex: 0 }, first);
     await proofs.proveCoins([], { complete: true, height, lister: hex(0xf1) });
     assert.equal(proofs.book.has(hex(0x71)), true);
     return { marks, asked: client.calls.asked.length };
@@ -451,6 +524,9 @@ test('a missing coin that is still there: it stays, and the node is marked only 
   assert.deepEqual(await run({ height: '98' }), { marks: [hex(0xf1)], asked: 1 }, 'the proof is of height 98');
   assert.deepEqual(await run({ height: '99' }), { marks: [], asked: 1 }, 'the listing is newer: the coin may have been spent since');
   assert.deepEqual(await run({ height: null }), { marks: [], asked: 1 });
+  // Fails on the code before the change (final review, a note of the wallet report): a node one block behind was marked for 7 days.
+  assert.deepEqual(await run({ height: '96', first: 97 }), { marks: [], asked: 1 }, 'the coin was first proven above the listing\'s height: the node had not seen its block yet');
+  assert.deepEqual(await run({ height: '97', first: 97 }), { marks: [hex(0xf1)], asked: 1 }, 'at that very height it was there');
   assert.deepEqual(await run({ height: '98', pending: new Set([hex(0x71)]) }), { marks: [], asked: 0 }, 'a coin of a payment that is not final is judged with the payment');
 });
 

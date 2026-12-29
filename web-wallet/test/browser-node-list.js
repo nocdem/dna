@@ -42,7 +42,7 @@
 // d  ENTRY NODES, LEARNED NODES AND PROOFS TAKEN AWAY AND GIVEN BACK, EACH BY ITSELF, on the web wallet, the extension and
 //    Connect: d1 the six entry proxies stop (the wallet goes on with learned nodes, no notice stays), d2 the two learned nodes'
 //    proxies stop (it goes on with the entry nodes, no notice stays), d3 all eight stop (the text "No Nodus node answers right now.
-//    The wallet tries others by itself." appears) and all come back (it goes away by itself), d4 proofs (web wallet): a payment is
+//    The wallet tries others by itself." appears) and all come back (it goes away by itself), d4 proofs: a payment is
 //    handed over and every node goes away at once: for 8 blocks it is neither called made nor given up; given back it ends "Payment
 //    made: checked."; then ten addresses ask for proofs at every node (plan 7.4) while another payment is made, which ends checked
 //    too. Each step is waited for in BLOCKS. Falsely: a surface that never opened its box (the box is read as text, and its absence
@@ -99,7 +99,10 @@ const PROOF = {
 const NODE_TEXT = { noNodeAnswers: 'No Nodus node answers right now. The wallet tries others by itself.' };
 
 // ── the web wallet's own steps (selectors of test/browser-security.js, src/app.js ids) ───────────────────────
+// The three surfaces have the same ids here; on Connect the wallet is behind its tab.
 async function walletView(page) {
+  const tab = page.locator('.app-nav-item[data-tab="wallet"]');
+  if (await tab.count() && await tab.getAttribute('aria-current') !== 'page') await tab.click();
   const back = page.locator('.wallet-page:not([hidden]) .page-back');
   if (await back.count()) await back.click();
   else if (await page.locator('.wallet-page:not([hidden])').count()) await page.locator('.wallet-navigation a[href="#"]').click();
@@ -124,7 +127,14 @@ async function reviewNodus(s, to, amountText) {
   if (outcome === 'review') return { opened: true, text: await page.locator('#review-details').innerText() };
   return { opened: false, text: await page.evaluate(() => document.querySelector('#wallet-status')?.textContent ?? '') };
 }
-async function confirmSend(s) { await s.page.locator('#confirm-send').click(); await s.page.locator('#review-dialog').waitFor({ state: 'hidden' }); }
+async function confirmSend(s) {
+  await s.page.locator('#confirm-send').click(); await s.page.locator('#review-dialog').waitFor({ state: 'hidden' });
+  if (s.kind !== 'extension') return;
+  // the status line names the payment; its state is asked of the background (node-list-harness.js sentStatus)
+  const known = s.sent ?? [];
+  const hash = await s.page.waitForFunction(old => { const id = /Transaction ID ([0-9a-f]{128})/.exec(document.querySelector('#wallet-status')?.textContent ?? '')?.[1]; return id && !old.includes(id) ? id : false; }, known, { timeout: 60000 }).then(h => h.jsonValue());
+  s.sent = [...known, hash];
+}
 async function sendNodus(s, to, amountText) {
   const r = await reviewNodus(s, to, amountText);
   assert.ok(r.opened, `the review of the payment did not open: ${r.text}`);
@@ -132,7 +142,14 @@ async function sendNodus(s, to, amountText) {
   return r;
 }
 const feeOf = text => /fee[^\n]*\n?[^\n]*?(\d+(?:\.\d+)?)/i.exec(text)?.[1] ?? null;
-const activity = async s => (await s.view()).activity;
+// What a user reads about the payments sent from here: the list on the wallet site and Connect, the record's words in the extension.
+const activity = async s => {
+  if (s.kind !== 'extension') return (await s.view()).activity;
+  assert.ok(s.sent?.length > 0, 'no payment was sent from this extension');
+  const rows = []; for (const hash of s.sent) rows.push(await s.sentStatus(hash));
+  assert.ok(rows.every(Boolean), 'the background has the record of each payment');
+  return rows.map(r => `${r.status}: ${r.note ?? ''}`).join('\n');
+};
 const activityHas = (s, what) => async () => { const t = await activity(s); return (what instanceof RegExp ? what.test(t) : t.includes(what)) ? t : null; };
 // the same for a wallet with more than one payment: `n` rows of the list say `what`
 const activityTimes = (s, what, n) => async () => ((await activity(s)).split(what).length - 1 >= n ? true : null);
@@ -322,34 +339,39 @@ async function surfaceWithWallet(kind) {
 const quiet = v => v.banner === '' && !v.notice;
 const textOf = v => `${v.banner} ${v.notice}`;
 
-// d4 proofs, on the web wallet: a payment is handed over and then no node can be asked; nothing may be concluded from that. Then ten
+// d4 proofs, on each surface: a payment is handed over and then no node can be asked; nothing may be concluded from that. Then ten
 // addresses ask for proofs at every node while another payment is made.
 async function proofsTakenAway(s, use) {
+  const kind = s.kind;
   const to = await addressOf(env, newPhrase());
   ctl('fund', await addressOf(env, s.phrase), COIN_RAW, 2);
   await sendNodus(s, to, '1');
   proxies('stop', ALL);
-  await holdsForBlocks(async () => { const t = await activity(s); return [PROOF.made, PROOF.spent, 'free again'].some(x => t.includes(x)) ? t : null; }, 'web d4: without a proof the payment is neither made nor given up', 8);
-  say(`web d4: no node to ask for 8 blocks, the payment says: ${(await activity(s)).replace(/\s+/g, ' ').slice(140, 420)}`);
+  await holdsForBlocks(async () => { const t = await activity(s); return [PROOF.made, PROOF.spent, 'free again'].some(x => t.includes(x)) ? t : null; }, `${kind} d4: without a proof the payment is neither made nor given up`, 8);
+  say(`${kind} d4: no node to ask for 8 blocks, the payment says: ${(await activity(s)).replace(/\s+/g, ' ').slice(kind === 'extension' ? 0 : 140, 420)}`);
+  assert.notEqual(await activity(s), '', `${kind} d4: the payment is shown at all`);
   proxies('start', ALL);
   // the wallet comes back by itself; choosing the network meanwhile (at every look) starts its payment tracker anew and must not
   // keep the payment open
-  await untilBlocks(async () => { await use(); return (await activity(s)).includes(PROOF.made); }, 'web d4: given back, the payment ends "Payment made: checked."', 80);
+  await untilBlocks(async () => { await use(); return (await activity(s)).includes(PROOF.made); }, `${kind} d4: given back, the payment ends "Payment made: checked."`, 80);
   for (const n of ALL) for (let k = 0; k < 10; k++) ctl('flood', 'start', n, 40, `127.0.0.${20 + k}`, 2, 2);
   const b0 = tip();
   await sendNodus(s, to, '1');
-  await untilBlocks(activityTimes(s, PROOF.made, 2), 'web d4: a payment while ten addresses ask at every node ends "Payment made: checked."', 80);
+  await untilBlocks(activityTimes(s, PROOF.made, 2), `${kind} d4: a payment while ten addresses ask at every node ends "Payment made: checked."`, 80);
   ctl('flood', 'stop', 'all');
-  say(`web d4: proofs away and given back: the payment ended checked; the next one, with ten addresses asking at all eight nodes, ended checked after ${tip() - b0} blocks`);
+  say(`${kind} d4: proofs away and given back: the payment ended checked; the next one, with ten addresses asking at all eight nodes, ended checked after ${tip() - b0} blocks`);
 }
-// d4 alone, on a wallet of its own (for a correction of this step; the full run does it inside d)
+async function chooseNodus(s) { await walletView(s.page); await s.page.selectOption('#chain', 'nodus', { force: true }); }
+// d4 alone, on wallets of their own (for a correction of this step; the full run does it inside d)
 PARTS.d4 = async () => {
-  const s = await surfaceWithWallet('web');
-  try { await proofsTakenAway(s, async () => { await walletView(s.page); await s.page.selectOption('#chain', 'nodus', { force: true }); }); }
-  finally { proxies('start', ALL); ctl('flood', 'stop', 'all'); await s.close().catch(() => {}); }
+  for (const kind of ['web', 'extension', 'connect']) {
+    const s = await surfaceWithWallet(kind);
+    try { await proofsTakenAway(s, () => chooseNodus(s)); }
+    finally { proxies('start', ALL); ctl('flood', 'stop', 'all'); await s.close().catch(() => {}); }
+  }
 };
 
-PARTS.d = async skips => {
+PARTS.d = async () => {
   for (const kind of ['web', 'extension', 'connect']) {
     const s = await surfaceWithWallet(kind);
     try {
@@ -378,8 +400,7 @@ PARTS.d = async skips => {
       proxies('start', ALL);
       await untilBlocks(async () => !textOf(await s.view()).includes(NODE_TEXT.noNodeAnswers), `${kind} d3: the text goes away by itself`, 60);
       say(`${kind} d3: all nodes away: the text appeared and went away by itself`);
-      if (kind === 'web') await proofsTakenAway(s, use);
-      else skips.add(`${kind} d4: proofs taken away`, 'a payment needs the surface\'s own send screens, which this program does not drive; the payment check is the same code (src/nodus/coin-proofs.js), the web wallet covers it');
+      await proofsTakenAway(s, () => chooseNodus(s));
     } finally { proxies('start', ALL); ctl('flood', 'stop', 'all'); await s.close().catch(() => {}); }
   }
 };

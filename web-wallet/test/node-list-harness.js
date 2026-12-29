@@ -220,6 +220,29 @@ export async function openSurface(kind, env, { profile = null, port = 0, label =
       await surface.unlock();
     },
     view: () => page.evaluate(READ_VIEW),
+    // The extension's Activity lists only what the chain reports, not the payments sent from here (operator, 2026-10-29); their state is in
+    // the background's record, which the popup's notice and the system notification show. This asks for it as the popup does
+    // (getNodusActivityStatus over the 'popup' port). -> { hash, status, note, kind } | null
+    async sentStatus(hash) {
+      return page.evaluate(async id => {
+        if (!window.nlAsk) {
+          const port = chrome.runtime.connect({ name: 'popup' }), pending = new Map();
+          let serial = 0, ready;
+          const synced = new Promise(resolve => { ready = resolve; });
+          port.onMessage.addListener(message => {
+            if (message?.name !== 'controller') return;
+            if (message.data.method === 'START_UI_SYNC') { ready(); return; }
+            const entry = pending.get(message.data.id); if (!entry) return;
+            pending.delete(message.data.id);
+            if (message.data.error) entry.reject(new Error(message.data.error.message)); else entry.resolve(message.data.result);
+          });
+          // the background may stop between two questions: the open ones fail and the next one connects again
+          port.onDisconnect.addListener(() => { window.nlAsk = undefined; for (const entry of pending.values()) entry.reject(new Error('the background closed the connection')); pending.clear(); });
+          window.nlAsk = async (method, params) => { await synced; return new Promise((resolve, reject) => { const n = ++serial; pending.set(n, { resolve, reject }); port.postMessage({ name: 'controller', data: { jsonrpc: '2.0', id: n, method, params } }); }); };
+        }
+        return window.nlAsk('getNodusActivityStatus', [id]);
+      }, hash);
+    },
     // the session log as the Logs page shows it: it is drawn only while its panel is open (src/session-log.js). An empty log is an
     // error here: "a line is not in the log" must not be true because nothing was read.
     async logText() {

@@ -5055,6 +5055,8 @@ int nodus_client_dnac_light_block(nodus_client_t *client, uint64_t height,
         return rc;
     }
 
+    /* no memory to keep the frame: no answer, not a wrong one */
+    if (req->raw_response_len == 0) { free_pending(client, req); return -1; }
     uint64_t       h = 0;
     const uint8_t *lb = NULL;
     size_t         lb_len = 0;
@@ -5816,7 +5818,10 @@ int nodus_client_dnac_storage_rows(nodus_client_t *client, unsigned t,
         if (server_err_out) *server_err_out = rc;
         return rc;
     }
-    uint8_t *copy = malloc(req->raw_response_len ? req->raw_response_len : 1);
+    /* 0 bytes: the reader had no memory to keep the frame (as in
+     * nodus_client_dnac_state_proof_raw). That is no answer, not a wrong one */
+    if (req->raw_response_len == 0) { free_pending(client, req); return -1; }
+    uint8_t *copy = malloc(req->raw_response_len);
     if (!copy) { free_pending(client, req); return -1; }
     memcpy(copy, req->raw_response, req->raw_response_len);
     size_t clen = req->raw_response_len;
@@ -6021,6 +6026,8 @@ int nodus_client_dnac_node_addrs(nodus_client_t *client,
         free_pending(client, req);
         return rc;
     }
+    /* no memory to keep the frame: no answer, not a wrong one */
+    if (req->raw_response_len == 0) { free_pending(client, req); return -1; }
     int drc = nodus_dnac_node_addrs_decode(req->raw_response,
                                            req->raw_response_len, fps, n_fps,
                                            out);

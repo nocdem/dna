@@ -6,6 +6,10 @@ import { DEFAULT_NETWORKS } from '../constants/networks.js';
 export const TRANSACTION_NOTIFICATIONS_KEY = 'nodus.extension.transactionNotifications';
 export const TRANSACTION_NOTIFICATIONS_ALARM = 'TRANSACTION_NOTIFICATIONS_ALARM';
 
+// The one result a user must act on (src/activity.js 'unverified'): the wallet could prove neither that the payment was made nor that it
+// was not. The extension's Activity does not list sent payments, so the notification has to say what to do.
+const UNVERIFIED = { title: 'could not be checked', message: 'It could not be checked whether this was carried out. Ask the recipient before you send it again.' };
+
 // Operator 2026-10-30: system notifications for every sent transaction,
 // pending and its result. Activity alone determines the transaction status.
 // Session storage survives worker stops without saving spending material or
@@ -34,7 +38,7 @@ export async function createTransactionNotifications({ storage, notifications, r
           // MetaMask v13.54.0 platforms/extension.ts:266-288 and Chrome's
           // notifications.create API: a basic notification with a package icon.
           await notifications.create(id, { type: 'basic', iconUrl: runtime.getURL('icons/nodus-128.png'),
-            title: `Nodus Connect — ${status}`, message: `${entry.chain === 'nodus' ? 'Nodus' : ((CHAINS[entry.chain] ?? PQ_NETWORKS[entry.chain])?.name ?? entry.chain)} (${entry.network})\n${entry.hash}` });
+            title: `Nodus Connect — ${status === 'unverified' ? UNVERIFIED.title : status}`, message: `${status === 'unverified' ? `${UNVERIFIED.message}\n` : ''}${entry.chain === 'nodus' ? 'Nodus' : ((CHAINS[entry.chain] ?? PQ_NETWORKS[entry.chain])?.name ?? entry.chain)} (${entry.network})\n${entry.hash}` });
         } catch { break; }
         entry.seen.push(status); entry.queue.shift(); await save();
       }

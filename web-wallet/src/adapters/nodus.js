@@ -30,7 +30,7 @@ import { timed } from '../debug-log.js';
 import { NODUS_ASSET, NODUS_TOKEN_ID, nodusTokens } from '../nodus/network.js';
 import { chainName, chainNameOk, parseNameOf } from '../nodus/names.js';
 import { isNodusBusy } from '../nodus/client.js';
-import { validCreated, PROOF_TEXTS, MAX_RECORDS_NOT_FINAL, PROOF_WINDOW_BLOCKS } from '../nodus/coin-proofs.js';
+import { validCreated, originOf, PROOF_TEXTS, MAX_RECORDS_NOT_FINAL, PROOF_WINDOW_BLOCKS } from '../nodus/coin-proofs.js';
 import { provenNameAnswer } from '../nodus/proven-names.js';
 import { proofKindNote } from '../activity.js';
 
@@ -663,17 +663,20 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
     },
     // What the pending record is made from (src/activity.js recordActivity): the inputs, the expiry, the coins the transaction
     // creates and its refund coin, the height its expiry counts from ('0' = the connected node's own), the leaf each input had in
-    // the listing (this tab only) and the height each was proven at. `coins`: the listing's coins (parseCoins shape).
+    // the listing (this tab only), the height each was proven at, and the start of the id of the transaction that made it
+    // (`origins`, for the proven ones only: what tells the coin from another one that comes back under its id after it was
+    // spent, src/nodus/coin-proofs.js inputState). `coins`: the listing's coins (parseCoins shape).
     // `decoded`: the module's read-back with `created` / `refund` / `wire` as decodeBuilt and its kin give them.
     details({ decoded, tip, coins, proofKind }) {
       const listed = new Map(coins.map(coin => [coin.nullifier, coin]));
       const leaves = Object.fromEntries(coins.filter(coin => decoded.inputs.includes(coin.nullifier) && coin.txHash).map(coin => [coin.nullifier, { amount: coin.amount, tokenId: coin.tokenId, txHash: coin.txHash, outputIndex: coin.outputIndex, unlockBlock: coin.unlockBlock }]));
       const proven = decoded.inputs.map(input => basis.provenAt(listed.get(input)));
+      const origins = decoded.inputs.map((input, i) => (proven[i] > 0 ? originOf(listed.get(input).txHash) : ''));
       return {
         hash: decoded.intentId, expiryHeight: decoded.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...decoded.inputs], ...(decoded.wire ? { wire: decoded.wire } : {}),
         ...(decoded.created ? { created: decoded.created, ...(decoded.refund ? { refund: decoded.refund } : {}) } : {}),
         base: facts.verified !== null && facts.base === facts.verified ? facts.base.toString() : '0',
-        leaves, ...(proven.some(h => h > 0) ? { proven } : {}), ...(proofKind ? { proofKind } : {})
+        leaves, ...(proven.some(h => h > 0) ? { proven, origins } : {}), ...(proofKind ? { proofKind } : {})
       };
     }
   };

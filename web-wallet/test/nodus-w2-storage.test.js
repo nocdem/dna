@@ -34,7 +34,7 @@ function row(n, status, extra = {}) {
     expiryHeight: '1090', fromHeight: '1001', inputs: [hex128(100000 + n), hex128(200000 + n)], ...extra
   };
 }
-const proofFields = { created, refund: hex128(0x12), base: '1000', proven: [1006, 0] };
+const proofFields = { created, refund: hex128(0x12), base: '1000', proven: [1006, 0], origins: ['4a'.repeat(16), ''] };
 async function roundTrip(rows) {
   const key = await activityKeyFor(phrase, id);
   const text = await serializeActivity(id, rows, key);
@@ -44,6 +44,7 @@ async function roundTrip(rows) {
 test('the record keeps what a proof needs, and not what stays in memory', async () => {
   const { back } = await roundTrip([row(1, 'pending', { ...proofFields, leaves: { [hex128(100001)]: { amount: '5' } }, ready: true, envelope: Uint8Array.of(1, 2, 3) })]);
   assert.deepEqual(back[0].created, created); assert.equal(back[0].refund, hex128(0x12)); assert.equal(back[0].base, '1000'); assert.deepEqual(back[0].proven, [1006, 0]);
+  assert.deepEqual(back[0].origins, ['4a'.repeat(16), ''], 'which coin each proven input was: after a restart nothing else tells it from one that came back under its id');
   assert.equal(back[0].leaves, undefined); assert.equal(back[0].ready, undefined); assert.equal(back[0].envelope, undefined);
   assert.equal(back[0].status, 'pending');
 });
@@ -53,10 +54,16 @@ test('a malformed proof field is left out; the record and its coins are still re
   // write the record by hand, with fields the serializer would never write
   const good = await serializeActivity(id, [row(1, 'pending')], key);
   assert.equal((await parseActivity(good, id, { nodus: OWN }, key))[0].created, undefined);
-  const rows = [row(2, 'pending', { created: [{ id: 'zz', amount: '1', self: true }], refund: 5, base: '0x10', proven: [1, 2, 3], freed: ['nope'] })];
+  const rows = [row(2, 'pending', { created: [{ id: 'zz', amount: '1', self: true }], refund: 5, base: '0x10', proven: [1, 2, 3], origins: ['4a'.repeat(16)], freed: ['nope'] })];
   const { back } = await roundTrip(rows);
-  assert.deepEqual([back[0].created, back[0].refund, back[0].base, back[0].proven, back[0].freed], [undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual([back[0].created, back[0].refund, back[0].base, back[0].proven, back[0].origins, back[0].freed], [undefined, undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual(back[0].inputs, rows[0].inputs);
+  // the same fields really in the file: a held row (`quarantined`) is written back as it is
+  const file = await serializeActivity(id, [], key, [{ raw: rows[0] }, { raw: row(3, 'pending', { proven: [1006, 0], origins: ['4A'.repeat(16), ''] }) }]);
+  const read = await parseActivity(file, id, { nodus: OWN }, key);
+  assert.equal(read.length, 2);
+  for (const field of ['created', 'refund', 'base', 'proven', 'origins', 'freed']) assert.equal(read[0][field], undefined, field);
+  assert.deepEqual([read[1].proven, read[1].origins, read[1].inputs], [[1006, 0], undefined, row(3, '').inputs]);
 });
 
 test('after a restart: a record a proof ended stays final and frees exactly the coins it listed', async () => {

@@ -16,7 +16,7 @@ import { validateSplendorSignedPayload } from './pq/splendor-recovery.js';
 import { validateSoquSignedPayload } from './pq/soqu-signed-payload.js';
 import { validHash, validNodusPending, validSoquPending, validSplendorPending, validAsentumPending, terminal, PROOF_KINDS, proofKindNote } from './activity.js';
 import { NODUS_ASSET } from './nodus/network.js';
-import { validCreated, fromSavedCoins } from './nodus/coin-proofs.js';
+import { validCreated, validOrigins, fromSavedCoins } from './nodus/coin-proofs.js';
 import { historySupported, historyKept, checkHistoryRows } from './history.js';
 import { isPqChain, PQ_NETWORKS } from './pq/networks.js';
 import { checkAddressBook, ADDRESS_BOOK_MAX } from './address-book.js';
@@ -327,10 +327,10 @@ function keptActivity(rows, reserved = 0) {
   return rows.filter((_, i) => keep[i]);
 }
 // What a proof leaves in a NODUS record (plan 9.3 "What is remembered"; src/nodus/coin-proofs.js): the coins the payment
-// creates and its refund coin, the verified height its expiry counts from, the height each input was proven present at,
-// the inputs that are free, and `pf` (a proof ended the payment: it stays final across a restart). In the encrypted
+// creates and its refund coin, the verified height its expiry counts from, the height each input was proven present at and which
+// coin it was (`origins`), the inputs that are free, and `pf` (a proof ended the payment: it stays final across a restart). In the encrypted
 // activity record that exists today, with its limits (150 000 bytes, 100 rows): about 600 bytes more for each payment
-// that is not final. Only well-formed values are written, so a malformed one never makes the record unreadable.
+// that is not final, and 35 for each of its inputs that was proven. Only well-formed values are written, so a malformed one never makes the record unreadable.
 function nodusProofFields(row) {
   const out = {};
   if (validCreated(row.created)) {
@@ -341,6 +341,7 @@ function nodusProofFields(row) {
   if (PROOF_KINDS.includes(row.proofKind)) out.proofKind = row.proofKind;
   if (typeof row.base === 'string' && /^(0|[1-9]\d{0,19})$/.test(row.base) && row.base !== '0') out.base = row.base;
   if (Array.isArray(row.proven) && row.inputs && row.proven.length === row.inputs.length && row.proven.every(h => Number.isSafeInteger(h) && h >= 0) && row.proven.some(h => h > 0)) out.proven = row.proven;
+  if (row.pf !== true && validOrigins(row.origins, row.inputs)) out.origins = row.origins;
   if (Array.isArray(row.freed) && row.freed.length > 0 && row.freed.every(i => row.inputs?.includes(i))) out.freed = row.freed;
   if (row.pf === true && ['confirmed', 'failed', 'expired', 'unverified'].includes(row.status)) out.pf = true;
   return out;
@@ -469,6 +470,7 @@ function readNodusProof(row) {
   if (PROOF_KINDS.includes(row.proofKind)) out.proofKind = row.proofKind;
   if (typeof row.base === 'string' && /^[1-9]\d{0,19}$/.test(row.base)) out.base = row.base;
   if (Array.isArray(row.proven) && row.proven.length === row.inputs.length && row.proven.every(h => Number.isSafeInteger(h) && h >= 0)) out.proven = [...row.proven];
+  if (validOrigins(row.origins, row.inputs)) out.origins = [...row.origins];
   if (Array.isArray(row.freed) && row.freed.every(i => typeof i === 'string' && row.inputs.includes(i))) out.freed = [...new Set(row.freed)];
   return out;
 }
