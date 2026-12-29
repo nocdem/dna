@@ -1,65 +1,77 @@
 #!/usr/bin/env bash
-# The NODUS light module, TRIAL build (package M0 of docs/plans/2026-12-29-
-# wallet-node-list-plan.md 12): the light client of the C tree
-# (shared/dnac/cmt_light_*, unchanged) and the pinned session provider as a
-# WebAssembly module of its own, crypto/nodus-light-wasm.c. Nothing loads it;
-# test/measure-light.mjs measures it (plan 6.6 M1 to M5).
+# The NODUS light module: C -> WebAssembly (package L2 of docs/plans/approved/
+# 2026-12-29-wallet-node-list.md 6.1, 12). The light client of the C tree
+# (shared/dnac/cmt_light_*, unchanged), the pinned session provider, the wallet's
+# own checks of a state proof (nodus/src/client/nodus_state_check.c,
+# nodus_light_root.c: package L1) and crypto/nodus-light-wasm.c, the entry
+# points src/nodus/light.js calls.
 #
 # Usage:
-#   build-nodus-light-wasm.sh <output folder>
-#     writes, into <output folder>:
-#       web/nodus-light.js + web/nodus-light.wasm        for a page (ES module
-#                                                        factory createNodusLightWasm)
-#       node/nodus-light-node.mjs + node/nodus-light-node.wasm   for node
-#     It NEVER writes under web-wallet/ (a folder inside it is refused, so a
-#     trial module cannot land in src/ and be bundled by accident), and it
-#     never writes into src/. It prints the raw, gzip -9 and brotli (quality
-#     11) sizes of every .wasm and .js, and the list of compiled sources.
-#   Environment (as build-nodus-send-wasm.sh):
-#     EMSDK (default ~/emsdk) or EMCC_BIN; OPENSSL_WASM_PREFIX (default
-#     ~/wasm-deps/openssl-3.0.15-wasm); SQLITE3_H (default
-#     /usr/include/sqlite3.h, a declarations-only header nodus/nodus.h pulls
-#     in; no sqlite code is compiled or linked).
-#     NODUS_LIGHT_ASYNCIFY_STACK (default 262144): the Asyncify buffer of the
-#       TRIAL build, in bytes. The shipped send module uses 16384
-#       (build-nodus-send-wasm.sh, ASYNCIFY_STACK). A buffer overflow traps
-#       and gives no number, so the trial buffer is far above it and M2
-#       READS how much of it the deepest waits use.
-#     NODUS_LIGHT_MAXIMUM_MEMORY (default 536870912): the memory ceiling of
-#       the trial. The shipped send module's is 268435456 (256 MB); the
-#       trial's is higher so that a peak above 256 MB is MEASURED and not an
-#       allocation failure. INITIAL_MEMORY (64 MiB) and the C stack (1 MiB)
-#       are the send module's values.
+#   build-nodus-light-wasm.sh                 the SHIPPED module (-DNODUS_LIGHT_RELEASE)
+#                                             -> src/nodus/light-module.js (the
+#                                                Emscripten glue) + src/nodus/light.wasm
+#   build-nodus-light-wasm.sh test <folder>   the TEST module (-DNODUS_LIGHT_TEST: the
+#                                             scripted provider of the tests of
+#                                             plan 12.1), two builds,
+#                                             <folder>/web/nodus-light.js + .wasm and
+#                                             <folder>/node/nodus-light-node.mjs + .wasm.
+#                                             The folder must be OUTSIDE web-wallet/,
+#                                             so that a test module cannot be bundled.
+# The TEST define cannot reach the shipped module: this script passes it only
+# in `test` mode and only into that folder, crypto/nodus-light-wasm.c refuses to
+# compile it together with NODUS_LIGHT_RELEASE (#error), and the shipped
+# objects are checked below for every test symbol (as build-nodus-send-wasm.sh
+# does for its test entries).
 #
-# Toolchain: Emscripten 6.0.10 exactly (the version the linked OpenSSL
-# archive is built with), compiled with the send module's warning flags and
-# -Werror. Warnings are errors; qgp_fingerprint.c gets the one exception
-# build-nodus-send-wasm.sh gives it.
+# Both modes print the raw, gzip -9 and brotli (quality 11) size of every .wasm
+# and .js they write.
 #
-# What it compiles: the sources the module needs and no more — the light
-# client and detector, the verifier, the block codec, the validator set and
-# the vote code they call, the nodus client library (the pinned session and
-# the light block call) with its crypto (ML-DSA-87, ML-KEM-1024, SHA3,
-# AES-GCM through the OpenSSL archive). NOT in it: the SQLite light store
-# (the module has its own table of store functions), the SPEND builders, the
-# Messages core, json-c.
+# Toolchain: Emscripten 6.0.10 exactly (the version the linked OpenSSL archive is
+# built with), the send module's warning flags and -Werror. Environment:
+#   EMSDK (default ~/emsdk) or EMCC_BIN; OPENSSL_WASM_PREFIX (default
+#   ~/wasm-deps/openssl-3.0.15-wasm); SQLITE3_H (default /usr/include/sqlite3.h,
+#   a declarations-only header nodus/nodus.h pulls in; no sqlite code is
+#   compiled or linked).
+#
+# Link settings, and why (each from plan section 20, the measurements M0):
+#   ASYNCIFY=1, ASYNCIFY_STACK_SIZE 16384
+#                      the deepest use of the suspension buffer was 520 bytes
+#                      (M2); the shipped send module's value is the same
+#   STACK_SIZE 1 MiB   the C stack (ML-DSA-87 keygen ~97 KB, the light client's
+#                      frames); the send module's value
+#   INITIAL_MEMORY 16 MiB, MAXIMUM_MEMORY 256 MiB
+#                      at most 8.2 MB were used (M3); several instances run side
+#                      by side at the first start (plan 20, M5), so the module
+#                      does not reserve the 64 MiB of the trial. The maximum
+#                      (the send module's) leaves room for the list refresh:
+#                      three lists of up to NODUS_SC_LIST_MAX_BYTES = 16 MiB
+#                      each held at once, growing by doubling, and 128 validators.
+#   WEBSOCKET_URL wss://   SOCKFS connect() opens wss://<ip>:<port>/
+#   ENVIRONMENT web (shipped), node (test)
+# What it compiles: the sources the module needs and no more. NOT in it: the
+# SQLite light store (the module's store rows go to the page: IndexedDB), the
+# SPEND builders, the Messages core, json-c.
 # Run nothing here that is built: this script only builds.
 set -euo pipefail
 cd "$(dirname "$0")/.."            # web-wallet/
 root=..
 wallet_dir="$(pwd -P)"
 
-if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
-  echo "usage: build-nodus-light-wasm.sh <output folder (outside web-wallet/)>" >&2
-  exit 2
-fi
-out_arg="$1"
-mkdir -p "$out_arg"
-out="$(cd "$out_arg" && pwd -P)"
-case "$out" in
-  "$wallet_dir"|"$wallet_dir"/*)
-    echo "build-nodus-light-wasm: the output folder must be outside web-wallet/ ($out)" >&2
-    exit 2 ;;
+mode="${1:-release}"
+case "$mode" in
+  release) [ "$#" -le 1 ] || { echo "usage: build-nodus-light-wasm.sh [release | test <folder outside web-wallet/>]" >&2; exit 2; } ;;
+  test)
+    if [ "$#" -ne 2 ] || [ -z "${2:-}" ]; then
+      echo "usage: build-nodus-light-wasm.sh test <folder outside web-wallet/>" >&2; exit 2
+    fi
+    mkdir -p "$2"
+    out="$(cd "$2" && pwd -P)"
+    case "$out" in
+      "$wallet_dir"|"$wallet_dir"/*)
+        echo "build-nodus-light-wasm: the test folder must be outside web-wallet/ ($out)" >&2
+        exit 2 ;;
+    esac ;;
+  *) echo "usage: build-nodus-light-wasm.sh [release | test <folder outside web-wallet/>]" >&2; exit 2 ;;
 esac
 
 EMCC_REQUIRED_VERSION="6.0.10"
@@ -67,11 +79,9 @@ EMSDK="${EMSDK:-$HOME/emsdk}"
 EMCC_BIN="${EMCC_BIN:-$EMSDK/upstream/emscripten/emcc}"
 OPENSSL_WASM_PREFIX="${OPENSSL_WASM_PREFIX:-$HOME/wasm-deps/openssl-3.0.15-wasm}"
 SQLITE3_H="${SQLITE3_H:-/usr/include/sqlite3.h}"
-ASYNCIFY_STACK="${NODUS_LIGHT_ASYNCIFY_STACK:-262144}"
-MAXIMUM_MEMORY="${NODUS_LIGHT_MAXIMUM_MEMORY:-536870912}"
-case "$ASYNCIFY_STACK$MAXIMUM_MEMORY" in
-  *[!0-9]*|"") echo "build-nodus-light-wasm: NODUS_LIGHT_ASYNCIFY_STACK and NODUS_LIGHT_MAXIMUM_MEMORY are whole numbers of bytes" >&2; exit 2 ;;
-esac
+ASYNCIFY_STACK=16384
+INITIAL_MEMORY=16777216
+MAXIMUM_MEMORY=268435456
 
 if [ ! -x "$EMCC_BIN" ]; then
   echo "build-nodus-light-wasm: $EMCC_BIN not found (set EMSDK or EMCC_BIN)" >&2
@@ -96,7 +106,7 @@ command -v node >/dev/null || { echo "build-nodus-light-wasm: node is needed for
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/inc" "$work/obj"
+mkdir -p "$work/inc"
 cp "$SQLITE3_H" "$work/inc/sqlite3.h"
 
 sources=(
@@ -134,6 +144,21 @@ sources=(
   $root/nodus/src/crypto/nodus_identity.c
   $root/nodus/src/crypto/nodus_channel_crypto.c
   $root/nodus/src/nodus_log_shim.c
+  # package L1: the wallet's own checks of a state proof and the pure decisions
+  # of the trust root (nodus/CMakeLists.txt, target test_state_check), and what
+  # nodus_state_check.c calls: the leaf and Merkle functions, the trie walk,
+  # the ledger roots and the storage-set rule
+  $root/nodus/src/client/nodus_light_root.c
+  $root/nodus/src/client/nodus_state_check.c
+  $root/dnac/src/ledger/merkle_verify.c
+  $root/shared/evm/trie/evm_trie_proof.c
+  $root/shared/evm/trie/evm_trie_full.c
+  $root/shared/evm/trie/evm_trie.c
+  $root/shared/evm/trie/evm_trie_rlp.c
+  $root/shared/crypto/hash/keccak256.c
+  $root/shared/dnac/ledger_roots_v2.c
+  $root/nodus/src/storage/nodus_storage_assign.c
+  $root/nodus/src/storage/nodus_storage_pure.c
   # shared crypto (qgp_platform_<os>.c is NOT linked: nodus-light-wasm.c
   # defines qgp_platform_random and qgp_secure_memzero)
   $root/shared/crypto/hash/qgp_sha3.c
@@ -165,16 +190,25 @@ sources=(
   $root/shared/crypto/enc/kem/verify.c
 )
 
-exports=(
-  nl_init nl_io nl_set_chain nl_set_option nl_set_waits nl_add_session
-  nl_add_memory nl_mem_set_tip nl_connect nl_root_auto nl_root_height
-  nl_start nl_update nl_trusted_height nl_trusted_hash nl_error_name
-  nl_error_field nl_verify_prepare nl_verify_run nl_counter
-  nl_reset_counters nl_probe_read nl_probe_reset nl_stack_paint nl_reset
-  nl_idb_drop
-  # the glue's own malloc and free, for the page's buffers
+# The exports: every EMSCRIPTEN_KEEPALIVE function of the module, and the
+# glue's own malloc and free for the page's buffers. exports_test are inside
+# #ifdef NODUS_LIGHT_TEST in crypto/nodus-light-wasm.c.
+exports_common=(
+  nl_res nl_io nl_set_chain nl_set_option
+  nl_store_begin nl_store_block nl_store_record nl_store_info
+  nl_add_session nl_sess_open nl_sess_close nl_sess_close_all nl_sess_info
+  nl_sess_count nl_sess_fp nl_test_node
+  nl_root_mode nl_probe_tip nl_probe_block nl_tally_reset nl_tally_add
+  nl_tally_take
+  nl_client_open nl_client_free nl_set_readonly nl_trusted nl_stored_block_time nl_valset_pins
+  nl_try_clear nl_step
+  nl_proof_read nl_proof_free nl_proof_verify nl_proof_coins nl_proof_name
+  nl_refresh_list nl_list_count nl_list_ptr nl_list_info nl_settings_count
+  nl_settings_ptr nl_settings_at nl_node_addrs nl_addrs_ptr
+  nl_stat nl_reset
   malloc free
 )
+exports_test=(nl_test_allow_local nl_add_scripted nl_script)
 
 join_exports() {
   local o="" name
@@ -182,52 +216,83 @@ join_exports() {
   printf '[%s]' "$o"
 }
 
-echo "sources compiled (${#sources[@]}):"
-objects=()
-for src in "${sources[@]}"; do
-  echo "  $src"
-  obj="$work/obj/$(echo "$src" | tr '/.' '__').o"
-  extra=()
-  # shared/crypto/utils/qgp_fingerprint.c sizes a digit table without its
-  # NUL on purpose; silenced for that one file only (as the send build).
-  case "$src" in */qgp_fingerprint.c) extra=(-Wno-unterminated-string-initialization) ;; esac
-  "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
-    "${extra[@]}" \
-    -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include \
-    -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" \
-    "$src" -o "$obj"
-  objects+=("$obj")
-done
+# The two lists above must name exactly what the C file exports: a function
+# left out of them would be dead in the module, one the file does not have
+# would fail the link far from its cause.
+check_exports() {
+  local declared listed
+  declared="$(grep -oE 'EMSCRIPTEN_KEEPALIVE[[:space:]]+[A-Za-z_0-9 \*]*[[:space:]\*]nl_[a-z_0-9]+\(' crypto/nodus-light-wasm.c \
+                | grep -oE 'nl_[a-z_0-9]+' | sort)"
+  listed="$(printf '%s\n' "${exports_common[@]}" "${exports_test[@]}" | grep '^nl_' | sort)"
+  if [ "$declared" != "$listed" ]; then
+    echo "build-nodus-light-wasm: the export lists differ from crypto/nodus-light-wasm.c:" >&2
+    diff <(printf '%s\n' "$declared") <(printf '%s\n' "$listed") >&2 || true
+    exit 1
+  fi
+}
+check_exports
 
-# build <environment> <output .js|.mjs>
+# The shipped objects carry no test entry. The symbol table goes to a file
+# first (piping emnm into grep -q under pipefail would fail on SIGPIPE, not on
+# absence); nl_step must be in it or the table was not read.
+no_test_entries() {
+  local syms="$work/symbols" names found
+  "$(dirname "$EMCC_BIN")/emnm" "$@" > "$syms"
+  grep -qE ' T nl_step$' "$syms" || {
+    echo "build-nodus-light-wasm: the symbols of the shipped objects could not be read" >&2; exit 1; }
+  names="$(IFS='|'; echo "${exports_test[*]}|test_light_block|nl_file_len_js|nl_file_copy_js")"
+  if found="$(grep -E " ($names)\$" "$syms")"; then
+    echo "build-nodus-light-wasm: a test entry is in the shipped objects:" >&2
+    echo "$found" >&2; exit 1
+  fi
+}
+
+echo "sources compiled (${#sources[@]}):"
+for src in "${sources[@]}"; do echo "  $src"; done
+
+# compile <define> -> objects in $work/obj-<define>
+compile_all() {
+  local define="$1" objdir="$work/obj-$1" src obj
+  mkdir -p "$objdir"
+  objects=()
+  for src in "${sources[@]}"; do
+    obj="$objdir/$(echo "$src" | tr '/.' '__').o"
+    local extra=()
+    # shared/crypto/utils/qgp_fingerprint.c sizes a digit table without its
+    # NUL on purpose; silenced for that one file only (as the send build).
+    case "$src" in */qgp_fingerprint.c) extra=(-Wno-unterminated-string-initialization) ;; esac
+    # CMT_SOFTWARE_VERSION: shared/dnac/cmt_state.h (reached through
+    # nodus_storage_assign.h -> nodus_storage_pure.h -> the witness store
+    # headers) requires the build to name the software; this module writes no
+    # state file, the name is the module's.
+    "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
+      "${extra[@]}" -D"$define" -DCMT_SOFTWARE_VERSION='"nodus-light-wasm"' \
+      -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include \
+      -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" \
+      "$src" -o "$obj"
+    objects+=("$obj")
+  done
+}
+
+# link <environment> <output .js|.mjs> <exports...>   (uses $objects)
 link() {
-  local env="$1" output="$2"
+  local env="$1" output="$2"; shift 2
   "$EMCC_BIN" -O2 -Werror "${objects[@]}" \
     "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
     --no-entry \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createNodusLightWasm \
     -sENVIRONMENT="$env" \
-    -sASYNCIFY=1 -sASYNCIFY_STACK_SIZE="$ASYNCIFY_STACK" \
-    -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=67108864 \
-    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY="$MAXIMUM_MEMORY" \
+    -sASYNCIFY=1 -sASYNCIFY_STACK_SIZE=$ASYNCIFY_STACK \
+    -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=$INITIAL_MEMORY \
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=$MAXIMUM_MEMORY \
     -sWEBSOCKET_URL=wss:// -sWEBSOCKET_SUBPROTOCOL=binary \
-    -sEXPORTED_FUNCTIONS="$(join_exports "${exports[@]}")" \
-    -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","HEAPU8","HEAPU32","abort"]' \
+    -sEXPORTED_FUNCTIONS="$(join_exports "$@")" \
+    -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","HEAPU8","HEAPU32","HEAPF64","abort"]' \
     -o "$output"
 }
 
-mkdir -p "$out/web" "$out/node"
-link web "$out/web/nodus-light.js"
-link node "$out/node/nodus-light-node.mjs"
-chmod 644 "$out"/web/nodus-light.* "$out"/node/nodus-light-node.*
-
-echo "asyncify buffer of this trial build: $ASYNCIFY_STACK bytes (send module: 16384)"
-echo "memory: initial 67108864, maximum $MAXIMUM_MEMORY, C stack 1048576"
-# what measure-light.mjs reads about the build it measures
-printf '{"emcc":"%s","asyncify_stack_bytes":%s,"initial_memory_bytes":67108864,"maximum_memory_bytes":%s,"c_stack_bytes":1048576,"sources":%s}\n' \
-  "$emcc_line" "$ASYNCIFY_STACK" "$MAXIMUM_MEMORY" "${#sources[@]}" > "$out/build-info.json"
-# raw / gzip -9 / brotli (quality 11), one line per file, by node's zlib
-node --input-type=module -e '
+sizes() {
+  node --input-type=module -e '
 import { readFileSync } from "node:fs";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
 for (const f of process.argv.slice(1)) {
@@ -236,6 +301,32 @@ for (const f of process.argv.slice(1)) {
   const br = brotliCompressSync(b, { params: { [constants.BROTLI_PARAM_QUALITY]: 11,
     [constants.BROTLI_PARAM_SIZE_HINT]: b.length } }).length;
   console.log(`${f}  raw ${b.length}  gzip-9 ${gz}  brotli-11 ${br}`);
-}' "$out"/web/nodus-light.wasm "$out"/web/nodus-light.js \
-  "$out"/node/nodus-light-node.wasm "$out"/node/nodus-light-node.mjs
-ls -l "$out/web" "$out/node"
+}' "$@"
+}
+
+if [ "$mode" = release ]; then
+  compile_all NODUS_LIGHT_RELEASE
+  no_test_entries "${objects[@]}"
+  # emcc names the .wasm after the output's base name and the glue loads it by
+  # that name: link as light.js (glue + light.wasm) in the work folder, then
+  # install the glue as light-module.js, which src/nodus/light.js imports.
+  link web "$work/light.js" "${exports_common[@]}"
+  mkdir -p src/nodus
+  cp "$work/light.js" src/nodus/light-module.js
+  cp "$work/light.wasm" src/nodus/light.wasm
+  chmod 644 src/nodus/light-module.js src/nodus/light.wasm
+  echo "asyncify buffer $ASYNCIFY_STACK bytes; memory initial $INITIAL_MEMORY, maximum $MAXIMUM_MEMORY, C stack 1048576"
+  sha256sum src/nodus/light.wasm src/nodus/light-module.js
+  sizes src/nodus/light.wasm src/nodus/light-module.js
+else
+  compile_all NODUS_LIGHT_TEST
+  mkdir -p "$out/web" "$out/node"
+  link web  "$out/web/nodus-light.js" "${exports_common[@]}" "${exports_test[@]}"
+  link node "$out/node/nodus-light-node.mjs" "${exports_common[@]}" "${exports_test[@]}"
+  chmod 644 "$out"/web/nodus-light.* "$out"/node/nodus-light-node.*
+  printf '{"emcc":"%s","build":"NODUS_LIGHT_TEST","asyncify_stack_bytes":%s,"initial_memory_bytes":%s,"maximum_memory_bytes":%s,"sources":%s}\n' \
+    "$emcc_line" "$ASYNCIFY_STACK" "$INITIAL_MEMORY" "$MAXIMUM_MEMORY" "${#sources[@]}" > "$out/build-info.json"
+  sizes "$out"/web/nodus-light.wasm "$out"/web/nodus-light.js \
+        "$out"/node/nodus-light-node.wasm "$out"/node/nodus-light-node.mjs
+  ls -l "$out/web" "$out/node"
+fi

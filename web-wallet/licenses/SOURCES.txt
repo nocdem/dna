@@ -20,7 +20,10 @@ No MIT text is kept here: Debian ships none in /usr/share/common-licenses. MIT
 entries without their own license file use the permission paragraphs of a
 bundled package's LICENSE file instead (see scripts/third-party-licenses.mjs).
 
-Native code in the NODUS send module (src/nodus/send.wasm, web wallet 0.1.25),
+Native code in the NODUS send module (src/nodus/send.wasm, web wallet 0.1.25)
+and in the NODUS light module (src/nodus/light.wasm, scripts/build-nodus-light-wasm.sh:
+the same OpenSSL archive, musl and Emscripten runtime; its other C sources are
+this repository's own),
 listed in dist/THIRD-PARTY-LICENSES.txt by scripts/third-party-licenses.mjs NATIVE.
 Each file is a byte-for-byte copy (cp, verified with cmp):
 

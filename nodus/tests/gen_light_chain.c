@@ -10,7 +10,12 @@
  *
  * ── USAGE ───────────────────────────────────────────────────────────────
  *   gen_light_chain --validators N --count C --distance D --out FILE
- *                   [--shift S]
+ *                   [--shift S] [--fork-at F --fork-out FILE2]
+ *   F  with --fork-out: FILE2 is a SECOND valid history of the same chain (the
+ *      same validators and keys; for the heights 1 .. F the very blocks of
+ *      FILE, above F other blocks, validly signed): what the light client's
+ *      detector must find (write_fork below). FILE is written exactly as
+ *      without the option.
  *   N  1..128 validators of equal power (CMT_VALSET_MAX = 128).
  *   C  the number of light blocks in the file: the heights 1 .. C.
  *   D  the block distance over which the validator set rotates (below);
@@ -84,7 +89,9 @@
  * `light_block` call that the PRIMARY answered during that update (the
  * latest-block request counts, the construction's own request for the
  * start block does not). The module counts the same thing
- * (nl_counter(0), nodus-light-wasm.c), so the two numbers compare.
+ * (the trial module's counter of primary fetches; the final module counts
+ * light-block requests per session, nl_sess_info(i, 2)), so the two numbers
+ * compare.
  * near: the file seen as having tip 2; far: the full file (tip C), where
  * the target is the tip, so C must be 1 + D for a pure distance-D update;
  * with C > 1 + D the far update goes to C.
@@ -142,6 +149,11 @@ static uint8_t g_sk[POOL_MAX][QGP_DSA87_SECRETKEYBYTES];
 static uint8_t g_addr[POOL_MAX][CMT_ADDRESS_SIZE];
 
 static cmt_valset_scratch_t *g_scratch;
+
+/* 1 while the SECOND history is written (--fork-out): its blocks above the fork
+ * height carry another app hash. 0 for the first file, whose blocks are made
+ * exactly as before the option existed. */
+static int g_fork;
 
 static int build_keys(size_t n)
 {
@@ -280,7 +292,10 @@ static int make_block(size_t pool_n, gsh_t *g, int64_t height, gset_t *cur,
     if (set_hash(&cur->vs, h->validators_hash) != 0 ||
         set_hash(&nxt->vs, h->next_validators_hash) != 0 ||
         cmt_data_hash(NULL, h->data_hash) != CMT_OK ||
-        cmt_tmhash_sum((const uint8_t *)"nl-app", 6, h->app_hash) != CMT_OK ||
+        (g_fork
+             ? cmt_tmhash_sum((const uint8_t *)"nl-fork-app", 11, h->app_hash)
+             : cmt_tmhash_sum((const uint8_t *)"nl-app", 6, h->app_hash))
+            != CMT_OK ||
         cmt_tmhash_sum((const uint8_t *)"nl-cons", 7, h->consensus_hash)
             != CMT_OK ||
         cmt_tmhash_sum((const uint8_t *)"nl-results", 10,
@@ -566,12 +581,104 @@ static int num(const char *s, unsigned long min, unsigned long max,
     return 0;
 }
 
+/* ── the second history (--fork-at F --fork-out FILE) ────────────────────
+ * The SAME chain: the same validators and keys, the same set rotation, and for
+ * the heights 1 .. F the very blocks of the first file (their bytes are copied
+ * from it, so their commits are the first file's too). From F + 1 on every
+ * header carries another app hash, so another hash, on the same parent, and its
+ * commit is validly signed by every validator of its set: a second valid
+ * history, the case the light client's detector exists for (test_nodus_light.c
+ * builds its fork the same way: "a different header (another app hash), not a
+ * different set"). Each block is chained to the one before it IN THIS FILE.
+ * The header's reserved u32 at 68 holds F. The native light client then
+ * verifies the whole second file from the start block, like the first.
+ * The first file is not touched: its blocks are made with g_fork = 0, as
+ * before the option existed. */
+static int write_fork(const char *a_path, const char *fork_path,
+                      unsigned long fork_at, unsigned long n,
+                      unsigned long count, unsigned long dist,
+                      unsigned long shift, gset_t *cur, gset_t *nxt, gsh_t *g,
+                      const uint8_t *start_hash, int64_t now_s)
+{
+    FILE    *fa = fopen(a_path, "rb"), *f = fopen(fork_path, "wb");
+    uint8_t  hd[NL_HEADER_BYTES], prev_hash[CMT_TMHASH_SIZE];
+    uint8_t *toc_a = calloc(count, NL_TOC_ENTRY), *toc = calloc(count, NL_TOC_ENTRY);
+    uint32_t steps = 0;
+    int64_t  reached = 0;
+    int      rc = 1;
+
+    if (!fa || !f || !toc_a || !toc ||
+        fread(hd, 1, sizeof(hd), fa) != sizeof(hd) ||
+        fread(toc_a, NL_TOC_ENTRY, count, fa) != count) {
+        fprintf(stderr, "the fork file cannot be prepared\n");
+        goto out;
+    }
+    if (write_all(f, hd, sizeof(hd)) || write_all(f, toc, count * NL_TOC_ENTRY))
+        goto out;
+    for (int64_t h = 1; h <= (int64_t)count; h++) {
+        cmt_light_block_t lb;
+        uint8_t          *bytes = NULL;
+        size_t            blen = 0;
+        long              pos;
+
+        g_fork = h > (int64_t)fork_at;
+        if (make_set(cur, rot_offset(h, dist, shift), n) != 0 ||
+            make_set(nxt, rot_offset(h + 1, dist, shift), n) != 0 ||
+            make_block(n + shift, g, h, cur, nxt, h > 1 ? prev_hash : NULL,
+                       n) != 0 ||
+            cmt_header_hash(&g->h, prev_hash) != CMT_OK) {
+            fprintf(stderr, "fork block %lld failed\n", (long long)h);
+            goto out;
+        }
+        if (h <= (int64_t)fork_at) {      /* the first file's own bytes */
+            blen = get32(toc_a + (size_t)(h - 1) * NL_TOC_ENTRY + 8);
+            bytes = malloc(blen);
+            if (bytes == NULL ||
+                fseek(fa, (long)get64(toc_a + (size_t)(h - 1) * NL_TOC_ENTRY), SEEK_SET) != 0 ||
+                fread(bytes, 1, blen, fa) != blen) { free(bytes); goto out; }
+        } else {
+            lb.signed_header = &g->sh;
+            lb.validator_set = &cur->vs;
+            if (cmt_light_block_encode(&lb, &bytes, &blen) != CMT_OK) goto out;
+        }
+        pos = ftell(f);
+        if (pos < 0 || write_all(f, bytes, blen)) { free(bytes); goto out; }
+        put64(toc + (size_t)(h - 1) * NL_TOC_ENTRY, (uint64_t)pos);
+        put32(toc + (size_t)(h - 1) * NL_TOC_ENTRY + 8, (uint32_t)blen);
+        free(bytes);
+    }
+    g_fork = 0;
+    put32(hd + 68, (uint32_t)fork_at);
+    if (fseek(f, 0, SEEK_SET) != 0 || write_all(f, hd, sizeof(hd)) ||
+        write_all(f, toc, count * NL_TOC_ENTRY) || fclose(f) != 0) {
+        f = NULL;
+        goto out;
+    }
+    f = NULL;
+    if (run_steps(fork_path, start_hash, (int64_t)count, now_s, &steps,
+                  &reached) != 0 || reached != (int64_t)count) {
+        fprintf(stderr, "the native light client did not verify the fork file\n");
+        goto out;
+    }
+    printf("{\"fork_file\":\"%s\",\"fork_at\":%lu}\n", fork_path, fork_at);
+    rc = 0;
+out:
+    g_fork = 0;
+    if (fa) fclose(fa);
+    if (f) fclose(f);
+    free(toc_a);
+    free(toc);
+    return rc;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
             "usage: gen_light_chain --validators N --count C --distance D "
-            "--out FILE [--shift S]\n"
-            "  N 1..%d, C 2..100000, D 1..C-1, S 1..N (default ceil(0.8 N))\n",
+            "--out FILE [--shift S] [--fork-at F --fork-out FILE2]\n"
+            "  N 1..%d, C 2..100000, D 1..C-1, S 1..N (default ceil(0.8 N)),\n"
+            "  F 1..C-1: FILE2 is a second valid history of the same chain: "
+            "the blocks of FILE up to F, other blocks above it\n",
             (int)CMT_VALSET_MAX);
 }
 
@@ -580,7 +687,8 @@ int main(int argc, char **argv)
     unsigned long n = 0, count = 0, dist = 0, shift = 0;
     bool          have_n = false, have_c = false, have_d = false,
                   have_s = false;
-    const char   *out_path = NULL;
+    const char   *out_path = NULL, *fork_path = NULL;
+    unsigned long fork_at = 0;
     FILE         *f = NULL;
     uint8_t       hd[NL_HEADER_BYTES];
     uint8_t       start_hash[CMT_TMHASH_SIZE], prev_hash[CMT_TMHASH_SIZE];
@@ -610,6 +718,11 @@ int main(int argc, char **argv)
             have_s = true; i++;
         } else if (!strcmp(a, "--out") && v != NULL) {
             out_path = v; i++;
+        } else if (!strcmp(a, "--fork-at") && v != NULL) {
+            if (num(v, 1, 99999, &fork_at)) { usage(); return 2; }
+            i++;
+        } else if (!strcmp(a, "--fork-out") && v != NULL) {
+            fork_path = v; i++;
         } else {
             usage();
             return 2;
@@ -617,6 +730,11 @@ int main(int argc, char **argv)
     }
     if (!have_n || !have_c || !have_d || out_path == NULL ||
         dist > count - 1) {
+        usage();
+        return 2;
+    }
+    if ((fork_path == NULL) != (fork_at == 0) || (fork_at != 0 && fork_at >= count)) {
+        fprintf(stderr, "--fork-at F (1..C-1) and --fork-out FILE go together\n");
         usage();
         return 2;
     }
@@ -734,6 +852,9 @@ int main(int argc, char **argv)
                 "(use a smaller --distance or a larger --shift)\n", dist, n);
         goto out;
     }
+    if (fork_path != NULL &&
+        write_fork(out_path, fork_path, fork_at, n, count, dist, shift, cur,
+                   nxt, g, start_hash, now_s) != 0) goto out;
     rc = 0;
 out:
     if (f != NULL) fclose(f);
