@@ -2068,10 +2068,11 @@ static int wl_phase(char letter, const char *title, unsigned attack_addrs, unsig
     const unsigned nth = 2 + crowd + nattack;
     wl_th_t *ths = calloc(nth, sizeof(*ths));
     pthread_t *th = calloc(nth, sizeof(*th));
+    char *up = calloc(nth, 1);                 /* 1 = this thread was started */
     unsigned k = 0, i;
     int64_t t_start, t_stop = 0;
     unsigned seed = 1000 + (unsigned)letter * 100;
-    if (!ths || !th) { free(ths); free(th); return -1; }
+    if (!ths || !th || !up) { free(ths); free(th); free(up); return -1; }
     for (int c = 0; c < WL_CLASSES; c++) {
         wl_stat_t *s = &g_wl_stat[c];
         memset(s, 0, sizeof(*s));
@@ -2099,19 +2100,27 @@ static int wl_phase(char letter, const char *title, unsigned attack_addrs, unsig
            o->attack_sessions, crowd, o->seconds, o->recover);
     fflush(stdout);
     t_start = now_ns();
-    for (i = 0; i < nth; i++)
-        pthread_create(&th[i], NULL, ths[i].attacker ? wl_attack_main : wl_honest_main, &ths[i]);
+    /* a thread that cannot be started ends the run with an error; only the
+     * threads that were started are joined */
+    for (i = 0; i < nth; i++) {
+        if (pthread_create(&th[i], NULL, ths[i].attacker ? wl_attack_main : wl_honest_main,
+                           &ths[i]) != 0) {
+            fail_run("a client thread of the phase could not be started");
+            break;
+        }
+        up[i] = 1;
+    }
     while ((double)(now_ns() - t_start) / 1e9 < (double)o->seconds && !atomic_load(&g_fail))
         usleep(20000);
     atomic_store(&g_wl_stop_attack, 1);
     t_stop = now_ns();
     for (i = 0; i < nth; i++)
-        if (ths[i].attacker) pthread_join(th[i], NULL);
+        if (up[i] && ths[i].attacker) pthread_join(th[i], NULL);
     while ((double)(now_ns() - t_stop) / 1e9 < (double)o->recover && !atomic_load(&g_fail))
         usleep(20000);
     atomic_store(&g_wl_stop_all, 1);
     for (i = 0; i < nth; i++)
-        if (!ths[i].attacker) pthread_join(th[i], NULL);
+        if (up[i] && !ths[i].attacker) pthread_join(th[i], NULL);
     {
         const double secs = (double)(now_ns() - t_start) / 1e9;
         const double during = (double)(t_stop - t_start) / 1e9;
@@ -2125,19 +2134,20 @@ static int wl_phase(char letter, const char *title, unsigned attack_addrs, unsig
         wl_report_opens("honest", &g_wl_open[WL_C_HONEST], secs);
         wl_report_opens("member", &g_wl_open[WL_C_MEMBER], secs);
         if (crowd) wl_report_opens("crowd", &g_wl_open[WL_C_CROWD], secs);
-        /* normal again: the first opening of the single honest wallet that began after the
-         * attack stopped and met no refusal */
+        /* normal again: the time from the attack's stop until the first opening of the
+         * single honest wallet that began after it, was COMPLETE and met no refusal
+         * (to its completion, not to its start) */
         if (nattack) {
             wl_opens_t *r = &g_wl_open[WL_C_HONEST];
             double again = -1;
             for (size_t j = 0; j < r->n; j++)
                 if (r->v[j].start >= t_stop && r->v[j].ok && r->v[j].refusals == 0) {
-                    again = (double)(r->v[j].start - t_stop) / 1e9;
+                    again = (double)(r->v[j].start + r->v[j].dur - t_stop) / 1e9;
                     break;
                 }
             if (again >= 0)
-                printf("normal again: the honest wallet's first opening without a refusal began "
-                       "%.2f s after the attack stopped\n", again);
+                printf("normal again: the honest wallet's first complete opening without a "
+                       "refusal ended %.2f s after the attack stopped\n", again);
             else
                 printf("normal again: NOT within %u s of the attack stopping\n", o->recover);
         }
@@ -2147,6 +2157,7 @@ static int wl_phase(char letter, const char *title, unsigned attack_addrs, unsig
     fflush(stdout);
     free(ths);
     free(th);
+    free(up);
     return atomic_load(&g_fail) ? -1 : 0;
 }
 
@@ -2212,7 +2223,9 @@ static int run_wallets(const opts_t *o) {
         const int64_t pm = (int64_t)o->stranger_proof_milli / (int64_t)o->share_div;
         const int64_t rm = (int64_t)NODUS_ADM_ROWS_STRANGER_MILLI / (int64_t)o->share_div;
         lim.addr.proof_interval_ns = NODUS_ADM_MILLI_NS(pm > 0 ? pm : 1);
+        const int64_t lm = (int64_t)NODUS_ADM_LB_STRANGER_MILLI / (int64_t)o->share_div;
         lim.addr.rows_interval_ns = NODUS_ADM_MILLI_NS(rm > 0 ? rm : 1);
+        lim.addr.lb_interval_ns = NODUS_ADM_MILLI_NS(lm > 0 ? lm : 1);   /* built blocks */
     }
     lim.addr.bytes_per_sec = lim.stranger_bytes_per_sec / (int64_t)o->share_div;
     if (lim.addr.bytes_per_sec <= 0) lim.addr.bytes_per_sec = 1;
@@ -2243,7 +2256,10 @@ static int run_wallets(const opts_t *o) {
            o->stranger_proof_milli, (unsigned)NODUS_ADM_PROOF_STRANGER_BURST, o->share_div,
            g_wl_proofs ? "on" : "off");
     g_t0_ns = now_ns();
-    pthread_create(&loop, NULL, loop_main, ipc);
+    if (pthread_create(&loop, NULL, loop_main, ipc) != 0) {
+        fprintf(stderr, "wallets: the node's loop thread could not be started\n");
+        goto out;
+    }
     rc = 0;
     for (const char *p = o->phases; *p && rc == 0; p++) {
         int r;
@@ -2278,7 +2294,7 @@ static int run_wallets(const opts_t *o) {
                "%llu; addresses without a slot %llu; addresses active at the end %zu\n",
                (unsigned long long)c.kept_admitted[0], (unsigned long long)c.kept_admitted[1],
                (unsigned long long)c.bytes_charged, (unsigned long long)c.addr_no_slot,
-               nodus_fair_adm_addr_active(nodus_witness_fair_adm(g_w), 0));
+               nodus_fair_adm_addr_active(nodus_witness_fair_adm(g_w), now_ns()));
         if (g_w->state_proof) {
             nodus_state_proof_counters_t p = nodus_state_proof_service_counters(g_w->state_proof);
             printf("  proof service: decoded %llu handed_off %llu refused_rate %llu refused_busy %llu\n",

@@ -145,12 +145,22 @@
  *         first is served ABOVE its share and, right after, refused again;
  *      K5 the hook's job fails for one height (its validator set row is gone):
  *         the block is saved, that height is not kept, the others stay, the
- *         present way answers it as before, and the next block is kept;
+ *         present way answers it as before; when the next block is kept the
+ *         block below it is missing, so ALL older ones are dropped (the kept
+ *         blocks are one unbroken run ending at the new height);
  *      K6 nothing is kept (and what was kept is dropped) while the node
  *         catches up, and kept again afterwards;
  *      K7 with another database handle everything kept is dropped;
  *      K8 N-c: a light block request weighs 10 of the session's 300 (30 in
- *         10 s), the other methods keep their weight.
+ *         10 s), the other methods keep their weight;
+ *      K9 the handle is checked BEFORE a store below height 2 returns: a store
+ *         of another database at height 0 drops what was kept;
+ *      K10 built blocks have a share of the address (0.1 a second, burst 4):
+ *         one address asking at every 100 ms for 10 s gets 2 at one instant,
+ *         its burst and then what is idle, while another address asking once
+ *         a second gets at least its burst of 4. K1 also verifies the kept
+ *         block of 39 with VerifyCommitLight (signatures), and a changed
+ *         signature byte is refused.
  *
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
  * Compile flags: none beyond a default build (NODUS_WITNESS_INTERNAL_API
@@ -267,6 +277,7 @@
 #include "dnac/cmt_validator_set.h"
 #include "dnac/cmt_part_set.h"
 #include "dnac/cmt_light_block.h"
+#include "dnac/cmt_validation.h"  /* K1: VerifyCommitLight */
 #include "dnac/cmt_evpool.h"      /* HF-10 §5.4: the node's real evidence intake */
 #include "dnac/cmt_pb.h"
 #include "dnac/cmt_light_provider.h"
@@ -1376,6 +1387,25 @@ static int t_kept(void)
               "K1: what is kept for 39 differs from the answer given while 39 "
               "was the tip (the seen commit had an absent signature)");
         if (check_lb(f, fl, 39, g.chain32, (size_t)N_KEYS, buf) != 0) return 1;
+        /* the light client's own verification of the commit against the set
+         * (types/validation.go VerifyCommitLight): the SIGNATURES, not only
+         * the shape. The validators signed this chain with these keys. */
+        {
+            /* the decoded commit lives in `buf`, which this test owns: the
+             * negative control below may change a byte of it */
+            cmt_commit_t *cm = (cmt_commit_t *)buf->lb.signed_header->commit;
+            CHECK(cmt_verify_commit_light(g.chain32, 32, buf->lb.validator_set,
+                                          &cm->block_id, 39, cm, NULL) == CMT_OK,
+                  "K1: the kept block of 39 passes the light client's commit "
+                  "verification (signatures checked against the set)");
+            /* negative control: ONE signature byte changed is refused. The
+             * first signature is checked first (validator-index order), so
+             * the change cannot be skipped by the early exit at 2/3. */
+            cm->signatures[0].signature[0] ^= 0x01;
+            CHECK(cmt_verify_commit_light(g.chain32, 32, buf->lb.validator_set,
+                                          &cm->block_id, 39, cm, NULL) != CMT_OK,
+                  "K1: with one signature byte changed the verification refuses");
+        }
         free(f); f = NULL;
     }
 
@@ -1491,11 +1521,11 @@ static int t_kept(void)
     {
         nodus_tcp_conn_t *a1 = stranger_conn(7), *a2 = stranger_conn(7),
                          *a3 = stranger_conn(7), *b = stranger_conn(8);
+        CHECK(a1 && a2 && a3 && b, "alloc");
         /* three sessions of one address, three different keys */
         memset(a1->peer_id.bytes, 0x61, 64); a1->peer_id_set = true;
         memset(a2->peer_id.bytes, 0x62, 64); a2->peer_id_set = true;
         memset(a3->peer_id.bytes, 0x63, 64); a3->peer_id_set = true;
-        CHECK(a1 && a2 && a3 && b, "alloc");
         /* all strangers' bytes: plenty (10 frames a second); an address: two
          * and a half frames of burst, one frame a second */
         kept_limits(&lim, (int64_t)L * 10, (int64_t)L * 10, (int64_t)L,
@@ -1569,6 +1599,14 @@ static int t_kept(void)
                                                     &rl) == 0 &&
               nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) != NULL,
               "K5: 41 is kept");
+        /* the block below it (40) is NOT kept: the kept blocks must be one
+         * unbroken run ending at the new height like the store's own, so
+         * everything older goes (a changed chain cannot leave old blocks) */
+        CHECK(nodus_witness_lb_kept_count(g.w) == 1 &&
+              nodus_dnac_light_block_request_encode(7, TOKEN, 39, req, sizeof(req),
+                                                    &rl) == 0 &&
+              nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) == NULL,
+              "K5: with 40 missing, 9..39 are dropped when 41 is kept: one entry");
         free(s);
     }
 
@@ -1605,6 +1643,82 @@ static int t_kept(void)
         nodus_cmt_store_release(st2);
         free(st2);
         sqlite3_close(db2);
+    }
+
+    /* ── K9. the database handle is checked BEFORE a store too low to keep
+     * anything returns: a store of another database at height 0 drops what
+     * was kept (it must not outlive its handle) ───────────────────────────── */
+    {
+        gfx_t              g2;
+        nodus_cmt_store_t *st3 = calloc(1, sizeof(*st3));
+        CHECK(st3 != NULL, "alloc");
+        CHECK(nodus_witness_lb_kept_count(g.w) == 1, "K9: one block is kept");
+        CHECK(gfx_open(&g2, "kept2") == 0 &&
+              nodus_cmt_store_init(st3, g2.w->db, false) == CMT_OK &&
+              nodus_cmt_bs_height(st3) == 0, "K9: a second chain with no block");
+        CHECK(nodus_witness_lb_keep(g.w, st3, false) == 0 &&
+              nodus_witness_lb_kept_count(g.w) == 0,
+              "K9: its store (height 0, another handle) keeps nothing and drops "
+              "what was kept");
+        nodus_cmt_store_release(st3);
+        free(st3);
+        gfx_close(&g2);
+    }
+
+    /* ── K10. BUILT blocks have a share of the address too (7.3 N-e), and the
+     * members' spare token is for addresses within their share only: one
+     * address asks for a built block (height 41: not kept now) at every step of
+     * 100 ms for 10 s, another asks once a second, at the half second. The
+     * plan's numbers written out: strangers 1 built block a second (burst 1),
+     * members 3 a second (burst 3), an address 0.1 a second (burst 4). ───── */
+    {
+        nodus_tcp_conn_t *ga = stranger_conn(20), *gb = stranger_conn(21);
+        int a_served = 0, b_served = 0, b_asked = 0, a_first = 0;
+        nodus_adm_limits_t pl;
+        CHECK(ga && gb, "alloc");
+        nodus_adm_limits_default(&pl);
+        pl.kind[NODUS_ADM_LIGHT_BLOCK].stranger_interval_ns = NODUS_ADM_MILLI_NS(1000);
+        pl.kind[NODUS_ADM_LIGHT_BLOCK].stranger_burst = 1;
+        pl.kind[NODUS_ADM_LIGHT_BLOCK].member_interval_ns = NODUS_ADM_MILLI_NS(3000);
+        pl.kind[NODUS_ADM_LIGHT_BLOCK].member_burst = 3;
+        pl.stranger_bytes_per_sec = 2000000; pl.stranger_bytes_burst = 2000000;
+        pl.addr.bytes_per_sec = 200000;      pl.addr.bytes_burst = 1000000;
+        pl.addr.lb_interval_ns = NODUS_ADM_MILLI_NS(100);
+        pl.addr.lb_burst = 4;
+        pl.addr.table = 64;
+        CHECK(nodus_witness_fair_adm_configure(g.w, &pl) == 0, "limits");
+        adm = nodus_witness_fair_adm(g.w);
+        /* one instant: the address gets its own token and the one borrowed */
+        g_kept_now = 6000LL * NS_PER_S;
+        for (int i = 0; i < 20; i++) {
+            CHECK(kept_ask(g.w, ga, 41, (uint32_t)(300 + i), &r) == 0, "ask");
+            if (is_answer(&r, 41)) a_first++;
+            kans_free(&r);
+        }
+        CHECK(a_first == 2, "K10: at one instant an address gets 2 built blocks "
+              "(the strangers' own token and the one borrowed), not 3 a second");
+        for (int step = 1; step <= 100; step++) {
+            g_kept_now = 6000LL * NS_PER_S + (int64_t)step * NS_PER_S / 10;
+            CHECK(kept_ask(g.w, ga, 41, (uint32_t)(400 + step), &r) == 0, "ask");
+            if (is_answer(&r, 41)) a_served++;
+            kans_free(&r);
+            if (step % 10 == 5) {              /* once a second, at +0.5 s */
+                CHECK(kept_ask(g.w, gb, 41, (uint32_t)(600 + step), &r) == 0, "ask");
+                b_asked++;
+                if (is_answer(&r, 41)) b_served++;
+                kans_free(&r);
+            }
+        }
+        CHECK(b_asked == 10 && b_served >= 4,
+              "K10: the other address, asking once a second beside one that asks "
+              "without pause, gets at least its burst of 4 built blocks");
+        CHECK(a_served <= 4 + 10,
+              "K10: the address that asks without pause gets its burst and then "
+              "at most what the strangers' bucket leaves idle (one a second)");
+        CHECK(nodus_fair_adm_counters(adm).over_share_served[NODUS_ADM_LIGHT_BLOCK] > 0 &&
+              nodus_fair_adm_counters(adm).refused_share[NODUS_ADM_LIGHT_BLOCK] > 0,
+              "K10: served above the share while idle, refused for the share while not");
+        free(ga); free(gb);
     }
 
     /* ── K8. N-c: a light block request costs 10 of the session's 300 ────── */

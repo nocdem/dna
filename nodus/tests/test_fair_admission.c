@@ -84,7 +84,14 @@
  *     is admitted in debt; the table of 8 addresses: with all 8 active the
  *     ninth finds no slot and is treated as unknown, and the slots are free
  *     again when their buckets are full; both limits off give the old
- *     answers; a negative rate and a table above 64 K slots are refused.
+ *     answers; a negative rate and a table above 64 K slots are refused;
+ *     F9 built light blocks have a share of the address (0.1 a second, burst
+ *     4) and a kept block takes no such token; the members' spare token is
+ *     for addresses within their share only (a request served above the share
+ *     borrows nothing: a second address is then served by it); F10 what the
+ *     admission hands back for the charge (strangers and address within the
+ *     share; strangers only above it, for an unknown address; nothing for a
+ *     member); F11 a charge at a clock next to INT64_MAX overflows nothing.
  *  G. The binding (nodus_witness_requester_addr, nodus_witness_admit_request,
  *     nodus_witness_adm_charge) with the node's wait clock replaced by a test
  *     clock (a node shell with `mono`): an IPv4 text is the address whole; two
@@ -476,6 +483,14 @@ static void plan_limits(nodus_adm_limits_t *l) {
     l->addr.proof_burst       = 4;
     l->addr.rows_interval_ns  = NODUS_ADM_MILLI_NS(800);
     l->addr.rows_burst        = 4;
+    /* built light blocks: strangers 1 a second (burst 1), members 3 a second
+     * (burst 3); an address 0.1 a second with a burst of 4 */
+    l->kind[NODUS_ADM_LIGHT_BLOCK].stranger_interval_ns = NODUS_ADM_MILLI_NS(1000);
+    l->kind[NODUS_ADM_LIGHT_BLOCK].stranger_burst = 1;
+    l->kind[NODUS_ADM_LIGHT_BLOCK].member_interval_ns = NODUS_ADM_MILLI_NS(3000);
+    l->kind[NODUS_ADM_LIGHT_BLOCK].member_burst = 3;
+    l->addr.lb_interval_ns    = NODUS_ADM_MILLI_NS(100);
+    l->addr.lb_burst          = 4;
     l->addr.table             = 8;
 }
 
@@ -652,7 +667,88 @@ static int test_share(void) {
         off = lim;
         off.addr.table = 70000;
         CHECK(nodus_fair_adm_new(&off) == NULL, "F8: a table above 64 K slots is refused");
+        off = lim;
+        off.addr.lb_interval_ns = NODUS_ADM_MILLI_NS(100);
+        off.addr.lb_burst = 0;
+        CHECK(nodus_fair_adm_new(&off) == NULL, "F8: a built-block share with no burst is refused");
+        off.addr.lb_interval_ns = -1;
+        CHECK(nodus_fair_adm_new(&off) == NULL, "F8: a negative built-block interval is refused");
     }
+
+    /* F9. BUILT light blocks have a share of the address (0.1 a second, burst
+     * 4), a KEPT block takes no such token, and the members' spare token is
+     * for addresses within their share only. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    {
+        nodus_adm_charge_t ch;
+        for (int i = 0; i < 3; i++)
+            CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, 1000, T) == NODUS_ADM_OK,
+                  "F9: kept blocks (they take no built-block token)");
+        CHECK(nodus_fair_adm_admit_from_ex(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T, &ch) == NODUS_ADM_OK &&
+              ch.stranger && ch.addr_set && memcmp(&ch.addr, &A1, sizeof(A1)) == 0,
+              "F9: a built block within the share: the strangers' own token; the "
+              "charge is handed back with the address");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T) == NODUS_ADM_OK,
+              "F9: the second at one instant: the token borrowed from the members");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T) == NODUS_ADM_REFUSED_RATE,
+              "F9: the third: the strangers' 1 a second and the members' spare are used");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A2, T) == NODUS_ADM_REFUSED_RATE,
+              "F9: another address at that instant finds nothing either");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A2, T + NS / 2) == NODUS_ADM_OK,
+              "F9: half a second later it is served (the members' bucket is full again)");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T + NS / 2) == NODUS_ADM_REFUSED_RATE,
+              "F9: the first address waits");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T + NS) == NODUS_ADM_OK &&
+              nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T + 2 * NS) == NODUS_ADM_OK,
+              "F9: its 3rd and 4th token (the burst of 4 is then used up)");
+        CHECK(nodus_fair_adm_admit_from_ex(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T + 3 * NS, &ch) == NODUS_ADM_OK &&
+              ch.stranger && !ch.addr_set,
+              "F9: above its share, served because the strangers' bucket is idle: "
+              "the charge goes to the strangers' bytes ONLY (no address)");
+        CHECK(nodus_fair_adm_counters(a).over_share_served[NODUS_ADM_LIGHT_BLOCK] == 1,
+              "F9: counted as served above the share");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A1, T + 3 * NS) == NODUS_ADM_REFUSED_SHARE,
+              "F9: and at once after it, refused for the share");
+        CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_LIGHT_BLOCK, NULL, &A2, T + 3 * NS) == NODUS_ADM_OK,
+              "F9: the second address, within its share, is served by the token the "
+              "first one's request above its share did not borrow");
+    }
+    nodus_fair_adm_free(a);
+
+    /* F10. What the admission hands back for the charge, for proofs, a member
+     * and an address that is not known. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    {
+        nodus_adm_charge_t ch;
+        CHECK(nodus_fair_adm_admit_from_ex(a, NODUS_ADM_PROOF, NULL, &A1, T, &ch) == NODUS_ADM_OK &&
+              ch.stranger && ch.addr_set && memcmp(&ch.addr, &A1, sizeof(A1)) == 0,
+              "F10: a proof within the share: the strangers and the address");
+        CHECK(nodus_fair_adm_admit_from_ex(a, NODUS_ADM_PROOF, NULL, NULL, T + NS, &ch) == NODUS_ADM_OK &&
+              ch.stranger && !ch.addr_set,
+              "F10: an address that is not known: the strangers only");
+        CHECK(nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 1) == 0 &&
+              nodus_fair_adm_admit_from_ex(a, NODUS_ADM_PROOF, m1->fp, &A1, T + 5 * NS, &ch) == NODUS_ADM_OK &&
+              !ch.stranger && !ch.addr_set,
+              "F10: a member: nothing is charged");
+    }
+    nodus_fair_adm_free(a);
+
+    /* F11. The byte buckets saturate: at a clock next to the end of the
+     * integers a charge overflows nothing (a run under UBSan traps it). */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    {
+        const int64_t late = INT64_MAX - 10;
+        nodus_fair_adm_charge_bytes(a, &A1, 5000000, late);
+        nodus_fair_adm_charge_bytes(a, &A1, 5000000, late);
+        (void)nodus_fair_adm_admit_kept(a, NULL, &A1, 1000, late);
+        (void)nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A2, late);
+        CHECK(nodus_fair_adm_counters(a).bytes_charged >= 10000000,
+              "F11: the charges were made, none overflowed");
+    }
+    nodus_fair_adm_free(a);
     free(m1);
     return 0;
 }

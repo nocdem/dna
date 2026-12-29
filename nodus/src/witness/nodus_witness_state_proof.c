@@ -965,6 +965,23 @@ void nodus_witness_state_proof_handle_class(nodus_witness_t *w,
                                             uint32_t txn_id, int64_t now_ns,
                                             unsigned keep_idle, bool stranger)
 {
+    /* the convenience form (tests): a stranger is charged to its address too */
+    nodus_adm_charge_t charge;
+    memset(&charge, 0, sizeof(charge));
+    charge.stranger = stranger;
+    if (stranger)
+        charge.addr_set = nodus_witness_requester_addr(conn, &charge.addr);
+    nodus_witness_state_proof_handle_charge(w, conn, payload, len, txn_id,
+                                            now_ns, keep_idle, &charge);
+}
+
+void nodus_witness_state_proof_handle_charge(nodus_witness_t *w,
+                                             struct nodus_tcp_conn *conn,
+                                             const uint8_t *payload, size_t len,
+                                             uint32_t txn_id, int64_t now_ns,
+                                             unsigned keep_idle,
+                                             const nodus_adm_charge_t *charge)
+{
     int ec = 0;
     char em[96];
     if (!w || !conn || !payload) return;
@@ -981,9 +998,11 @@ void nodus_witness_state_proof_handle_class(nodus_witness_t *w,
     conn_tag_t t;
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
-    t.stranger = stranger ? 1 : 0;
-    if (stranger)
-        t.addr_set = nodus_witness_requester_addr(conn, &t.addr) ? 1 : 0;
+    if (charge && charge->stranger) {
+        t.stranger = 1;
+        t.addr_set = charge->addr_set ? 1 : 0;
+        if (charge->addr_set) t.addr = charge->addr;
+    }
     if (nodus_state_proof_conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
     } else if (w->req_sess_pk && w->req_sess_token && w->host &&
@@ -1037,14 +1056,16 @@ static void deliver(void *user, void *tag, uint8_t *frame, size_t flen,
         }
         if (c) {
             if (frame) {
-                nodus_tcp_send(c, frame, flen);
+                const int sent = nodus_tcp_send(c, frame, flen);
                 /* the size is known only now: a stranger's answer is charged
-                 * to the strangers' bytes and to its address's, for the
-                 * bytes that were sent (nodus_witness_handlers.h N-b). The
-                 * request was let in while the bucket held anything, so a
-                 * stranger gets at most the limit plus this answer for each
-                 * proof reader that is working. */
-                if (t.stranger)
+                 * to the strangers' bytes - and to its address's only if the
+                 * admission served it within the address's share (the tag
+                 * carries what the admission handed back) - for the bytes
+                 * that were SENT (nodus_witness_handlers.h N-b). The request
+                 * was let in while the bucket held anything, so a stranger
+                 * gets at most the limit plus this answer for each proof
+                 * reader that is working. */
+                if (sent == 0 && t.stranger)
                     nodus_witness_adm_charge(w, t.addr_set ? &t.addr : NULL,
                                              flen);
             } else {

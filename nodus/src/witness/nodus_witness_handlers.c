@@ -6237,18 +6237,21 @@ int nodus_witness_lb_keep(nodus_witness_t *w, nodus_cmt_store_t *store,
         return 0;
     }
     bs_height = nodus_cmt_bs_height(store);
+    /* a replaced database handle: the chain may be another one. Checked FIRST,
+     * before the store is found too low to keep anything: what was kept of
+     * the old handle must not outlive it. */
+    if (k && k->db != (const void *)store->db) {
+        lbk_clear(k);
+        k->db = store->db;
+    }
     if (bs_height < 2) return 0;        /* a finished height needs a block above */
     h = bs_height - 1;
 
     if (!k) {
         k = calloc(1, sizeof(*k));
         if (!k) return -1;
-        w->lb_kept = k;
-    }
-    /* a replaced database handle: the chain may be another one */
-    if (k->db != (const void *)store->db) {
-        lbk_clear(k);
         k->db = store->db;
+        w->lb_kept = k;
     }
     /* keep exactly the newest NODUS_LB_KEPT_MAX finished heights:
      * bs_height - NODUS_LB_KEPT_MAX .. bs_height - 1. An entry above that
@@ -6283,18 +6286,23 @@ int nodus_witness_lb_keep(nodus_witness_t *w, nodus_cmt_store_t *store,
                      "begin as the kept blocks expect, nothing is kept");
         return -1;
     }
-    /* continuity: the block below, if it is kept, must be the one this block
-     * names as its predecessor; if it is not, the chain changed under the
-     * node and nothing of the old chain stays */
-    {
-        struct nodus_lb_kept_entry *prev =
+    /* continuity: the store holds one unbroken run of blocks ending at the new
+     * height, so what is kept must be an unbroken run ending at it too. The
+     * block below must be kept AND be the one this block names as its
+     * predecessor; if it is not (a build that failed, a restart, a changed
+     * chain), everything that is kept goes: a changed chain cannot leave old
+     * blocks behind. Only block 1 has no block below. */
+    if (h > 1) {
+        const struct nodus_lb_kept_entry *prev =
             &k->e[(size_t)((h - 1) % (int64_t)NODUS_LB_KEPT_MAX)];
-        if (prev->frame0 && prev->h == h - 1 &&
-            (prev->ids.id_len != ids.last_len ||
-             memcmp(prev->ids.id, ids.last, ids.last_len) != 0)) {
-            QGP_LOG_WARN(LOG_TAG, "dnac_light_block: kept block %lld is not "
-                         "the predecessor of block %lld, kept blocks dropped",
-                         (long long)(h - 1), (long long)h);
+        const bool have_prev = prev->frame0 && prev->h == h - 1;
+        const bool linked = have_prev && prev->ids.id_len == ids.last_len &&
+                            memcmp(prev->ids.id, ids.last, ids.last_len) == 0;
+        if (!linked) {
+            if (have_prev)
+                QGP_LOG_WARN(LOG_TAG, "dnac_light_block: kept block %lld is not "
+                             "the predecessor of block %lld, kept blocks dropped",
+                             (long long)(h - 1), (long long)h);
             lbk_clear(k);
         }
     }
@@ -6533,9 +6541,9 @@ static void handle_dnac_light_block(nodus_witness_t *w,
      * a request they refuse starts no build. Inside the node-wide total
      * below, which is unchanged (decision B4): a refusal comes before any
      * read of the store. */
-    bool member = false;
-    if (!nodus_witness_admit_request(w, conn, NODUS_ADM_LIGHT_BLOCK, txn_id,
-                                     &member))
+    nodus_adm_charge_t charge;
+    if (!nodus_witness_admit_request_ex(w, conn, NODUS_ADM_LIGHT_BLOCK, txn_id,
+                                        NULL, &charge))
         return;
     if (nodus_witness_light_block_serve(&g_light_block_limiter, now_ns,
                                         &n->store, payload, len, txn_id,
@@ -6545,16 +6553,19 @@ static void handle_dnac_light_block(nodus_witness_t *w,
                    ecode ? emsg : "internal error");
         return;
     }
-    nodus_read_reply_send(conn, frame, frame_len);
-    free(frame);
-    /* The answer's size is known only now: a stranger is charged after the
-     * build, with the exact size of what was sent. The admission let it in
-     * while the byte bucket held anything, so a stranger gets at most the
-     * limit plus this one answer. */
-    if (!member) {
-        nodus_adm_addr_t addr;
-        nodus_witness_adm_charge(w, nodus_witness_requester_addr(conn, &addr)
-                                        ? &addr : NULL, frame_len);
+    {
+        /* The answer's size is known only now: a stranger is charged after
+         * the build, for the bytes that were SENT (a send that failed is
+         * charged nothing). The admission let it in while the byte bucket
+         * held anything, so a stranger gets at most the limit plus this one
+         * answer. The address is charged only if the admission served the
+         * request within its share (`charge`, handed back by the admission:
+         * the address is not asked for a second time). */
+        const int sent = nodus_read_reply_send(conn, frame, frame_len);
+        free(frame);
+        if (sent == 0 && charge.stranger)
+            nodus_witness_adm_charge(w, charge.addr_set ? &charge.addr : NULL,
+                                     frame_len);
     }
 }
 
@@ -6835,6 +6846,8 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
     int64_t  now_ns = 0;
     unsigned keep_idle = 0;
     bool     member = false;
+    nodus_adm_charge_t charge;
+    memset(&charge, 0, sizeof(charge));
     if (nodus_witness_state_proof_enabled(w)) {
         /* the node's MONOTONIC wait clock, for the admission only (the light
          * block's rule); a clock fault refuses without touching the limiter */
@@ -6854,14 +6867,14 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
          * the answer is known only when a reader has built it: the service
          * charges a stranger's answer to the byte limit when it delivers it
          * on this loop (nodus_witness_state_proof_poll). */
-        if (!nodus_witness_admit_request(w, conn, NODUS_ADM_PROOF, txn_id,
-                                         &member))
+        if (!nodus_witness_admit_request_ex(w, conn, NODUS_ADM_PROOF, txn_id,
+                                            &member, &charge))
             return;
         if (!member)
             keep_idle = nodus_witness_stranger_reader_reserve(w);
     }
-    nodus_witness_state_proof_handle_class(w, conn, payload, len, txn_id,
-                                           now_ns, keep_idle, !member);
+    nodus_witness_state_proof_handle_charge(w, conn, payload, len, txn_id,
+                                            now_ns, keep_idle, &charge);
 #else
     (void)w; (void)payload; (void)len;
     send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
@@ -8790,6 +8803,7 @@ _Static_assert(NODUS_ADM_STRANGER_BYTES_PER_SEC > 0 &&
                NODUS_ADM_ADDR_BYTES_PER_SEC > 0 &&
                NODUS_ADM_ADDR_PROOF_MILLI > 0 && NODUS_ADM_ADDR_ROWS_MILLI > 0 &&
                NODUS_ADM_ADDR_PROOF_BURST >= 1 && NODUS_ADM_ADDR_ROWS_BURST >= 1 &&
+               NODUS_ADM_ADDR_LB_MILLI > 0 && NODUS_ADM_ADDR_LB_BURST >= 1 &&
                NODUS_ADM_ADDR_TABLE >= NODUS_ADM_ADDR_PROBE,
                "the strangers' limits are positive and the address table "
                "holds a probe");
@@ -8815,14 +8829,14 @@ typedef struct {
     int64_t key_tat[NODUS_ADM_KINDS];       /* this member's own limits      */
 } adm_member_t;
 
-/* One address of the share table (N-e): its three buckets in the GCRA form.
- * A slot is FREE when it was never used or when all three buckets are full
+/* One address of the share table (N-e): its four buckets in the GCRA form.
+ * A slot is FREE when it was never used or when all four buckets are full
  * again (every tat at or before now): such an entry is the same as no entry. */
 typedef struct {
     bool    used;
     uint8_t family;
     uint8_t key[8];
-    int64_t bytes_tat, proof_tat, rows_tat;
+    int64_t bytes_tat, proof_tat, rows_tat, lb_tat;
 } adm_addr_t;
 
 struct nodus_fair_adm {
@@ -8891,6 +8905,8 @@ void nodus_adm_limits_default(nodus_adm_limits_t *lim)
     lim->addr.proof_burst       = NODUS_ADM_ADDR_PROOF_BURST;
     lim->addr.rows_interval_ns  = adm_interval(NODUS_ADM_ADDR_ROWS_MILLI);
     lim->addr.rows_burst        = NODUS_ADM_ADDR_ROWS_BURST;
+    lim->addr.lb_interval_ns    = adm_interval(NODUS_ADM_ADDR_LB_MILLI);
+    lim->addr.lb_burst          = NODUS_ADM_ADDR_LB_BURST;
     lim->addr.table             = NODUS_ADM_ADDR_TABLE;
 }
 
@@ -8932,8 +8948,10 @@ nodus_fair_adm_t *nodus_fair_adm_new(const nodus_adm_limits_t *lim)
         lim->addr.bytes_per_sec < 0 || lim->addr.bytes_burst < 0 ||
         (lim->addr.bytes_per_sec > 0 && lim->addr.bytes_burst <= 0) ||
         lim->addr.proof_interval_ns < 0 || lim->addr.rows_interval_ns < 0 ||
+        lim->addr.lb_interval_ns < 0 ||
         (lim->addr.proof_interval_ns > 0 && lim->addr.proof_burst == 0) ||
         (lim->addr.rows_interval_ns > 0 && lim->addr.rows_burst == 0) ||
+        (lim->addr.lb_interval_ns > 0 && lim->addr.lb_burst == 0) ||
         lim->addr.table > 65536u)
         return NULL;
     /* a charge never puts a byte bucket more than NODUS_ADM_DEBT_MAX_NS ahead
@@ -9131,14 +9149,20 @@ static bool adm_bytes_room(int64_t tat, int64_t per_sec, int64_t burst,
 static int64_t adm_bytes_take(int64_t tat, int64_t per_sec, int64_t now,
                               int64_t bytes)
 {
-    int64_t t = (tat > now ? tat : now) + adm_bytes_ns(bytes, per_sec);
-    if (t > now + NODUS_ADM_DEBT_MAX_NS) t = now + NODUS_ADM_DEBT_MAX_NS;
+    /* saturating: whatever the clock says, no sum here overflows */
+    const int64_t base = tat > now ? tat : now;
+    const int64_t inc  = adm_bytes_ns(bytes, per_sec);
+    const int64_t cap  = now > INT64_MAX - NODUS_ADM_DEBT_MAX_NS
+                             ? INT64_MAX : now + NODUS_ADM_DEBT_MAX_NS;
+    int64_t t = base > INT64_MAX - inc ? INT64_MAX : base + inc;
+    if (t > cap) t = cap;
     return t;
 }
 
 static bool adm_addr_idle(const adm_addr_t *e, int64_t now)
 {
-    return e->bytes_tat <= now && e->proof_tat <= now && e->rows_tat <= now;
+    return e->bytes_tat <= now && e->proof_tat <= now && e->rows_tat <= now &&
+           e->lb_tat <= now;
 }
 
 /* The slot of `k`, or a free one claimed for it, or NULL when the table is
@@ -9189,6 +9213,9 @@ static bool adm_addr_within(const struct nodus_fair_adm *a, const adm_addr_t *e,
     if (kind == NODUS_ADM_ROWS && s->rows_interval_ns > 0 &&
         !adm_gcra_take(e->rows_tat, s->rows_interval_ns, s->rows_burst, now, &nt))
         return false;
+    if (kind == NODUS_ADM_LIGHT_BLOCK && s->lb_interval_ns > 0 &&
+        !adm_gcra_take(e->lb_tat, s->lb_interval_ns, s->lb_burst, now, &nt))
+        return false;
     return true;
 }
 
@@ -9203,6 +9230,9 @@ static void adm_addr_take(const struct nodus_fair_adm *a, adm_addr_t *e,
     if (kind == NODUS_ADM_ROWS && s->rows_interval_ns > 0 &&
         adm_gcra_take(e->rows_tat, s->rows_interval_ns, s->rows_burst, now, &nt))
         e->rows_tat = nt;
+    if (kind == NODUS_ADM_LIGHT_BLOCK && s->lb_interval_ns > 0 &&
+        adm_gcra_take(e->lb_tat, s->lb_interval_ns, s->lb_burst, now, &nt))
+        e->lb_tat = nt;
 }
 
 /* "The strangers' bucket is full": nobody of the strangers has used this kind
@@ -9214,12 +9244,40 @@ static bool adm_strangers_full(const struct nodus_fair_adm *a,
     return a->lim.stranger_bytes_per_sec <= 0 || a->str_bytes_tat <= now;
 }
 
+/* The strangers' OWN token of `kind` and nothing borrowed (nodus_fair_adm_admit
+ * without its borrow): for a request served above its address's share. */
+static nodus_adm_result_t adm_stranger_own(struct nodus_fair_adm *a,
+                                           nodus_adm_kind_t kind, int64_t now_ns)
+{
+    const nodus_adm_kind_limits_t *L = &a->lim.kind[kind];
+    int64_t nt = 0;
+    if (adm_gcra_take(a->s_tat[kind], L->stranger_interval_ns,
+                      L->stranger_burst, now_ns, &nt)) {
+        a->s_tat[kind] = nt;
+        a->c.admitted[NODUS_ADM_STRANGER][kind]++;
+        return NODUS_ADM_OK;
+    }
+    a->c.refused_rate[NODUS_ADM_STRANGER][kind]++;
+    return NODUS_ADM_REFUSED_RATE;
+}
+
 nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
                                              nodus_adm_kind_t kind,
                                              const uint8_t *fp,
                                              const nodus_adm_addr_t *addr,
                                              int64_t now_ns)
 {
+    return nodus_fair_adm_admit_from_ex(a, kind, fp, addr, now_ns, NULL);
+}
+
+nodus_adm_result_t nodus_fair_adm_admit_from_ex(nodus_fair_adm_t *a,
+                                                nodus_adm_kind_t kind,
+                                                const uint8_t *fp,
+                                                const nodus_adm_addr_t *addr,
+                                                int64_t now_ns,
+                                                nodus_adm_charge_t *charge)
+{
+    if (charge) memset(charge, 0, sizeof(*charge));
     if (!a || (int)kind < 0 || kind >= NODUS_ADM_KINDS) return NODUS_ADM_REFUSED_RATE;
     /* members, and the hash list (members only), as before */
     if ((fp && adm_find(a, fp)) || kind == NODUS_ADM_HASHLIST)
@@ -9245,11 +9303,25 @@ nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
             return NODUS_ADM_REFUSED_SHARE;
         }
     }
-    const nodus_adm_result_t r = nodus_fair_adm_admit(a, kind, NULL, now_ns);
+    /* within the share: the strangers' own token, else the one they may
+     * borrow from the members' full bucket. Above the share (or an address
+     * that is not known): the own token only - the spare token of the members
+     * is for addresses within their share. With the share off, as before. */
+    const nodus_adm_result_t r = (a->addr && !within)
+        ? adm_stranger_own(a, kind, now_ns)
+        : nodus_fair_adm_admit(a, kind, NULL, now_ns);
     if (r != NODUS_ADM_OK) return r;
     if (a->addr) {
         if (within) adm_addr_take(a, e, kind, now_ns);
         else a->c.over_share_served[kind]++;
+    }
+    if (charge) {
+        charge->stranger = true;
+        /* bytes served above the share are charged to the strangers only */
+        if (within && e) {
+            charge->addr_set = true;
+            charge->addr = *addr;
+        }
     }
     return r;
 }
@@ -9554,11 +9626,22 @@ bool nodus_witness_admit_request(nodus_witness_t *w,
                                  nodus_adm_kind_t kind, uint32_t txn_id,
                                  bool *member_out)
 {
+    return nodus_witness_admit_request_ex(w, conn, kind, txn_id, member_out,
+                                          NULL);
+}
+
+bool nodus_witness_admit_request_ex(nodus_witness_t *w,
+                                    struct nodus_tcp_conn *conn,
+                                    nodus_adm_kind_t kind, uint32_t txn_id,
+                                    bool *member_out,
+                                    nodus_adm_charge_t *charge)
+{
     int64_t now_ns = 0;
     uint8_t fp[64];
     nodus_adm_addr_t addr;
     nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
     if (member_out) *member_out = false;
+    if (charge) memset(charge, 0, sizeof(*charge));
     if (!a || !adm_now(w, &now_ns)) {
         QGP_LOG_WARN(LOG_TAG, "%s", "fair admission: no state or the "
                      "monotonic clock is unreadable, request refused");
@@ -9568,8 +9651,8 @@ bool nodus_witness_admit_request(nodus_witness_t *w,
     const bool have = nodus_witness_requester_fp(w, conn, fp);
     const bool known = nodus_witness_requester_addr(conn, &addr);
     (void)nodus_witness_fair_adm_refresh(w, now_ns);
-    const nodus_adm_result_t r = nodus_fair_adm_admit_from(
-        a, kind, have ? fp : NULL, known ? &addr : NULL, now_ns);
+    const nodus_adm_result_t r = nodus_fair_adm_admit_from_ex(
+        a, kind, have ? fp : NULL, known ? &addr : NULL, now_ns, charge);
     if (member_out) *member_out = have && nodus_fair_adm_is_member(a, fp);
     if (r == NODUS_ADM_OK) return true;
     adm_refuse(conn, txn_id, r);
@@ -10146,14 +10229,15 @@ static void handle_dnac_storage_rows_loop(nodus_witness_t *w,
         return;
     }
     const bool hashlist = req.t == 6;
-    if (!nodus_witness_admit_request(w, conn,
-                                     hashlist ? NODUS_ADM_HASHLIST
-                                              : NODUS_ADM_ROWS,
-                                     txn_id, &member))
+    nodus_adm_charge_t charge;
+    if (!nodus_witness_admit_request_ex(w, conn,
+                                        hashlist ? NODUS_ADM_HASHLIST
+                                                 : NODUS_ADM_ROWS,
+                                        txn_id, &member, &charge))
         return;
     const int rc = nodus_witness_read_svc_route_rows(
         w, conn, payload, len, txn_id, member, hashlist,
-        nodus_witness_stranger_reader_reserve(w));
+        nodus_witness_stranger_reader_reserve(w), &charge);
     if (rc == 1) return;                    /* queued; the answer comes later */
     if (hashlist) nodus_witness_fair_adm_hashlist_done(w);
     if (rc == 2) return;                    /* refused, the error is sent    */

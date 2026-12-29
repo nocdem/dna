@@ -805,7 +805,8 @@ unsigned nodus_read_svc_idle_readers(nodus_read_svc_t *svc)
 static int route_common(nodus_witness_t *w, struct nodus_tcp_conn *conn,
                         const uint8_t *payload, size_t len,
                         nodus_read_method_t m, uint32_t txn_id, bool member,
-                        bool hashlist, bool stranger_rule, unsigned keep_idle)
+                        bool hashlist, bool stranger_rule, unsigned keep_idle,
+                        const nodus_adm_charge_t *charge)
 {
     /* a capture on this thread is a caller comparing the inline answer
      * (the tests): serve it inline */
@@ -816,9 +817,12 @@ static int route_common(nodus_witness_t *w, struct nodus_tcp_conn *conn,
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
     t.hashlist = hashlist ? 1 : 0;
-    if (stranger_rule && !member) {          /* the rows method, a stranger */
+    /* the rows method, a stranger: what the admission handed back for the
+     * charge travels with the job (the address is not asked for again) */
+    if (stranger_rule && !member && charge && charge->stranger) {
         t.rows_stranger = 1;
-        t.addr_set = nodus_witness_requester_addr(conn, &t.addr) ? 1 : 0;
+        t.addr_set = charge->addr_set ? 1 : 0;
+        if (charge->addr_set) t.addr = charge->addr;
     }
     if (conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
@@ -876,17 +880,18 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
 {
     /* the moved methods: every refusal was answered, "taken" either way */
     return route_common(w, conn, payload, len, m, txn_id, false, false,
-                        false, 0) != 0;
+                        false, 0, NULL) != 0;
 }
 
 int nodus_witness_read_svc_route_rows(nodus_witness_t *w,
                                       struct nodus_tcp_conn *conn,
                                       const uint8_t *payload, size_t len,
                                       uint32_t txn_id, bool member,
-                                      bool hashlist, unsigned keep_idle)
+                                      bool hashlist, unsigned keep_idle,
+                                      const nodus_adm_charge_t *charge)
 {
     return route_common(w, conn, payload, len, NODUS_READ_M_STORAGE_ROWS,
-                        txn_id, member, hashlist, true, keep_idle);
+                        txn_id, member, hashlist, true, keep_idle, charge);
 }
 
 /* ══ AD-5 serving: the state sync light-block range answers ═══════════════

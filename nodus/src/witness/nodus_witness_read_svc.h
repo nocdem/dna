@@ -332,12 +332,19 @@ unsigned nodus_read_svc_idle_readers(nodus_read_svc_t *svc);
  *  @return 1 queued; 2 refused, the error is already sent on `conn`
  *  (RATE_LIMITED: no free reader or the table is full; PROTOCOL_ERROR: too
  *  large); 0 not routed - no service, or a connection that cannot be told
- *  from a replacement - and nothing was sent: the caller answers. */
+ *  from a replacement - and nothing was sent: the caller answers.
+ *  `charge` is what the admission handed back for the answer's byte charge
+ *  (nodus_witness_admit_request_ex): for a stranger it travels in the route
+ *  tag and deliver() charges the frames really sent to the strangers' bytes
+ *  and, when it names an address (served within the share), to that address.
+ *  NULL or a member: nothing is charged. */
+struct nodus_adm_charge_s;
 int nodus_witness_read_svc_route_rows(nodus_witness_t *w,
                                       struct nodus_tcp_conn *conn,
                                       const uint8_t *payload, size_t len,
                                       uint32_t txn_id, bool member,
-                                      bool hashlist, unsigned keep_idle);
+                                      bool hashlist, unsigned keep_idle,
+                                      const struct nodus_adm_charge_s *charge);
 
 /* ══ AD-5 serving: the state sync light-block range answers ═══════════════
  *

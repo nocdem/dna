@@ -345,6 +345,19 @@ void nodus_witness_state_proof_handle_class(nodus_witness_t *w,
                                             uint32_t txn_id, int64_t now_ns,
                                             unsigned keep_idle, bool stranger);
 
+/** The form the handler uses: `charge` is what the admission handed back
+ *  (nodus_witness_admit_request_ex): the class and, when the request was served
+ *  within its address's share, the address to charge. They travel in the
+ *  completion tag, so the address is not asked for a second time. NULL = a
+ *  member's request, nothing is charged. */
+struct nodus_adm_charge_s;
+void nodus_witness_state_proof_handle_charge(nodus_witness_t *w,
+                                             struct nodus_tcp_conn *conn,
+                                             const uint8_t *payload, size_t len,
+                                             uint32_t txn_id, int64_t now_ns,
+                                             unsigned keep_idle,
+                                             const struct nodus_adm_charge_s *charge);
+
 /** Who asked: the transport, the slot, the session generation and the serial
  *  the witness IPC listener stamps into conn->user_data at accept (the IPC
  *  transport never runs in session mode, so its generation stays 0). */

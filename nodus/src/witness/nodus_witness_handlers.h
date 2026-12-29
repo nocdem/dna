@@ -238,17 +238,27 @@ void nodus_witness_lb_keep_after_save(nodus_witness_t *w);
  *  body; tests call it). Keeps height `bs_height - 1` of `store` when it is
  *  at least 1: builds it ONCE with the build's own code, drops the entries
  *  outside the newest NODUS_LB_KEPT_MAX finished heights, and drops ALL of
- *  them when the store's database handle changed, when the entry below the
- *  new one is not the block this one names as its predecessor (the chain
- *  changed under the node), or when `catching_up`. @return 0 kept or nothing
- *  to keep, -1 the height could not be built (the slot is left empty). */
+ *  them
+ *   - when `catching_up`;
+ *   - when the store's database handle changed - checked FIRST, also for a
+ *     store below height 2 that keeps nothing;
+ *   - when the block below the new one is not kept (a failed build, a restart,
+ *     a first block): the store holds one unbroken run of blocks ending at the
+ *     new height, so the kept ones must be an unbroken run ending at it too,
+ *     and a chain that changed under the node cannot leave old blocks behind;
+ *   - when the kept block below is not the one the new block names as its
+ *     predecessor (the chain changed).
+ *  @return 0 kept or nothing to keep, -1 the height could not be built (the
+ *  slot is left empty). */
 int nodus_witness_lb_keep(nodus_witness_t *w, nodus_cmt_store_t *store,
                           bool catching_up);
 
 /** The kept answer for the request `payload`, or NULL when the request is
  *  not for a kept height (malformed, h = 0, the newest height, a height below
- *  the store's base, or one that is not kept): the caller then takes the
- *  present way, which answers every one of those exactly as before. Reads
+ *  the store's base, one that is not kept, or a request longer than
+ *  LBK_PEEK_MAX_LEN (1024) bytes, which is not even decoded here): the caller
+ *  then takes the present way WITH THE PRESENT LIMITS (admission by class and
+ *  the 4 builds first), which answers every one of those exactly as before. Reads
  *  nothing from the store but its in-memory height and base. `*frame_len` is
  *  the exact size of the frame nodus_witness_lb_kept_frame makes for
  *  `txn_id`. */
@@ -479,8 +489,24 @@ typedef struct {
     uint32_t proof_burst;
     int64_t  rows_interval_ns;    /* 0 = no row-request share                 */
     uint32_t rows_burst;
+    int64_t  lb_interval_ns;      /* 0 = no share of BUILT light blocks (a
+                                   * kept block takes no such token)          */
+    uint32_t lb_burst;
     uint32_t table;               /* addresses held at once, 0 = share off    */
 } nodus_adm_share_t;
+
+/* What the admission hands back for the charge of the answer that follows
+ * (wallet node list plan 7.3 N-b, N-e): `stranger` - the answer's bytes go to
+ * the strangers' bucket; `addr_set` - and to the bucket of `addr`, because the
+ * request was served WITHIN the address's share. A request served above the
+ * share (spare capacity: nobody else was asking), from an address that is not
+ * known or found no slot, has addr_set false: bytes served from spare
+ * capacity do not use up what the address is guaranteed. A member: neither. */
+typedef struct nodus_adm_charge_s {
+    bool             stranger;
+    bool             addr_set;
+    nodus_adm_addr_t addr;
+} nodus_adm_charge_t;
 
 typedef struct {
     nodus_adm_kind_limits_t kind[NODUS_ADM_KINDS];
@@ -646,9 +672,21 @@ typedef struct {
 #ifndef NODUS_ADM_ADDR_ROWS_BURST
 #define NODUS_ADM_ADDR_ROWS_BURST         4
 #endif
+/* BUILT light blocks (the tip, a height below the newest 32) have a share of
+ * their own: one tenth of the strangers' 1 a second (0.1 a second, burst 4).
+ * Without it one address takes all of the strangers' built blocks (measured:
+ * 3.0 a second, 1 of their own and 2 borrowed from the members). A kept block
+ * takes no such token: it costs no build and is limited by bytes. */
+#ifndef NODUS_ADM_ADDR_LB_MILLI
+#define NODUS_ADM_ADDR_LB_MILLI \
+    (NODUS_ADM_LB_STRANGER_MILLI / NODUS_ADM_ADDR_SHARE_DIV)      /* 100 */
+#endif
+#ifndef NODUS_ADM_ADDR_LB_BURST
+#define NODUS_ADM_ADDR_LB_BURST           4
+#endif
 /* The table of addresses is a fixed array: memory is bounded by this
- * constant (4096 slots of 40 bytes = 160 KB), never by what clients send.
- * A slot whose three buckets are full again is free to reuse, so only an
+ * constant (4096 slots of 48 bytes = 192 KB), never by what clients send.
+ * A slot whose four buckets are full again is free to reuse, so only an
  * address that was active in the last seconds holds one (a full byte bucket
  * takes burst / rate = 5 s, a proof bucket 4 / 0.35 = 11.4 s). When more
  * addresses than that are active at once, the newcomer finds no slot and is
@@ -729,17 +767,33 @@ size_t nodus_fair_adm_addr_active(const nodus_fair_adm_t *a, int64_t now_ns);
  *      request is served ONLY while the strangers' bucket of this kind and
  *      the strangers' byte bucket are both full (the node is idle for them) -
  *      else REFUSED_SHARE;
- *   3. the strangers' own bucket of the kind, then the one token they may
- *      borrow from the members' full bucket, exactly as nodus_fair_adm_admit
- *      (REFUSED_RATE).
- *  The address's token is taken only when the request was admitted. With the
- *  byte limit off (limits.stranger_bytes_per_sec 0) step 1 is skipped, with the
- *  share off (limits.addr.table 0) step 2 is. */
+ *   3. the strangers' own bucket of the kind, then - ONLY for a request
+ *      served within its address's share - the one token they may borrow from
+ *      the members' full bucket, exactly as nodus_fair_adm_admit
+ *      (REFUSED_RATE). A request served above the share (or from an address
+ *      that is not known or has no slot) takes a token of the strangers' own
+ *      bucket, which is full by step 2, and never one borrowed from the
+ *      members: the members' spare token is for addresses within their share.
+ *  The address's token is taken only when the request was admitted. Built
+ *  light blocks have a bucket of the address like proofs and rows
+ *  (limits.addr.lb_*); a KEPT block takes none. With the byte limit off
+ *  (limits.stranger_bytes_per_sec 0) step 1 is skipped, with the share off
+ *  (limits.addr.table 0) step 2 is and everything stays as before the share
+ *  existed (own, then borrow). */
 nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
                                              nodus_adm_kind_t kind,
                                              const uint8_t *fp,
                                              const nodus_adm_addr_t *addr,
                                              int64_t now_ns);
+
+/** The same, handing back what the charge of the answer is to go to
+ *  (nodus_adm_charge_t); `charge` may be NULL. */
+nodus_adm_result_t nodus_fair_adm_admit_from_ex(nodus_fair_adm_t *a,
+                                                nodus_adm_kind_t kind,
+                                                const uint8_t *fp,
+                                                const nodus_adm_addr_t *addr,
+                                                int64_t now_ns,
+                                                nodus_adm_charge_t *charge);
 
 /** Admission of a KEPT light block, whose size is known before it is sent:
  *  `bytes` is the whole frame. A member is admitted as by
@@ -748,15 +802,22 @@ nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
  *  block token of its own (the kept answer needs no build); only the bytes
  *  count: the strangers' bucket must hold `bytes` (REFUSED_BYTES), its
  *  address's byte bucket must hold them or the strangers' byte bucket must be
- *  full (REFUSED_SHARE), and both are charged at once. */
+ *  full (REFUSED_SHARE). It is charged BEFORE the send, at once, because it
+ *  has to fit first: to the strangers' bytes, and to the address's only when
+ *  it was served within the address's share. (The other kinds are charged
+ *  after the send, for the bytes that were sent.) */
 nodus_adm_result_t nodus_fair_adm_admit_kept(nodus_fair_adm_t *a,
                                              const uint8_t *fp,
                                              const nodus_adm_addr_t *addr,
                                              uint64_t bytes, int64_t now_ns);
 
-/** Charge `bytes` of an answer to a stranger after it was built (a built
- *  light block, a proof, rows): to the strangers' byte bucket and, when
- *  `addr` has a slot, to the address's. The bucket may go into debt: the
+/** Charge `bytes` of an answer to a stranger after it was built and SENT (a
+ *  built light block, a proof, rows): to the strangers' byte bucket and, when
+ *  `addr` is given (the admission handed it back: the request was served
+ *  within the address's share), to the address's. ONE RULE FOR ALL FOUR KINDS:
+ *  bytes served above the share (spare capacity) are charged to the
+ *  strangers' bytes only, bytes within the share to both - spare capacity must
+ *  not use up what an address is guaranteed. The bucket may go into debt: the
  *  admission above lets a request in while the bucket holds anything, so
  *  the strangers get at most the limit plus ONE answer for each request that
  *  is in work (a built block: 1; proofs: the readers; rows: the read
@@ -814,6 +875,15 @@ bool nodus_witness_admit_request(nodus_witness_t *w,
                                  struct nodus_tcp_conn *conn,
                                  nodus_adm_kind_t kind, uint32_t txn_id,
                                  bool *member_out);
+
+/** The same, handing back what the answer's charge goes to
+ *  (nodus_fair_adm_admit_from_ex); `charge` may be NULL. The caller carries it
+ *  to where the answer is sent and charges only what was sent. */
+bool nodus_witness_admit_request_ex(nodus_witness_t *w,
+                                    struct nodus_tcp_conn *conn,
+                                    nodus_adm_kind_t kind, uint32_t txn_id,
+                                    bool *member_out,
+                                    nodus_adm_charge_t *charge);
 
 /** The same for a KEPT light block of `bytes` frame bytes
  *  (nodus_fair_adm_admit_kept). */
