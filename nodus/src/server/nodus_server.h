@@ -659,7 +659,12 @@ _Static_assert(NODUS_PREAUTH_PAYLOAD_MAX <= 16384,
  * and an explorer catch-up stay below it. Node-local: core's clock,
  * never the witness's consensus paths. */
 #define NODUS_CHAIN_RATE_WINDOW_MS  10000u
+/* The #ifndef is the load test's override (bench_rpc_flood.sh, mode wallet):
+ * with a larger budget the witness's own limits are loaded, not this one.
+ * Production builds never define it. */
+#ifndef NODUS_CHAIN_RATE_BUDGET
 #define NODUS_CHAIN_RATE_BUDGET     300u
+#endif
 /* One unit of a dnac_spend = the bytes of one ML-DSA-87 signature. */
 #define NODUS_CHAIN_RATE_UNIT_BYTES 4627u
 _Static_assert(NODUS_CHAIN_RATE_UNIT_BYTES == NODUS_SIG_BYTES,

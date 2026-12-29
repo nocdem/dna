@@ -14,7 +14,7 @@
  *
  * It is NOT a scenario and is never added to genesis_protocol_v2.sh.
  *
- * FOUR MODES (the kind of ordinary request to repeat):
+ * FIVE MODES (the kind of ordinary request to repeat):
  *   spend-invalid  one well-formed CORE SPEND envelope per session that
  *                  the node REFUSES at CheckTx after doing its full work:
  *                  a fabricated input nullifier (random 64 bytes — not a
@@ -74,6 +74,21 @@
  *   balance        repeated dnac_balance(owner) — the public transparent
  *                  balance query (decision 2026-09-28-scan-v3-query.md
  *                  item 3a, APPROVED 2026-10-13).
+ *   wallet         what a wallet that checks the chain by itself asks (plan
+ *                  docs/plans/approved/2026-12-29-wallet-node-list.md 7.3),
+ *                  in a fixed cycle of eight: the newest light block (h = 0,
+ *                  built on request), five finished ones among the newest 25
+ *                  (kept ready by the node), one state proof (leg 1, a fresh
+ *                  random key, so an absence proof), one page of storage rows
+ *                  (table 4). `--asks-per-second A` paces the whole tool to A
+ *                  asks a second (0 = without pause). A RATE_LIMITED answer is
+ *                  the node's limit at work and is counted as "refused", not
+ *                  as an error; sent / answered are also given for each kind.
+ *                  The sessions share one address and every session has the
+ *                  budget of nodus_server.h (NODUS_CHAIN_RATE_BUDGET), which
+ *                  the core refuses by itself: to bring A asks a second to the
+ *                  WITNESS, the victim's core must be built with a larger
+ *                  budget (bench_rpc_flood.sh header).
  *
  * IDENTITIES ARE EPHEMERAL, generated in memory (nodus_identity_generate)
  * — never read from or written to any identity file. The server allows
@@ -152,7 +167,11 @@ static int flood_rand(void *ctx, uint8_t *buf, size_t len) {
 
 /* ── parameters ──────────────────────────────────────────────────────── */
 enum rpc_mode { MODE_SPEND_INVALID, MODE_V3_BLOCK, MODE_BALANCE,
-                MODE_SPEND_BADAUTH };
+                MODE_SPEND_BADAUTH, MODE_WALLET };
+
+/* wallet mode: the kinds of its cycle */
+enum { WK_TIP, WK_KEPT, WK_PROOF, WK_ROWS, WK_KINDS };
+static const char *const g_wk_name[WK_KINDS] = { "tip", "kept", "proof", "rows" };
 
 /* The two dnac_spend flood modes share every step but the input. */
 static int is_spend_mode(enum rpc_mode m) {
@@ -183,6 +202,9 @@ struct counters {
     uint64_t errors;      /* transport / protocol / rate-limit / other       */
     uint64_t timeouts;    /* no answer within the SDK's per-request wait      */
     uint64_t send_fail;   /* pipeline mode: nodus_tcp_send != 0              */
+    uint64_t bytes;                  /* wallet: answer bytes received         */
+    uint64_t kind_sent[WK_KINDS];    /* wallet: by kind                       */
+    uint64_t kind_ok[WK_KINDS];
 };
 
 struct worker {
@@ -198,6 +220,11 @@ struct worker {
     /* v3-block / balance */
     uint64_t           height;
     const char        *owner_hex;
+    /* wallet */
+    uint64_t           index;          /* of this worker, 0..NW-1            */
+    uint64_t           nworkers;
+    uint64_t           asks_per_s;     /* of the whole tool, 0 = no pause     */
+    uint64_t           n;              /* asks made                           */
     /* pipeline (non-waiting) mode */
     int                is_pipeline;
     uint64_t           pipeline;       /* N: send burst size per session     */
@@ -206,6 +233,10 @@ struct worker {
 };
 
 static _Atomic bool g_running = true;
+/* wallet mode: the newest height any answer named, and the start of the load
+ * (CLOCK_MONOTONIC, ns), which the pacing counts from */
+static _Atomic uint64_t g_wallet_tip;
+static int64_t          g_wallet_t0;
 /* Set by SIGTERM / SIGINT so the bench script can stop the load at the
  * window boundary; the tool then aggregates and writes its stats and
  * exits 0 (a clean early stop, not a lost run). */
@@ -430,6 +461,91 @@ static void do_balance_once(struct worker *w) {
     else w->c.errors++;
 }
 
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* Ask number k of worker i of NW is due (i + k * NW) / A seconds after the
+ * start: the workers together make A asks a second, evenly. A worker that is
+ * late (the node answers slowly) goes on at once. Naps are at most 100 ms, so
+ * the end of the run is seen. */
+static void wallet_pace(const struct worker *w) {
+    if (w->asks_per_s == 0) return;
+    const double due = (double)(w->index + w->n * w->nworkers) / (double)w->asks_per_s;
+    const int64_t at = g_wallet_t0 + (int64_t)(due * 1e9);
+    int64_t left;
+    while (atomic_load(&g_running) && (left = at - mono_ns()) > 0) {
+        struct timespec nap = { .tv_sec = 0,
+                                .tv_nsec = left < 100000000LL ? (long)left : 100000000L };
+        nanosleep(&nap, NULL);
+    }
+}
+
+static void do_wallet_once(struct worker *w) {
+    static const uint8_t cycle[8] = { WK_TIP, WK_KEPT, WK_KEPT, WK_KEPT,
+                                      WK_PROOF, WK_KEPT, WK_KEPT, WK_ROWS };
+    wallet_pace(w);
+    if (!atomic_load(&g_running)) return;
+    const uint64_t k = w->n++;
+    const int kind = cycle[(k + w->index) % 8];
+    const uint64_t tip = atomic_load(&g_wallet_tip);
+    int rc = -1, serr = 0;
+    uint64_t got = 0;
+
+    if (kind == WK_TIP || kind == WK_KEPT) {
+        uint64_t h = 0, ho = 0;
+        uint8_t *lb = NULL;
+        size_t   ll = 0;
+        if (kind == WK_KEPT) {                /* tip - 1 .. tip - 25, at least 1 */
+            const uint64_t back = 1 + (k * 7 + w->index) % 25;
+            h = tip > back ? tip - back : 1;
+        }
+        rc = nodus_client_dnac_light_block(w->client, h, &ho, &lb, &ll, &serr);
+        if (rc == 0) {
+            got = ll;
+            uint64_t seen = tip;
+            while (ho > seen && !atomic_compare_exchange_weak(&g_wallet_tip, &seen, ho)) { }
+        }
+        free(lb);
+    } else if (kind == WK_PROOF) {
+        nodus_dnac_state_proof_t p;
+        uint8_t        key[64], *raw = NULL;
+        const uint8_t *keys[1] = { key };
+        const size_t   lens[1] = { sizeof(key) };
+        memset(&p, 0, sizeof(p));
+        if (nodus_random(key, sizeof(key)) == 0)
+            rc = nodus_client_dnac_state_proof(w->client, 1, keys, lens, 1, &p, &raw, &serr);
+        if (rc == 0) {
+            for (size_t i = 0; i < p.n_nodes; i++) got += p.node_lens[i];
+            nodus_dnac_state_proof_free(&p);
+        }
+        free(raw);
+    } else {
+        nodus_dnac_storage_rows_t r;
+        uint8_t *raw = NULL;
+        memset(&r, 0, sizeof(r));
+        rc = nodus_client_dnac_storage_rows(w->client, NODUS_DNAC_STORAGE_ROWS_T_CONFIG,
+                                            NULL, 0, NULL, 0, 0, 0, &r, &raw, &serr);
+        if (rc == 0) got = r.rows_len;
+        free(raw);
+    }
+    w->c.sent++;
+    w->c.kind_sent[kind]++;
+    if (rc == 0) {
+        w->c.answered++;
+        w->c.kind_ok[kind]++;
+        w->c.bytes += got;
+    } else if (serr == NODUS_ERR_RATE_LIMITED) {
+        w->c.refused++;
+    } else if (rc == NODUS_ERR_TIMEOUT) {
+        w->c.timeouts++;
+    } else {
+        w->c.errors++;
+    }
+}
+
 static void *worker_main(void *arg) {
     struct worker *w = (struct worker *)arg;
     while (atomic_load(&g_running)) {
@@ -438,6 +554,7 @@ static void *worker_main(void *arg) {
         case MODE_SPEND_BADAUTH: do_spend_once(w);   break;
         case MODE_V3_BLOCK:      do_v3_block_once(w); break;
         case MODE_BALANCE:       do_balance_once(w);  break;
+        case MODE_WALLET:        do_wallet_once(w);   break;
         }
     }
     return NULL;
@@ -516,12 +633,14 @@ static void *pipeline_sender_main(void *arg) {
 static void usage(void) {
     fprintf(stderr,
       "Usage: stagef_rpc_flood --host 127.0.0.1 --port <client port>\n"
-      "                        --mode {spend-invalid|spend-badauth|v3-block|balance}\n"
+      "                        --mode {spend-invalid|spend-badauth|v3-block|balance|wallet}\n"
       "                        [--sessions S (1..19, default 19)]\n"
       "                        [--threads T (1..64 per session, default 32)]\n"
       "                        [--seconds D (default 20)]\n"
       "                        [--height H (v3-block; default the tip)]\n"
       "                        [--owner HEX128 (balance; required)]\n"
+      "                        [--asks-per-second A (wallet; all sessions together,\n"
+      "                           default 0 = without pause)]\n"
       "                        [--coin HEX128 (spend-badauth; required: the 64-byte\n"
       "                           nullifier of a coin that EXISTS in committed state)]\n"
       "                        [--pipeline N (1..4096; non-waiting mode,\n"
@@ -572,7 +691,7 @@ int main(int argc, char **argv) {
     uint8_t     pin_chain[32];
     uint8_t coin_nul[64] = { 0 };   /* set only by spend-badauth's --coin */
     uint64_t port = 0, sessions = 19, threads = 32, seconds = 20, height = 0;
-    uint64_t pipeline = 0, rate = 2000;
+    uint64_t pipeline = 0, rate = 2000, asks = 0;
     int have_height = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -590,6 +709,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--chain-id") && i + 1 < argc) chain_hex = argv[++i];
         else if (!strcmp(a, "--pipeline") && i + 1 < argc) { if (parse_u64(argv[++i], &pipeline)) { usage(); return 1; } }
         else if (!strcmp(a, "--rate")     && i + 1 < argc) { if (parse_u64(argv[++i], &rate))     { usage(); return 1; } }
+        else if (!strcmp(a, "--asks-per-second") && i + 1 < argc) { if (parse_u64(argv[++i], &asks)) { usage(); return 1; } }
         else if (!strcmp(a, "--stats-file") && i + 1 < argc) stats_path = argv[++i];
         else { fprintf(stderr, "unknown or incomplete argument: %s\n", a); usage(); return 1; }
     }
@@ -599,12 +719,14 @@ int main(int argc, char **argv) {
     else if (mode_s && !strcmp(mode_s, "spend-badauth")) mode = MODE_SPEND_BADAUTH;
     else if (mode_s && !strcmp(mode_s, "v3-block"))      mode = MODE_V3_BLOCK;
     else if (mode_s && !strcmp(mode_s, "balance"))       mode = MODE_BALANCE;
-    else { fprintf(stderr, "--mode must be spend-invalid | spend-badauth | v3-block | balance\n"); usage(); return 1; }
+    else if (mode_s && !strcmp(mode_s, "wallet"))        mode = MODE_WALLET;
+    else { fprintf(stderr, "--mode must be spend-invalid | spend-badauth | v3-block | balance | wallet\n"); usage(); return 1; }
 
     if (port == 0 || port > 65535) { fprintf(stderr, "--port must be 1..65535\n"); return 1; }
     if (sessions < 1 || sessions > 19) { fprintf(stderr, "--sessions must be 1..19 (20 connections per IP cap, nodus_tcp.c:1069)\n"); return 1; }
     if (threads < 1 || threads > NODUS_MAX_PENDING) { fprintf(stderr, "--threads must be 1..%d (NODUS_MAX_PENDING per client)\n", (int)NODUS_MAX_PENDING); return 1; }
     if (seconds < 1) { fprintf(stderr, "--seconds must be >= 1\n"); return 1; }
+    if (asks != 0 && mode != MODE_WALLET) { fprintf(stderr, "--asks-per-second is wallet only\n"); return 1; }
     if (mode == MODE_BALANCE && (!owner_hex || strlen(owner_hex) != 128)) {
         fprintf(stderr, "balance mode needs --owner <128 lowercase hex>\n");
         return 1;
@@ -786,6 +908,15 @@ int main(int argc, char **argv) {
             height = tip;
         }
         printf("[info] v3-block mode: height %" PRIu64 ", budget %u bytes\n", height, (unsigned)RPC_V3_BUDGET);
+    } else if (mode == MODE_WALLET) {
+        bool has_tip = false; uint64_t tip = 0;
+        if (nodus_client_dnac_supply_tip(&clients[0], &has_tip, &tip) != 0 || !has_tip || tip == 0) {
+            fprintf(stderr, "wallet: could not read the tip\n");
+            goto cleanup;
+        }
+        atomic_store(&g_wallet_tip, tip);
+        printf("[info] wallet mode: from height %" PRIu64 ", %" PRIu64 " asks a second (0 = without pause)\n",
+               tip, asks);
     } else { /* balance */
         printf("[info] balance mode: owner %.16s...\n", owner_hex);
     }
@@ -819,6 +950,9 @@ int main(int argc, char **argv) {
                 w->mode   = mode;
                 w->height = height;
                 w->owner_hex = owner_hex;
+                w->index      = s * T + t;
+                w->nworkers   = NW;
+                w->asks_per_s = asks;
                 if (is_spend_mode(mode)) {
                     w->env     = builts[s].env;
                     w->env_len = builts[s].env_len;
@@ -852,6 +986,7 @@ int main(int argc, char **argv) {
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    g_wallet_t0 = mono_ns();
     atomic_store(&g_running, true);
     uint64_t launched = 0;
     for (uint64_t i = 0; i < NW; i++) {
@@ -896,6 +1031,11 @@ int main(int argc, char **argv) {
         tot.errors    += workers[i].c.errors;
         tot.timeouts  += workers[i].c.timeouts;
         tot.send_fail += workers[i].c.send_fail;
+        tot.bytes     += workers[i].c.bytes;
+        for (int k = 0; k < WK_KINDS; k++) {
+            tot.kind_sent[k] += workers[i].c.kind_sent[k];
+            tot.kind_ok[k]   += workers[i].c.kind_ok[k];
+        }
     }
     free(workers);
 
@@ -918,6 +1058,19 @@ int main(int argc, char **argv) {
         tot.sent, tot.answered, tot.refused, tot.accepted, tot.errors,
         tot.timeouts, tot.send_fail, sent_ps, ans_ps, (int)g_sig_stop);
     if (n < 0) n = 0;
+    if (mode == MODE_WALLET && (size_t)n < sizeof(out)) {
+        size_t at = (size_t)n;
+        int m = snprintf(out + at, sizeof(out) - at,
+                         "asks_per_second=%" PRIu64 "\n""answer_bytes=%" PRIu64 "\n"
+                         "answer_bytes_per_s=%.0f\n""newest_height=%" PRIu64 "\n",
+                         asks, tot.bytes, (double)tot.bytes / elapsed,
+                         (uint64_t)atomic_load(&g_wallet_tip));
+        for (int k = 0; k < WK_KINDS && m > 0 && at + (size_t)m < sizeof(out); k++) {
+            at += (size_t)m;
+            m = snprintf(out + at, sizeof(out) - at, "%s_sent=%" PRIu64 "\n%s_answered=%" PRIu64 "\n",
+                         g_wk_name[k], tot.kind_sent[k], g_wk_name[k], tot.kind_ok[k]);
+        }
+    }
     fputs(out, stdout);
     if (stats_path) {
         FILE *f = fopen(stats_path, "w");

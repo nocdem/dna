@@ -51,7 +51,7 @@
 #                            the chain from those; this bench refuses at
 #                            once otherwise.
 #     STAGEF_FLOOD_MODE      spend-invalid (default) | spend-badauth | v3-block
-#                            | balance. spend-invalid is the UNADAPTED
+#                            | balance | wallet. spend-invalid is the UNADAPTED
 #                            flood (a fabricated input); spend-badauth the
 #                            ADAPTED one (HF-11 plan §7.4 "flood bench
 #                            before/after with the unadapted AND adapted
@@ -71,6 +71,14 @@
 #                            per mode, on a build WITH and a build WITHOUT
 #                            the pre-check, and compare the victim CPU /
 #                            tip lag columns; this script asserts nothing.
+#                            wallet: the asks of a wallet that checks the
+#                            chain by itself (light blocks, a state proof,
+#                            storage rows; stagef_rpc_flood header). It needs
+#                            a chain at rule-set generation 6 or higher for
+#                            the proofs and 8 for the rows: bring the cluster
+#                            up with STAGEF_BIRTH_GENERATION=8.
+#     STAGEF_FLOOD_ASKS      wallet mode: asks a second of the whole tool
+#                            (default 1000; 0 = without pause).
 #     STAGEF_FLOOD_SESSIONS  S, 1..19 (default 19 — 20 connections per IP
 #                            is the server cap, NODUS_MAX_CONNS_PER_IP
 #                            in nodus_tcp.h:29).
@@ -146,7 +154,18 @@
 #     The tool submits one fabricated-input envelope first and refuses to
 #     run unless the node answered with a CheckTx refusal ("CheckTx code
 #     N"); if that proof fails the tool exits non-zero and this bench fails
-#     the phase. v3-block / balance do read work regardless.
+#     the phase. v3-block / balance / wallet do read work regardless.
+#   - **wallet mode: the core's own limit comes first.** Every session has
+#     300 units in 10 s and a light block costs 10
+#     (NODUS_CHAIN_RATE_BUDGET, NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS,
+#     nodus_server.h), so with a default build 19 sessions bring only a few
+#     dozen of the 1000 asks a second to the witness; the rest is refused
+#     by the core and proves the core's limit, not the witness's. To load
+#     the WITNESS, bring the cluster up on a build with
+#     -DNODUS_CHAIN_RATE_BUDGET=1000000u and say so with the result. All
+#     sessions come from 127.0.0.1, ONE address: the share of one address
+#     (NODUS_ADM_ADDR_*) refuses most of them; many addresses are measured by
+#     bench_storage_limits (wallets).
 #   - **Pipeline mode does not count answers.** With STAGEF_FLOOD_PIPELINE
 #     the tool fires dnac_spend frames and never reads the reply (no pending
 #     slot), so it reports frames SENT and send failures only — never how
@@ -175,6 +194,7 @@ MODE="${STAGEF_FLOOD_MODE:-spend-invalid}"
 SESSIONS="${STAGEF_FLOOD_SESSIONS:-19}"
 THREADS="${STAGEF_FLOOD_THREADS:-32}"
 HEIGHTS="${STAGEF_FLOOD_HEIGHTS:-30}"
+ASKS="${STAGEF_FLOOD_ASKS:-1000}"       # wallet mode: asks/s of the whole tool
 PIPELINE="${STAGEF_FLOOD_PIPELINE:-}"   # empty = off; N = non-waiting burst size
 RATE="${STAGEF_FLOOD_RATE:-2000}"       # pipeline frames/s per session
 BIN="${STAGEF_FLOOD_BIN:-$STAGEF_REPO_ROOT/nodus/build/stagef_rpc_flood}"
@@ -196,7 +216,8 @@ case "$HEIGHTS"  in ''|*[!0-9]*) die "STAGEF_FLOOD_HEIGHTS must be an integer (g
 [ "$SESSIONS" -ge 1 ] && [ "$SESSIONS" -le 19 ] || die "STAGEF_FLOOD_SESSIONS must be 1..19"
 [ "$THREADS"  -ge 1 ] && [ "$THREADS"  -le 64 ] || die "STAGEF_FLOOD_THREADS must be 1..64"
 [ "$HEIGHTS"  -ge 2 ] || die "STAGEF_FLOOD_HEIGHTS must be >= 2 (a window needs an interval)"
-case "$MODE" in spend-invalid|spend-badauth|v3-block|balance) ;; *) die "STAGEF_FLOOD_MODE must be spend-invalid | spend-badauth | v3-block | balance" ;; esac
+case "$ASKS"     in ''|*[!0-9]*) die "STAGEF_FLOOD_ASKS must be an integer (got '$ASKS')" ;; esac
+case "$MODE" in spend-invalid|spend-badauth|v3-block|balance|wallet) ;; *) die "STAGEF_FLOOD_MODE must be spend-invalid | spend-badauth | v3-block | balance | wallet" ;; esac
 if [ -n "$PIPELINE" ]; then
     case "$PIPELINE" in ''|*[!0-9]*) die "STAGEF_FLOOD_PIPELINE must be an integer 1..4096 (got '$PIPELINE')" ;; esac
     [ "$PIPELINE" -ge 1 ] && [ "$PIPELINE" -le 4096 ] || die "STAGEF_FLOOD_PIPELINE must be 1..4096"
@@ -367,6 +388,8 @@ run_phase() {
             extra=(--owner "$funder_fp")
         elif [ "$MODE" = spend-badauth ]; then
             extra=(--coin "$FLOOD_COIN")
+        elif [ "$MODE" = wallet ]; then
+            extra=(--asks-per-second "$ASKS")
         fi
         # non-waiting pipeline mode (spend-invalid only): fire frames at
         # RATE/s per session in bursts of PIPELINE; answers are not counted
