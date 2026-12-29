@@ -6,18 +6,20 @@ import { createChainHistory } from './chain-history.js';
 import { createSharedVaults } from './shared-vaults.js';
 import { nodusSendModuleFactory } from '../../../src/nodus/send-module.js';
 import { createNodeList, deleteNodeStore, sendingWaits, NODE_TEXTS } from '../../../src/nodus/node-book.js';
+import { createCoinBook, createPaymentProofs, fromSavedCoins, markProvenIncoming } from '../../../src/nodus/coin-proofs.js';
+import { NODUS_BUILT_IN } from '../../../src/nodus/send-module.js';
 import { deriveNodusAddress } from '../../../src/nodus/derive.js';
 import * as adapter from '../../../src/adapters/nodus.js';
 import { readCpunk } from '../../../src/adapters/cpunk.js';
 import { readIxiosBalance } from '../../../src/pq/ixios/balance.js';
 import { ixiosNetwork } from '../../../src/pq/ixios/network.js';
 import { prepareTransfer } from '../../../src/wallet.js';
-import { NODUS_ASSET, nodusTokens } from '../../../src/nodus/network.js';
+import { NODUS_ASSET, NODUS_TOKEN_ID, nodusTokens } from '../../../src/nodus/network.js';
 import { NODUS_HISTORY_LIMIT, nodusHistoryRow, nodusHistoryStatus } from '../../../src/nodus/history.js';
 import { keepBusyEnvelope, canResubmit, dropSettledEnvelope, resubmitKept, NODUS_UNCERTAIN_NOTE, NODUS_SUBMITTED_NOTE } from '../../../src/nodus/resubmit.js';
 import { recordActivity, watchActivity, terminal, evmActivityText, publicActivityRow } from '../../../src/activity.js';
 import { sentRowsToShow, activityKeyFor, parseActivity, serializeActivity, serializeWithoutQuarantined, requireSavedForEvm,
-  historyKeyFor, parseHistory, serializeHistory, balancesKeyFor, parseBalances, serializeBalances,
+  historyKeyFor, parseHistory, serializeHistory, NODUS_COINS_KEY, balancesKeyFor, parseBalances, serializeBalances,
   addressBookKeyFor, parseAddressBook, serializeAddressBook, identityKeyFor, parseIdentity, serializeIdentity, reuseQuarantineLocks } from '../../../src/activity-storage.js';
 import { checkAddressBook } from '../../../src/address-book.js';
 import { ACTIVITY_KEY, VAULT_KEY, HISTORY_KEY, BALANCES_KEY, ADDRESS_BOOK_KEY, IDENTITY_KEY } from '../../../src/vault.js';
@@ -31,7 +33,7 @@ import { SWAP_PAYMENT_APPROVAL } from '../constants/swap.js';
 
 // Approved plan §3.5 holder 3 / §5.4–5.5: the web-wallet client and its one
 // module queue live in the background. No secret or signed envelope enters UI state.
-export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged, createList = createNodeList }) {
+export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged, createList = createNodeList, proofClock }) {
   let session, nextReview = 0, writes = Promise.resolve();
   const log = createSessionLog();
   const closedClients = new WeakSet();
@@ -51,6 +53,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     // the light client, its Web Lock and its store go with the wallet
     endingNodeList = previous.nodeList?.stop() ?? endingNodeList; previous.nodeList = undefined;
     stopQuarantineTimer(previous);
+    clearInterval(previous.resendTimer); previous.resendTimer = undefined; previous.proofs = undefined; previous.coinBook?.clear();
     // Let the client reject its queue as locked before aborting read requests.
     closeConnect(previous.client);
     previous.client?.lock();
@@ -86,19 +89,32 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
   // confirmed it for this exact address. It lives on the session, so a lock drops it. The signature window reads it
   // without waiting for the network; warmOwnName asks in the background so a later window has it.
   // Returns the promise of the save of the kept record (settled when it is written or failed).
+  // Only a PROVEN name becomes the confirmed name and is kept as proven: a name only an entry node reports (`reportedByOne`) is
+  // neither confirmed nor kept (plan section 1, rule 1). The proof of a kept name is recorded beside `name` as the entry
+  // `peers[own address] = name` of the identity record (src/activity-storage.js: the names of addresses, each one proven); a record
+  // without it reads as not proven. A chain name is permanent (decision 2026-10-02-onchain-names.md item 4), so once proven it is
+  // confirmed at the next unlock at once (consumeNodusSeed), and a later answer of "no name" does not remove it: a node may lie.
+  const provenKeptName = s => {
+    const name = s?.identity?.name, address = s?.addresses?.nodus;
+    return name && address && s.identity.peers?.[address] === name && (!s.identity.addresses?.nodus || s.identity.addresses.nodus === address) ? name : '';
+  };
   function keepOwnName(s, own) {
     if (session !== s) return Promise.resolve();
     let saved = Promise.resolve();
-    if (own?.found && typeof own.name === 'string') {
+    const address = s.addresses.nodus, peers = { ...s.identity?.peers };
+    if (own?.found && typeof own.name === 'string' && own.reportedByOne !== true) {
       const had = s.identity?.name;
-      s.ownName = { address: s.addresses.nodus, name: own.name };
-      saved = noteIdentity(s, { name: own.name });
+      s.ownName = { address, name: own.name };
+      peers[address] = own.name;
+      saved = noteIdentity(s, { name: own.name, peers });
       debugLog('identity', had === own.name ? 'kept-name-confirmed' : had ? 'kept-name-replaced' : 'name-kept');
-    } else if (own?.found === false) {
-      // The lookup answered that this wallet has no name: neither the confirmed nor the kept one stands.
+    } else if (own?.found === false && !provenKeptName(s)) {
+      // The lookup answered that this wallet has no name: neither the confirmed nor the kept one stands (a PROVEN kept name does
+      // not give way to a node's "no name").
       const had = Boolean(s.identity?.name);
       s.ownName = undefined;
-      saved = noteIdentity(s, { name: '' });
+      delete peers[address];
+      saved = noteIdentity(s, { name: '', peers });
       if (had) debugLog('identity', 'kept-name-removed');
     }
     return saved;
@@ -115,6 +131,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     if (session !== s || !s.identityKey) return Promise.resolve();
     const next = { ...s.identity, ...change, addresses: { ...s.identity.addresses, ...keptAddresses(change.addresses) } };
     if (!next.name) delete next.name;
+    if (next.peers && Object.keys(next.peers).length === 0) delete next.peers;
     // The same change again: nothing new to write, but the save of the earlier identical change may still be running,
     // so the caller waits for that one.
     if (JSON.stringify(next) === JSON.stringify(s.identity)) return s.identitySave ?? Promise.resolve();
@@ -134,13 +151,23 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     return name && (!s.identity.addresses?.nodus || s.identity.addresses.nodus === s.addresses?.nodus) ? name : '';
   }
   function confirmedOwnName(s, account) { return s.ownName?.address === account ? s.ownName.name : ''; }
+  // Every read of the own name goes through here: a proof that showed the node's answer to be false is remembered for the session
+  // (accountName gives a site no unproven name after it).
+  function readOwnName(s, onAnswer) {
+    return adapter.ownChainName({ client: s.client, from: s.addresses.nodus, signal: s.abort.signal, onAnswer })
+      .catch(error => { if (error?.disproven) s.ownNameDisproven = true; throw error; });
+  }
   // Starts this session's own-name read once; returns the read in flight (or a settled promise), which never rejects.
   // The confirmed name is set when the answer arrives (keepOwnName), before its record is saved.
+  // `s.ownNameHeard` is the NODE'S answer alone ({ found, name, entry } or null), which comes before the proof: the site's first
+  // account answer waits for it and never for the proof (accountName).
   function warmOwnName(s) {
     if (s.ownName || !s.client?.nameable) return Promise.resolve();
     if (s.ownNameAsked) return s.ownNameAsked;
-    s.ownNameAsked = adapter.ownChainName({ client: s.client, from: s.addresses.nodus, signal: s.abort.signal })
-      .then(own => { void keepOwnName(s, own); }, () => { s.ownNameAsked = undefined; });
+    let heard;
+    s.ownNameHeard = new Promise(resolve => { heard = resolve; });
+    s.ownNameAsked = readOwnName(s, heard)
+      .then(own => { heard(null); void keepOwnName(s, own); }, () => { heard(null); s.ownNameAsked = undefined; });
     return s.ownNameAsked;
   }
   // Re-reads the kept name from the network without making the caller wait; one read at a time, and a failed read
@@ -149,7 +176,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
   function refreshOwnName(s) {
     if (s.ownNameRefreshing || !s.client?.nameable) return;
     s.ownNameRefreshing = true;
-    adapter.ownChainName({ client: s.client, from: s.addresses.nodus, signal: s.abort.signal })
+    readOwnName(s)
       .then(own => { s.ownNameRefreshing = false; void keepOwnName(s, own); }, () => { s.ownNameRefreshing = false; });
   }
   function active() {
@@ -192,6 +219,30 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
         if (state === 'error' || state === 'locked') closeConnect(client);
         if (state === 'ready') {
           wasReady = true; s.retries = 0; makeAccount(s); onClient?.(client);
+          // Payments are ended by proof, never by the connected node's word (plan 9.1); the same client tells the send
+          // builder which height was verified and how many payments wait for their check (adapter prepare).
+          s.proofs = createPaymentProofs({
+            client, get address() { return s.addresses.nodus; }, get nodeList() { return s.nodeList; }, book: s.coinBook,
+            alternates: () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin })),
+            webNodes: () => s.nodeList?.webNodes?.() ?? NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin })),
+            pendingInputs: () => adapter.lockedInputs(s.rows.filter(row => !terminal(row.status))),
+            ownIntents: () => new Set(s.rows.filter(row => row.chain === 'nodus').map(row => row.hash)),
+            markBad: pin => s.nodeList?.markBadNode(pin),
+            // the clock that paces one proof for one payment in 6 blocks (default: the wall clock; a test passes its own)
+            now: proofClock,
+            log: line => log.log('net', line)
+          });
+          client.setVerifier({
+            get proofs() { return s.proofs; },
+            gasPrice: options => s.proofs?.provenGasPrice(options) ?? null,
+            heights: async () => { const out = await s.nodeList?.withLight(light => light.newestVerified()); return out?.ok && out.value > 0 ? BigInt(out.value) : null; },
+            entryNode: () => !s.nodeList || s.nodeList.isEntry(client.serverFingerprint()),
+            isEntry: fp => !s.nodeList || s.nodeList.isEntry(fp),
+            isProven: coin => s.coinBook.matches(coin.nullifier, coin),
+            unresolved: () => s.rows.filter(row => !terminal(row.status)).length + s.quarantined.filter(row => !s.releasedQuarantine.has(row)).length
+          });
+          // The only code that sends a payment again (plan 9.1 step 6); the tracker never does.
+          if (!s.resendTimer) s.resendTimer = setInterval(() => { if (session === s && s.proofs) void s.proofs.resendDue(s.rows.filter(row => row.chain === 'nodus')); }, 30000);
           track(s);
           // The wallet is connected: now the light client may open, check forward and learn the node list; the
           // list is looked at again every 24 hours while the wallet stays unlocked.
@@ -254,7 +305,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     lock();
     if (typeof factory !== 'function') throw new Error('Nodus sending is not available in this wallet build.');
     const s = { abort: new AbortController(), rows: [], quarantined: [], activityBlocked: false, retries: 0, settled: { claim: 0, other: 0 },
-      releasedQuarantine: new Set(), quarantineReadAt: -Infinity, reviews: new Map(), networkActivities: new Map(), assertReady, id, identity: { addresses: {} } };
+      releasedQuarantine: new Set(), coinBook: createCoinBook(), quarantineReadAt: -Infinity, reviews: new Map(), networkActivities: new Map(), assertReady, id, identity: { addresses: {} } };
     session = s;
     // The node list (src/nodus/node-book.js). The extension's wallet is always a saved wallet, so the book and the
     // light store live on the device. The book is read in the background; the first connection takes whatever it
@@ -268,6 +319,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       // from the state this publishes
       onChange: () => { if (sendingWaits(s.nodeList?.status())) closeOpenReviews(s); changed(s); },
       onLocked: ({ recycle }) => { if (recycle && session === s && s.client) s.client.lock(); },
+      onLeave: () => { if (session === s && s.client) s.client.lock(); },
     });
     void s.nodeList.start();
     s.client = newClient(s);
@@ -292,9 +344,15 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       catch { s.identity = { addresses: {} }; }
       current(s);
       if (s.identity.name) debugLog('identity', 'kept-name-loaded');
+      // a name that was PROVEN is the confirmed name at once; a kept name without the proof stays unconfirmed (src/background/nodus.js keepOwnName)
+      const provenName = provenKeptName(s);
+      if (provenName) { s.ownName = { address: s.addresses.nodus, name: provenName }; debugLog('identity', 'kept-proven-name-confirmed'); }
       noteIdentity(s, { addresses: s.addresses });
       try { s.history = await parseHistory(saved[HISTORY_KEY], id, s.historyKey); }
       catch { s.history = {}; }
+      // the proven coins of this wallet (plan 9.3) are read back into the book; the entry is not a network's page
+      if (s.history[NODUS_COINS_KEY]) { try { fromSavedCoins(s.history[NODUS_COINS_KEY].coins, s.coinBook); } catch { s.coinBook.clear(); } }
+      delete s.history[NODUS_COINS_KEY];
       try { s.kept = await parseBalances(saved[BALANCES_KEY], id, s.balancesKey); }
       catch { s.kept = {}; }
       try { s.addressBook = await parseAddressBook(saved[ADDRESS_BOOK_KEY], id, s.addressBookKey); }
@@ -364,7 +422,9 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       if (--s.passLeft <= 0 && s.confirmedUnlisted) { s.confirmedUnlisted = false; void listConfirmed(s); }
       if (s.settledPublish) { s.settledPublish = false; changed(s); }
     }, { check: async (row, options) => {
-      const update = await adapter.checkNodusActivity(row, { ...options, client: s.client });
+      const update = await adapter.checkNodusActivity(row, { ...options, client: s.client, proofs: s.proofs });
+      // a proof round changed what is remembered of the wallet's coins: kept with the history record (plan 9.3)
+      if (update.proofHeight !== undefined && s.coinBook.dirty) void writeHistory(s, () => current(s)).catch(() => { /* kept at the next write */ });
       if (update.status === 'confirmed' && row.status !== 'confirmed') s.confirmedUnlisted = true;
       // src/app.js:660-667: a record of this wallet that reaches a final state (the status it still has here is the one
       // before this check) may have changed what an open screen shows: a claim moves the claim status, any other transaction
@@ -405,14 +465,42 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
   // an Ethereum / Cellframe page (chainActivity) and the NODUS page (getHistory) go through here.
   function saveHistory(s, chain, page, check) {
     check(); s.history[chain] = page;
+    return writeHistory(s, check);
+  }
+  // The history record: the pages and, under a key of their own, the coins the wallet proved (plan 9.3). Also written
+  // after a proof round, when the pages did not change.
+  function writeHistory(s, check) {
     const operation = writes.catch(() => {}).then(async () => {
       check();
       const saved = await storage.get(VAULT_KEY); check();
       if (saved[VAULT_KEY] !== s.vault) throw new Error('Wallet storage changed.');
-      const encrypted = await serializeHistory(s.id, s.history, s.historyKey); check();
+      const whole = s.coinBook.size > 0 && s.addresses.nodus ? { ...s.history, [NODUS_COINS_KEY]: { address: s.addresses.nodus, readAt: Date.now(), coins: s.coinBook.toSaved() } } : s.history;
+      if (s.coinBook.size > 0) s.coinBook.markSaved();
+      const encrypted = await serializeHistory(s.id, whole, s.historyKey); check();
       await storage.set({ [HISTORY_KEY]: encrypted }); check();
     });
     writes = operation; return operation;
+  }
+  // A proof round of the listed coins has ended: what it proved is kept with the history record, and when the proven coins changed
+  // the screens are told (walletStateChanged, state.nodusProofRound), so that "being checked" follows. `before`: how often the coin
+  // book had moved when the round started. A round that changed nothing tells nobody (the screens read again only on a change).
+  function proofsEnded(s, before) {
+    if (session !== s || s.abort.signal.aborted) return;
+    if (s.coinBook.dirty) void writeHistory(s, () => current(s)).catch(() => { /* kept at the next write */ });
+    if (s.coinBook.moves !== before) { s.proofRound = (s.proofRound ?? 0) + 1; changed(s); }
+  }
+  // The coin list, and the key of the node that gave it: known only when the session was at the same node before and after the
+  // question ('' otherwise). A node is marked for a coin it left out only by this key (src/nodus/coin-proofs.js proveCoins).
+  async function listCoins(s) {
+    const before = s.client.serverFingerprint?.() ?? '';
+    const listing = await s.client.list({ signal: s.abort.signal }); current(s);
+    return { listing, lister: before === (s.client.serverFingerprint?.() ?? '') ? before : '' };
+  }
+  // The proof of the listed coins in the background; returns at once.
+  function startCoinProofs(s, { listing, lister }, coins = adapter.parseCoins(listing)) {
+    if (!s.proofs) return;
+    const before = s.coinBook.moves;
+    void s.proofs.proveInBackground(coins, { complete: listing.truncated !== true, height: listing.tip ?? null, lister }).then(() => proofsEnded(s, before), () => { /* no proof: nothing changes */ });
   }
   const keptNodusHistory = s => s.history.nodus?.address === s.addresses.nodus ? s.history.nodus : null;
   function rowsOf(shown) {
@@ -440,7 +528,8 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
   async function releaseExpiredHolds(s, client = s.client) {
     if (![...s.reviews.values()].some(review => review.held)) return;
     let tip;
-    try { tip = adapter.parseTip((await client.list({ signal: s.abort.signal })).tip); } catch { return; }
+    // a VERIFIED height (plan 9.4: no coin is freed on the connected node's word); none verified: the reservations stay
+    try { tip = (await adapter.coinView({ client, from: s.addresses.nodus, nodeList: s.nodeList })).tip; } catch { return; }
     current(s);
     if (tip <= 0n) return;
     for (const [id, review] of s.reviews) if (review.held && tip >= review.held.expiryHeight) s.reviews.delete(id);
@@ -468,7 +557,8 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     s.quarantineReadAt = performance.now();
     s.quarantineReading = (async () => {
       try {
-        const view = await adapter.coinView({ client: s.client, from: s.addresses.nodus });
+        // a VERIFIED height only (plan 9.4): the connected node's tip is never the word that frees a coin
+        const view = await adapter.coinView({ client: s.client, from: s.addresses.nodus, nodeList: s.nodeList });
         if (!quarantineActive(s)) return;
         for (const row of s.quarantined) if (row.address === s.addresses.nodus && adapter.quarantineReleasable(row, view)) s.releasedQuarantine.add(row);
       } catch { /* unreadable: the locks stay */ }
@@ -602,15 +692,21 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       if (!s || s.addresses?.nodus !== address) return '';
       const kept = confirmedOwnName(s, address);
       if (kept || s.client?.state !== 'ready') return kept;
-      await warmOwnName(s);
-      return session === s ? confirmedOwnName(s, address) : '';
+      // Without a confirmed name the first answer waits for the NODE'S answer only (one lookup), never for the proof, which can take
+      // a block or more: a name from an entry node (sameEntryNode) goes to the site, from any other node the answer goes without a
+      // name. The proof goes on in the background; only a proven answer becomes the confirmed name and is kept (keepOwnName). Once a
+      // proof has shown the name to be false, no node's word gives a site a name for the rest of the session.
+      void warmOwnName(s);
+      const heard = await s.ownNameHeard;
+      if (session !== s) return '';
+      return confirmedOwnName(s, address) || (heard?.found && heard.entry && !s.ownNameDisproven ? heard.name : '');
     },
     async getOwnName() {
       // A name this session already confirmed for this address is answered at once; the network read runs in the
       // background and refreshes the kept name. Without a kept name the read below waits for the network as before.
       lockCoordinator.assertUnlocked();
       if (session) { current(session); const kept = confirmedOwnName(session, session.addresses.nodus); if (kept) { refreshOwnName(session); return { found: true, name: kept }; } }
-      const s = active(); const own = await adapter.ownChainName({ client: s.client, from: s.addresses.nodus, signal: s.abort.signal }); current(s);
+      const s = active(); const own = await readOwnName(s); current(s);
       // The answer is saved (or the kept name removed) before it is returned, so the record already holds it when the page sees it.
       await keepOwnName(s, own); return own;
     },
@@ -894,11 +990,57 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       // signature window never uses it: confirmedOwnName). Empty while locked.
       keptOwnName: keptOwnNameOf(session) }; },
     // How many claims / other transactions of this session's tracker went from non-final to final (see track).
+    // How many proof rounds of the listed coins ended with a change in this session (proofsEnded); a counter that only rises.
+    getProofRound() { return session?.proofRound ?? 0; },
     getSettled() { return { claim: session?.settled.claim ?? 0, other: session?.settled.other ?? 0 }; },
     async getBalances() {
       const s = active(); track(s);
-      const rows = await adapter.balances('nodus', s.addresses.nodus, undefined, { client: s.client, signal: s.abort.signal });
+      const before = s.coinBook.moves;
+      const rows = await adapter.balances('nodus', s.addresses.nodus, undefined, { client: s.client, signal: s.abort.signal, proofs: s.proofs });
+      if (s.coinBook.dirty) void writeHistory(s, () => current(s)).catch(() => { /* kept at the next write */ });
+      // the proof round that read started runs in the background; its end is kept and told (proofsEnded)
+      void s.proofs?.idle().then(() => proofsEnded(s, before), () => { /* no proof: nothing changes */ });
       current(s); return rows;
+    },
+    // The notice "funds received" needs BOTH: a received line of the account history AND a coin the wallet proved for it (plan section
+    // 9, rows "New incoming coin", "Account history", "Notices of the extension"). The page and the coin list are read, the coins are
+    // proven in the background, the lines are marked (markProvenIncoming, which hands out the coin that stands for a line) and a line
+    // is told when it is a received line (`dir: 'in'`), proven, and its coin is not the wallet's own and not in the session's
+    // baseline; each coin once (the id is the key; src/background/incoming-notifications.js keeps the told ones).
+    //   - an invented line has no coin: nothing; a coin with no line (its own change from another device with the same words has
+    //     none): nothing; a second line for one coin: nothing (a coin stands for one line).
+    //   - An old coin is never told as new. The session begins to watch at `s.watchFrom`: the light client's verified height when it
+    //     has one, else the listing's tip. A line counts only when its block is ABOVE it, and the first read tells nothing. The
+    //     baseline also holds the coins of the first listing and of the saved book. So a coin that a cut first list left out, or that
+    //     a node held back, and that shows up later with its old block, is not told.
+    //   - WHAT STAYS: the coin's leaf holds no block number, so a node that hides a coin from a device that never saw it can name a
+    //     LATER block for it; the coin is there all the same (it is proven), and only the block in the line is the node's word.
+    // After a restart of the service worker the wallet is locked; unlocking begins a new watch (a new baseline and a new height), so a
+    // coin told before is in it and is not told twice. A coin proven and saved but not told when the worker stopped is not told
+    // afterwards. -> [{ id, amount: '1.5 NODUS' }]
+    async getIncomingCoins() {
+      const s = active();
+      const read = await listCoins(s), listing = read.listing;
+      const page = await s.client.addrHistory({ limit: NODUS_HISTORY_LIMIT }, { signal: s.abort.signal }); current(s);
+      const coins = adapter.parseCoins(listing), first = s.watchFrom === undefined;
+      if (first) {
+        const verified = await s.nodeList?.withLight?.(light => light.newestVerified(), { check: 'never' }).catch(() => null);
+        current(s);
+        const tip = verified?.ok && Number.isSafeInteger(verified.value) && verified.value > 0 ? verified.value : Number(listing.tip);
+        s.watchFrom = Number.isSafeInteger(tip) ? tip : Infinity;     // no height known: nothing is told
+        s.coinBaseline = new Set([...coins.map(coin => coin.nullifier), ...[...s.coinBook.entries()].map(([id]) => id)]);
+      }
+      startCoinProofs(s, read, coins);
+      if (first) return [];
+      const rows = markProvenIncoming(page.entries.map(entry => nodusHistoryRow(entry, { tokens: nodusTokens(s.client.tokenPins()) })), s.coinBook);
+      const told = [];
+      for (const row of rows) {
+        if (row.dir !== 'in' || row.proven !== true || typeof row.coin !== 'string' || s.coinBaseline.has(row.coin)) continue;
+        const block = Number(row.height), coin = s.coinBook.get(row.coin);
+        if (!Number.isSafeInteger(block) || block <= s.watchFrom || !coin || coin.own || coin.tokenId !== NODUS_TOKEN_ID) continue;
+        told.push({ id: row.coin, amount: row.amount });
+      }
+      return told;
     },
     async getCpunkBalance() {
       const s = active();
@@ -1015,7 +1157,8 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     async resubmit(hash) {
       const s = active(), row = s.rows.find(row => row.chain === 'nodus' && row.hash === hash);
       await persist(s); current(s);
-      const result = await resubmitKept(row, envelope => s.client.submit({ envelope })); current(s); track(s);
+      // the module sends the bytes it kept when the user confirmed; only the intent id crosses (plan 6.4 point 5)
+      const result = await resubmitKept(row, intentId => s.client.resend({ intentId, session: 0 })); current(s); track(s);
       return { outcome: result.outcome, message: result.message ?? result.error?.message ?? '' };
     },
     async getHistory() {
@@ -1030,6 +1173,12 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
         if (!kept) throw error;
         ({ page, readAt } = kept); failure = error;
       }
+      // The coins the node lists are proven before a received line counts (plan 9, row "New incoming coin"). This call never
+      // waits for the proof: the lines it returns are "being checked" and the proof runs in the background; the screen is told
+      // when it has ended with a change (proofsEnded). A proof that cannot be had leaves the lines "being checked".
+      try {
+        startCoinProofs(s, await listCoins(s));
+      } catch { current(s); }
       const { shown, changed } = markListed(s, page);
       // rows the page now lists leave the saved activity (src/app.js:559 then the save)
       if (changed) await persist(s).catch(error => { if (session === s) s.activityError = error.message; });
@@ -1040,7 +1189,9 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
         try { await saveHistory(s, 'nodus', { address: s.addresses.nodus, readAt, page }, () => { lockCoordinator.assertUnlocked(); current(s); s.assertReady?.(); }); current(s); }
         catch (error) { current(s); keepError = `The history read could not be kept on this device: ${error.message}`; }
       }
-      return { rows: page.entries.map(entry => nodusHistoryRow(entry, { tokens: nodusTokens(s.client.tokenPins()) })),
+      // a received line is marked `proven` only when a coin of its amount that this wallet proved is there for it (plan 9)
+      // (`coin`, which coin stands for a line, is for the notice only (getIncomingCoins) and does not go to the page)
+      return { rows: markProvenIncoming(page.entries.map(entry => nodusHistoryRow(entry, { tokens: nodusTokens(s.client.tokenPins()) })), s.coinBook).map(({ coin, ...row }) => row),
         status: nodusHistoryStatus({ page, readAt: new Date(readAt).toLocaleString() }), local: rowsOf(shown), activityError: s.activityError ?? '',
         ...(failure ? { error: failure.message } : keepError ? { error: keepError } : {}) };
     },

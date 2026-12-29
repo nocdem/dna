@@ -220,6 +220,9 @@ export async function createBackground({ storage = chrome.storage.local, alarms 
         nodus: nodus.getState(),
         // Outside `nodus`: the popup clears its cached balances when state.nodus changes (wallet-ui.js refresh identity).
         nodusSettled: nodus.getSettled(),
+        // Also outside `nodus`, for the same reason: how many proof rounds of the listed coins ended with a change (the history
+        // screens read their page again when it moves).
+        nodusProofRound: nodus.getProofRound(),
         // Port: metamask-controller.js:2378-2384 flattens controller UI state.
         ...permissions.controller.state, ...approvals.controller.state };
     },

@@ -14,13 +14,15 @@ export async function createIncomingNotifications({ alarms, notifications, runti
   let active = false, generation = 0, sequence = 0, states = new Map(), jobs = new Map(), scheduling = Promise.resolve();
 
   function sources() {
-    const history = (chain, name, read) => {
+    const history = (chain, name, read, kind = 'history') => {
       const network = networks.get(chain);
-      return { chain, network: network.id, endpoint: network.endpoint, label: `${name} (${network.label})`, read, kind: 'history' };
+      return { chain, network: network.id, endpoint: network.endpoint, label: `${name} (${network.label})`, read, kind };
     };
     const bscMainnet = networks.get('bsc').id === 'mainnet';
     return [
-      history('nodus', NODUS_NETWORK.name, () => nodus.getHistory()),
+      // NODUS (plan section 9, row "Notices of the extension"): the notice comes from a coin the wallet has newly proven, not
+      // from a line of the node's account history, which is only that node's word.
+      history('nodus', NODUS_NETWORK.name, () => nodus.getIncomingCoins(), 'coins'),
       ...(networks.get('ethereum').id === 'mainnet' ? [history('ethereum', CHAINS.ethereum.name, () => nodus.getChainHistory('ethereum', { manual: true }))] : []),
       history('solana', CHAINS.solana.name, () => solana.getHistory({ manual: true })),
       history('tron', CHAINS.tron.name, () => tron.getHistory({ manual: true })),
@@ -64,16 +66,27 @@ export async function createIncomingNotifications({ alarms, notifications, runti
   function observeHistory(entry, page) {
     if (page?.error || !Array.isArray(page?.rows)) return;
     for (const row of page.rows) {
-      // history.js mergeHistory uses (hash, symbol, direction); Nodus history
-      // supplies its checked (height, item, row) key, including boundary rows.
-      const key = entry.source.chain === 'nodus' ? row.key : JSON.stringify([row.hash, row.symbol, row.dir]);
+      // history.js mergeHistory uses (hash, symbol, direction).
+      const key = JSON.stringify([row.hash, row.symbol, row.dir]);
       if (typeof key !== 'string' || entry.seen.has(key)) continue;
       entry.seen.add(key);
       const quantity = typeof row.amount === 'string' ? row.amount.split(' ')[0] : '';
-      if (!entry.ready || row.dir !== 'in' || (entry.source.chain !== 'nodus' && row.status !== 'confirmed')
+      if (!entry.ready || row.dir !== 'in' || row.status !== 'confirmed'
           || !Number.isSafeInteger(row.time) || row.time <= entry.since
           || !/^\d+(?:\.\d+)?$/u.test(quantity) || !/[1-9]/u.test(quantity)) continue;
-      queue(entry, key, entry.source.chain === 'nodus' ? row.amount : `${row.amount} ${row.symbol}`);
+      queue(entry, key, `${row.amount} ${row.symbol}`);
+    }
+    entry.ready = true;
+  }
+  // NODUS: one notice for each coin the wallet newly proved (src/background/nodus.js getIncomingCoins decides which coins those
+  // are: not its own, not there at the first read of the session). `entry.seen` holds the told coins for the life of the session,
+  // so a coin is told once however often it is returned; a new session starts with a new baseline there, so it is not told again.
+  function observeCoins(entry, coins) {
+    if (!Array.isArray(coins)) return;
+    for (const coin of coins) {
+      if (typeof coin?.id !== 'string' || typeof coin.amount !== 'string' || entry.seen.has(coin.id)) continue;
+      entry.seen.add(coin.id);
+      queue(entry, coin.id, coin.amount);
     }
     entry.ready = true;
   }
@@ -97,6 +110,7 @@ export async function createIncomingNotifications({ alarms, notifications, runti
       const snapshot = await entry.source.read();
       if (!current(entry, started)) return;
       if (entry.source.kind === 'history') observeHistory(entry, snapshot);
+      else if (entry.source.kind === 'coins') observeCoins(entry, snapshot);
       else observeBalances(entry, snapshot);
     } catch {
       if (!current(entry, started)) return;

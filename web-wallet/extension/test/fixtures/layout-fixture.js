@@ -78,7 +78,8 @@ const client = { onNotification: () => () => {}, onDisconnect: () => () => {}, c
     if (chain === query.get('failed')) throw new Error(`${chain} fixture unavailable`);
     return structuredClone(balances[chain]);
   }
-  if (method === 'getNodusBalances') return [{ symbol: 'NODUS', balance: '12.34' }];
+  // `?checking`: 2.5 of the sum is not proven yet (src/adapters/nodus.js balances `checking`): the screen says so under the sum
+  if (method === 'getNodusBalances') return [{ symbol: 'NODUS', balance: '12.34', ...(query.has('checking') ? { checking: '2.5' } : {}) }];
   if (method === 'getCpunkBalance') return { balance: '0.75' };
   if (method === 'getIxiosBalance') return [{ symbol: 'IXIOS', balance: '1' }];
   if (method === 'getNodusHistory') return { status: 'Fixture account history', local: [

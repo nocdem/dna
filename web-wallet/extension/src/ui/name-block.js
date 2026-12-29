@@ -27,8 +27,10 @@ export function mountNameBlock({ root, ui, selected, run, showReview }) {
       const own = await ui.request('getOwnName'); if (!current()) return;
       if (kept) debugLog('identity', own.found ? (own.name === kept ? 'kept-name-confirmed' : 'kept-name-replaced') : 'kept-name-removed');
       if (own.found) {
-        $('wallet-title').textContent = `Welcome back, ${own.name}`;
-        $('own-name').textContent = `Your chain name is "${own.name}". People can send NODUS to you by typing this name instead of your address.`; return;
+        // a name only an entry node reports (no proof) says so beside it, and the background does not keep it (plan section 1, rule 1)
+        const mark = own.reportedByOne ? ' (reported by one node)' : '';
+        $('wallet-title').textContent = `Welcome back, ${own.name}${mark}`;
+        $('own-name').textContent = `Your chain name is "${own.name}"${mark}. People can send NODUS to you by typing this name instead of your address.`; return;
       }
       $('wallet-title').textContent = 'Welcome back';
       if (!ui.state.nodus.registrable) { $('own-name').textContent = 'This wallet has no chain name. Registering one is not available in this version.'; return; }

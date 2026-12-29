@@ -1,6 +1,7 @@
 import { NODUS_REVIEW_MS } from '../../../src/adapters/nodus.js';
 import { formatUnits } from '../../../src/core.js';
 import { NODUS_ASSET } from '../../../src/nodus/network.js';
+import { provenNameAnswer } from '../../../src/nodus/proven-names.js';
 
 // src/vaults/ui.js call inventory (b15901de9): vaultOpen 259/280/703/752,
 // vaultCreate 636, vaultBalance 352, vaultCoins 360, vaultHistory 383,
@@ -17,7 +18,10 @@ export function createSharedVaults({ active }) {
     lock() { reviews.clear(); },
     async read(method, fields) {
       if (!SHARED_READS.includes(method)) throw new Error('Unsupported shared-vault read.');
-      const session = active(), client = session.client, value = await client[method](fields);
+      const session = active(), client = session.client;
+      // The page has no light client: the name of a member is proven here, in the background, and the answer carries
+      // `committedHeight` as the page's parseNameOf wants it (and `reportedByOne` when only an entry node says it).
+      const value = method === 'nameOf' ? await provenNameAnswer(client, fields?.owner) : await client[method](fields);
       same(session, client); return value;
     },
     async prepare(method, fields) {

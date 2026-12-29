@@ -131,17 +131,19 @@ test('the status line says whose answer it is and how far back it reaches', () =
   assert.equal(nodusHistoryStatus({}), 'Account history has not been read yet.');
 });
 
-test('this tab\'s records: shown once — by wire id, or by the confirmed block; everything else stays', () => {
+test('this tab\'s records: shown once — by wire id, or by the confirmed block, only when final as made; everything else stays', () => {
   const p = parseAddrHistory(page([entry(140, 0, 0, 'fee', { wire: WIRE(9), fee: '1' }), entry(120, 0, 0, 'spend_out', { amount: '1', peer: PEER, wire: WIRE(8) })]));
   const local = [
-    { hash: 'a'.repeat(128), status: 'pending', wire: WIRE(9) },                // (a) pending here, listed by the node
+    // package W2: a line of the node's page never ends a record (plan 9.1) — a payment that is pending or included stays shown
+    { hash: 'a'.repeat(128), status: 'pending', wire: WIRE(9) },                // (a) pending here, listed by the node: stays
+    { hash: 'g'.repeat(128), status: 'confirmed', wire: WIRE(9) },              // (a) final as made (a proof), listed by the node: the node's row stands for it
     { hash: 'b'.repeat(128), status: 'confirmed', block: '120' },               // (b) reloaded (no wire), re-confirmed at 120
     { hash: 'c'.repeat(128), status: 'pending' },                               // reloaded, not confirmed yet
     { hash: 'd'.repeat(128), status: 'confirmed', block: '90' },                // below anything the node lists
     { hash: 'e'.repeat(128), status: 'expired', wire: WIRE(7) },                // never applied
     { hash: 'f'.repeat(128), status: 'failed', block: '120' },                  // only 'confirmed' is matched by height
   ];
-  assert.deepEqual(localRowsToShow(local, p).map(r => r.hash[0]), ['c', 'd', 'e', 'f']);
+  assert.deepEqual(localRowsToShow(local, p).map(r => r.hash[0]), ['a', 'c', 'd', 'e', 'f']);
   // no node page (failed read, index off on an older module): every record
   assert.deepEqual(localRowsToShow(local, null), local);
   // a FULL page may be cut inside its oldest height: a record AT that height

@@ -62,9 +62,9 @@ import {
   REACTION_EMOJIS, messageHash, buildReaction, reactionSummary, ownReactionOn, buildDelete, deletions, buildReply, parseReply,
   buildTransfer, parseTransfer, transferVerdict, nodusUnits, validNodusCard, copyCards
 } from './actions.js';
-import { parseNameOf } from '../../nodus/names.js';
+import { provenNameAnswer } from '../../nodus/proven-names.js';
 import { isNodusBusy } from '../../nodus/client.js';
-import { keptChainName as keptNameOf, chainLookupNeeded, chainNameAfterLookup, chainNoNameFresh, chainNoNameAfterLookup, resolveContactName, NAME_CHECK_TEXT } from './chain-names.js';
+import { keptChainName as keptNameOf, createNamesRounds, chainLookupNeeded, chainNameAfterLookup, chainNoNameFresh, chainNoNameAfterLookup, resolveContactName, NAME_CHECK_TEXT } from './chain-names.js';
 import { newDiag, diagSalt, diagDay, errorText, diagText } from './diag.js';
 // The session log (memory only, cleared on lock): Messages' failures as
 // shown, with the bounded error text (diag.js errorText) — never a message
@@ -215,6 +215,7 @@ const vaultRecs = new Map();             // vault address -> { id, value }: shar
 // session; kept across sessions only for a saved wallet (state.chainNames).
 const chainNames = new Map();
 const chainAsked = new Set();            // IDs whose chain name lookup was answered this session
+const chainNameReported = new Set();     // IDs whose name only an entry node reports (no proof): shown marked, never kept on the device
 const chainTried = new Map();            // fp -> page clock (ms) of its last chain name lookup, this session (spacing only)
 let ownNameConfirmed = false;            // the own name was confirmed by this session's lookup
 let nodusClient;                         // the wallet's client (nameOf), this session
@@ -266,9 +267,10 @@ function wipe() {
   eraseArmed = false; mlkemRepublishTried = false; renewalTried = false; ownNameConfirmed = false; removeArmed = undefined; addResolved = undefined;
   replyTo = undefined; menuFor = undefined; menuAnchor = undefined; jumpNew = 0;
   payFor = undefined; transferCheckAt = 0; transferChecking = false; transferAgain = false;
+  namesRounds.reset();          // a names round of the closed wallet must not keep the next one's names from being asked
   netStarted = false; online = false; caughtUp = false; groups = undefined;
   remoteGroups = []; remoteInvitations = []; remotePersistent = false; remoteGroupSending = false;
-  for (const set of [profiles, kept, blobs, received, unpublished, saltChecked, dropped, others, lastRead, diags, chainNames, chainAsked, chainTried, vaultRecs, drawnUpTo, hashCache, transferVerdicts, remoteDiagnostics, remoteNameStatus, reacting]) set.clear();
+  for (const set of [profiles, kept, blobs, received, unpublished, saltChecked, dropped, others, lastRead, diags, chainNames, chainAsked, chainNameReported, chainTried, vaultRecs, drawnUpTo, hashCache, transferVerdicts, remoteDiagnostics, remoteNameStatus, reacting]) set.clear();
   notifyVaultHost();
   for (const name of Object.keys(values)) values[name] = '';
   for (const name of Object.keys(notices)) notices[name] = '';
@@ -489,8 +491,17 @@ async function checkOwnAccount(gen) {
   // The own chain name decides whether a record may be signed with "no end"
   // (plan 7.3, R11): it is read first. A name that could not be read counts as
   // no name for the writes (a record with an end is written; one that has no
-  // end is not replaced), and is read again on a later round.
-  await ensureChainName(ownFp);
+  // end is not replaced), and is read again on a later round. Only the NODE'S answer is waited for, never the proof of the name, which
+  // can take a minute (src/nodus/proven-names.js onAnswer): a false answer does no harm here, because the nodes check the end of a
+  // record themselves. What the proof says is taken over when it comes.
+  await new Promise(heard => {
+    void ensureChainName(ownFp, true, false, heard).catch(() => false).then(async moved => {
+      heard();
+      if (gen !== generation) return;
+      if (moved) { try { await persist(); } catch { /* shown this session; the next save keeps it */ } }
+      if (gen === generation && isOpen()) { fillOwnAvatar(); fillNameLine(); render(); }
+    });
+  });
   if (gen !== generation) return false;
   syncOwn();
   let own = await core.profileGet(ownFp);
@@ -857,6 +868,11 @@ async function forgetProfile(fp) {
 // and nothing new is kept; a failed read does not count as asked, so a later
 // round tries again. No ID is asked twice within CHAIN_LOOKUP_SPACING_MS
 // (chainTried, in memory only).
+// A name is PROVEN against a block of the chain before it is shown as a name (src/nodus/proven-names.js; plan section 9, row "Address
+// to name"). That can take up to a minute, so the sync round does not wait for it: the names are asked in a round beside it
+// (startNamesRound), and what a name changes (the screens, the groups, syncOwn) comes when that round ends, as after a later round.
+// A name that is not proven and does not come from an entry node is no answer ("no name yet", asked again later); one only an entry
+// node reports is shown marked "reported by one node", is not kept on the device and is asked again in the next session.
 function keptChainName(fp) {
   const name = keptNameOf(state.chainNames[fp]);
   if (!chainNames.has(fp) && name) chainNames.set(fp, name);
@@ -865,7 +881,9 @@ function keptChainName(fp) {
 // as ensureProfile). `opened`: the user just opened this contact's
 // conversation (chain-names.js chainLookupNeeded). @return true when
 // state.chainNames changed (the caller saves once).
-async function ensureChainName(fp, keep = false, opened = false) {
+// `heard` (optional): called as soon as the NODE has answered, before the proof. Until the proof comes, an entry node's name for the own
+// ID counts, marked "reported by one node"; it goes again when the proof does not bear it out.
+async function ensureChainName(fp, keep = false, opened = false, heard = undefined) {
   keptChainName(fp);
   const own = fp === ownFp, gen = generation, at = Date.now();
   // A contact's answered "no name" kept less than a day ago (web 0.1.74,
@@ -876,11 +894,30 @@ async function ensureChainName(fp, keep = false, opened = false) {
   const noNameKept = contact && chainNoNameFresh(state.chainNoName[fp], nowSeconds());
   if (!nodusClient?.nameable || !chainLookupNeeded({ asked: chainAsked.has(fp) || noNameKept, known: !!chainNameOf(fp), recheck: own, opened, lastTry: chainTried.get(fp), now: at })) return false;
   chainTried.set(fp, at);
-  let found;
-  try { found = parseNameOf(await nodusClient.nameOf({ owner: fp })); }
-  catch { if (gen === generation && !chainNames.has(fp)) chainNames.set(fp, ''); return false; }
+  let found, early = false;
+  const onAnswer = answer => {
+    if (own && gen === generation && answer.found && answer.entry && !chainNameOf(fp)) { early = true; chainNames.set(fp, answer.name); chainNameReported.add(fp); }
+    heard?.();
+  };
+  // The name is proven for this ID (src/nodus/proven-names.js); one that is not proven, and does not come from an entry node, is
+  // no answer: it is shown as "no name yet" and asked again on a later round.
+  try { found = await provenNameAnswer(nodusClient, fp, { onAnswer }); }
+  catch {
+    if (gen === generation && early) { chainNames.set(fp, ''); chainNameReported.delete(fp); syncOwn(); }
+    if (gen === generation && !chainNames.has(fp)) chainNames.set(fp, '');
+    return false;
+  }
   if (gen !== generation) return false;
   chainAsked.add(fp);
+  // A name only an entry node reports (no proof could be had): shown marked "reported by one node" this session, never written to
+  // state.chainNames and never given the verified look; the ID counts as asked for this session, the next session asks again. A
+  // name kept on the device from before stays as it is. The raw name is usable for the logic (groups 'found', core.ownSet).
+  if (found.found && found.reportedByOne) {
+    if (!keptNameOf(state.chainNames[fp])) { chainNames.set(fp, found.name); chainNameReported.add(fp); }
+    if (own) { ownNameConfirmed = false; syncOwn(); }
+    return false;
+  }
+  chainNameReported.delete(fp);
   const now = nowSeconds();
   const after = chainNameAfterLookup(state.chainNames[fp], found, { keep, now });
   chainNames.set(fp, after.name);
@@ -934,6 +971,34 @@ async function recheckChainNameOnOpen(fp) {
   if (gen === generation && isOpen()) render();
 }
 
+// The names round (HF-4 chain names): this ID, the contacts, the sent requests and the received requests, asked together so that
+// their proofs make one request (src/nodus/proven-names.js). At most one answered read per ID per session (a failed read is tried
+// again on a later round, no sooner than CHAIN_LOOKUP_SPACING_MS), none for a contact whose name is kept, and none for a contact whose
+// "no name" answer is kept and less than a day old (web 0.1.74, ensureChainName). It runs beside the sync round and is not waited
+// for: one round at a time (a round that is still running makes this call do nothing). When it ends it saves and draws, only if a
+// name or a mark moved and the page is still the same generation. The first round names its stage in the check's log when the
+// round starts (stageBegin) and again when it ends with its own duration (stageEnd), so the lines say what happened.
+const namesRounds = createNamesRounds();
+function startNamesRound(gen, { first, stageBegin, stageEnd }) {
+  if (namesRounds.busy) return;
+  const ids = [...new Set([ownFp, ...state.contacts.map(c => c.fp), ...state.outgoing.map(o => o.fp), ...requests.map(r => r.sender)])];
+  const shown = () => ids.map(fp => `${chainNameOf(fp)}|${chainNameReported.has(fp)}`).join(',');
+  const before = shown(), at = stageBegin('names');
+  namesRounds.start(async () => {
+    const moved = await Promise.all(ids.map(async fp => {
+      if (gen !== generation) return false;
+      // First round: one line per ID, so a lookup that never ends is named.
+      if (first) logCheck(contactStepLine(shortId(fp), 'name'));
+      try { return await ensureChainName(fp, fp === ownFp || !!contactOf(fp)); } catch { return false; }
+    }));
+    if (gen !== generation) return;
+    if (moved.some(Boolean)) { try { await persist(); } catch { /* shown this session; the next save keeps it */ } }
+    if (gen !== generation) return;
+    stageEnd('names', at);
+    if (isOpen() && (moved.some(Boolean) || shown() !== before)) { fillOwnAvatar(); fillNameLine(); render(); }
+  });
+}
+
 // ── sync ───────────────────────────────────────────────────────────────
 async function sync() {
   if (syncing || !isOpen() || !netStarted) return;
@@ -978,25 +1043,10 @@ async function sync() {
     await publishContacts(gen);
     if (gen !== generation) return;
     stageEnd('publish', publishAt);
-    // Chain names (HF-4) of this ID, the contacts and the request screens,
-    // BEFORE the message check so they are in place on the first check:
-    // at most one answered read per ID per session (a failed read is tried
-    // again on a later round, no sooner than CHAIN_LOOKUP_SPACING_MS), none
-    // for a contact whose name is kept, and none for a contact whose "no
-    // name" answer is kept and less than a day old (web 0.1.74,
-    // ensureChainName).
-    const namesAt = stageBegin('names');
-    let namesMoved = false;
-    for (const fp of new Set([ownFp, ...state.contacts.map(c => c.fp), ...state.outgoing.map(o => o.fp), ...requests.map(r => r.sender)])) {
-      if (gen !== generation) return;
-      // First round: one line per ID, so a lookup that never ends is named.
-      if (first) logCheck(contactStepLine(shortId(fp), 'name'));
-      if (await ensureChainName(fp, fp === ownFp || !!contactOf(fp))) namesMoved = true;
-    }
-    if (namesMoved && gen === generation) await persist();
-    if (gen !== generation) return;
-    stageEnd('names', namesAt);
-    fillOwnAvatar(); fillNameLine(); render();
+    // Chain names (HF-4) of this ID, the contacts and the request screens: asked in a names round that runs BESIDE this one
+    // (startNamesRound). A name is proven against a block, which can take up to a minute, so the message check does not stand
+    // behind it. What a name changes (the screens, the groups, syncOwn) comes when the names round ends, as after a later round.
+    startNamesRound(gen, { first, stageBegin, stageEnd });
     // Smart sync, per contact (web 0.1.72, text.js contactDays): a contact
     // never checked, or last checked over 3 days ago, reads the 8 day
     // buckets; every other contact the 3 recent ones. The check time of
@@ -1578,9 +1628,13 @@ function chainNameOf(fp) {
   const name = chainNames.get(fp);
   return typeof name === 'string' ? name : '';
 }
+// A name only an entry node reports (no proof): it is the title, but without the verified look, and says where it comes from.
+const REPORTED_TEXT = '(reported by one node)';
 function namesOf(fp, claimed = profiles.get(fp)?.claimed_name) {
-  return contactNames(fp, { chain: chainNameOf(fp), profile: profileName(fp), claimed: typeof claimed === 'string' ? claimed : '' });
+  const n = contactNames(fp, { chain: chainNameOf(fp), profile: profileName(fp), claimed: typeof claimed === 'string' ? claimed : '' });
+  return chainNameReported.has(fp) && n.verified ? { ...n, verified: false, reported: true } : n;
 }
+const reportedMark = n => (n.reported ? el('small', { className: 'chain-name-reported', text: ` ${REPORTED_TEXT}` }) : null);
 // A contact as plain text (aria labels, status lines, the vault host and
 // the NODUS send recipient list): the chain name, else the short ID — never
 // a profile name, which is someone else's text and needs the
@@ -1599,7 +1653,7 @@ function titleContent(n) {
 }
 function nameTitle(fp) {
   const n = namesOf(fp);
-  return el('strong', n.verified ? { className: 'chain-name' } : {}, titleContent(n));
+  return el('strong', n.verified ? { className: 'chain-name' } : {}, titleContent(n), reportedMark(n));
 }
 
 // The two letters shown when there is no picture: of the chain name or the
@@ -1769,9 +1823,9 @@ async function refreshPeerData(fp, gen) {
 function drawPeer(fp) {
   const p = profiles.get(fp), n = namesOf(fp), chain = chainNameOf(fp);
   // Head: the picture, the name, how it is known, and where they stand.
-  ui.peerTitle.replaceChildren(n.verified ? el('span', { className: 'chain-name', text: n.title }) : titleContent(n));
+  ui.peerTitle.replaceChildren(...[n.verified ? el('span', { className: 'chain-name', text: n.title }) : titleContent(n), reportedMark(n)].filter(Boolean));
   const known = chain
-    ? el('span', { className: 'peer-badge peer-verified', text: 'Chain name' })
+    ? el('span', { className: n.reported ? 'peer-badge' : 'peer-badge peer-verified', text: n.reported ? `Chain name ${REPORTED_TEXT}` : 'Chain name' })
     : n.fromProfile ? el('span', { className: 'peer-badge peer-unverified', text: 'Profile name · not on the chain' })
     : el('span', { className: 'peer-badge', text: 'No name' });
   const standing = contactOf(fp) ? 'Contact' : pendingOf(fp) ? 'Request sent' : 'Not a contact';
@@ -2381,7 +2435,7 @@ function renderConversation(scroll) {
   const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
   ui.convAvatar.replaceWith(ui.convAvatar = avatar(contact.fp, ' conversation-avatar'));
   const names = namesOf(contact.fp);
-  ui.convTitle.replaceChildren(titleContent(names));
+  ui.convTitle.replaceChildren(...[titleContent(names), reportedMark(names)].filter(Boolean));
   ui.convTitle.classList.toggle('chain-name', names.verified);
   const claim = nameHint(contact.fp);
   ui.convClaim.replaceChildren(...(claim ? claim.childNodes : []));
@@ -2837,7 +2891,8 @@ function fillNameLine() {
   // mark, until this session's lookup confirms it (ensureChainName).
   const chain = chainNameOf(ownFp);
   line.append(chain
-    ? el('span', {}, 'Your chain name: ', el('strong', { className: ownNameConfirmed ? 'chain-name' : '', text: chain }), ownNameConfirmed ? '' : ' (saved on this device)')
+    ? el('span', {}, 'Your chain name: ', el('strong', { className: ownNameConfirmed ? 'chain-name' : '', text: chain }),
+      ownNameConfirmed ? '' : chainNameReported.has(ownFp) ? ` ${REPORTED_TEXT}` : ' (saved on this device)')
     : 'You have no chain name.', el('br'));
   if (p.name) line.append('Your profile name (in the network directory, not on the chain): ', untrusted(p.name, undefined, { name: true }));
   else if (p.claimed_name) line.append('Name on your profile (not verified — its lookup record does not point to you): ', untrusted(p.claimed_name, undefined, { name: true }));
@@ -3525,7 +3580,7 @@ function snapshot() {
     // Yes or no: is the sentence about older-version requests shown (4.7)?
     oldFormatRequests: open ? oldFormatNow() : false,
     messages: open ? messages.filter(m => m.control !== true && !controlType(m.text) && (m.kind === undefined || ['chat', 'transfer', 'reaction', 'delete', 'hide'].includes(m.kind))).map(messagePublic) : [],
-    profiles: people.map(fp => ({ fp, profile: profilePublic(profiles.get(fp)), chain: chainNameOf(fp), answered: chainAsked.has(fp), nameStatus: groupNameStatus(fp) })),
+    profiles: people.map(fp => ({ fp, profile: profilePublic(profiles.get(fp)), chain: chainNameOf(fp), reported: chainNameReported.has(fp), answered: chainAsked.has(fp), nameStatus: groupNameStatus(fp) })),
     groups: listed.map(g => ({ ...groupPublic(g), messages: groups.conversation(g.gid).map(m => pick(m, ['group', 'fp', 'seq', 'dir', 'text', 'at', 'published', 'failed'])) })),
     invitations: open ? (groups?.invitations() || []).map(g => pick(g, ['gid', 'name', 'owner', 'ownerName'])) : [],
     requestsRead: open ? requestsRead : '',
@@ -3561,10 +3616,11 @@ function applySnapshot(value) {
   } : undefined;
   remoteOldFormat = value.oldFormatRequests === true;
   messages = value.messages || []; requests = value.requests || []; requestsRead = value.requestsRead || '';
-  profiles.clear(); chainNames.clear(); chainAsked.clear(); remoteNameStatus.clear();
+  profiles.clear(); chainNames.clear(); chainAsked.clear(); chainNameReported.clear(); remoteNameStatus.clear(); namesRounds.reset();
   for (const person of value.profiles || []) {
     if (person.profile) profiles.set(person.fp, person.profile);
     if (person.chain) chainNames.set(person.fp, person.chain);
+    if (person.reported === true) chainNameReported.add(person.fp);
     if (person.answered) chainAsked.add(person.fp);
     remoteNameStatus.set(person.fp, person.nameStatus);
   }

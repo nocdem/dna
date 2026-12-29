@@ -301,15 +301,18 @@ async function loadVaults(gen) {
   for (const record of vaults.values()) await nameMembers(record, gen);
 }
 
+// The members' names are asked together; the background proves each name before it answers (extension/src/background/
+// shared-vaults.js read), so their proofs make one round. A name only an entry node reports is shown marked; a name that is not
+// proven and not an entry node's is shown as no name, as a failed read is.
 async function nameMembers(record, gen) {
-  for (const fp of record.members) {
-    if (names.has(fp) || gen !== generation || !client?.nameable) continue;
+  await Promise.all(record.members.map(async fp => {
+    if (names.has(fp) || gen !== generation || !client?.nameable) return;
     try {
-      const r = parseNameOf(await client.nameOf({ owner: fp }));
+      const answer = await client.nameOf({ owner: fp }), r = parseNameOf(answer);
       if (gen !== generation) return;
-      names.set(fp, r.found ? r.name : '');
+      names.set(fp, !r.found ? '' : answer.reportedByOne === true ? `${r.name} (reported by one node)` : r.name);
     } catch { names.set(fp, ''); }
-  }
+  }));
   if (gen === generation) render();
 }
 

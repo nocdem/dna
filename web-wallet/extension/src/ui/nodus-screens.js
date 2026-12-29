@@ -62,7 +62,10 @@ export function renderNodusHistory(document, container, history, { refresh }) {
     main.append(element(document, 'strong', row.amount ? `${row.sign}${row.amount}` : row.title),
       element(document, 'small', [row.amount ? row.title : '', row.detail].filter(Boolean).join(' · ')));
     const side = element(document, 'span', undefined, 'activity-side');
-    const badge = element(document, 'span', 'confirmed', 'status-badge'); badge.setAttribute('data-status', 'confirmed');
+    // A received line is "being checked" until a coin of its amount that this wallet proved is there for it (the background marks
+    // it `proven: false`, src/nodus/coin-proofs.js markProvenIncoming); every other line is what one node reported, as before.
+    const checking = row.proven === false;
+    const badge = element(document, 'span', checking ? 'being checked' : 'confirmed', 'status-badge'); badge.setAttribute('data-status', checking ? 'pending' : 'confirmed');
     const hasTime = row.time !== null && row.time !== undefined;
     const where = element(document, 'small', `Block ${row.height}${hasTime ? ' · ' : ''}`);
     if (hasTime) {

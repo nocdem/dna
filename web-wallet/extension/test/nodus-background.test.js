@@ -13,6 +13,7 @@ import { connectTrusted } from '../src/ui/trusted-port.js';
 import { createWalletUi } from '../src/ui/wallet-ui.js';
 import { rpcFetch } from '../../src/rpc-transport.js';
 import { setDebugLogSink } from '../../src/debug-log.js';
+import { ENTRY_FP, CREATED_COIN, lightStandIn } from '../../test/nodus-mock-module.js';
 
 // Public web-wallet vector and fake module replies; no live transport is used.
 const { phrase, address } = JSON.parse(readFileSync(new URL('../../test/fixtures/nodus-addresses.json', import.meta.url))).vectors[0];
@@ -26,8 +27,16 @@ function event() {
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 let backgroundModule;
+// The light client's stand-in and the module's proof group are test/nodus-mock-module.js lightStandIn (shared with the other tests
+// that build a session through createNodus).
+const CREATED = CREATED_COIN;
+// `nodusExtra.light: true` gives the session the light stand-in above (and `outputs`, the coins a built payment creates, which
+// the record needs for its proof); the rest of `nodusExtra` goes to createNodus as before.
 async function setup(t, moduleAdditions = {}, makeModule = module => module, nodusExtra = {}) {
   const values = {}, notificationValues = {}, notifications = [], calls = [], state = { busy: false, mismatch: false, historyBad: false, failSave: false }, memory = new Uint8Array(256).fill(7);
+  const { light: wantsLight, ...nodusRest } = nodusExtra;
+  const light = wantsLight ? lightStandIn(state, calls) : null;
+  if (light) nodusRest.createList = light.createList;
   const fixture = {
     runtime: { id: 'nodus-test', onConnect: event(), getManifest: () => ({ version: '0.1.132' }), getURL: path => `chrome-extension://nodus-test/${path}` },
     storage: { async get(key) { return Object.fromEntries((Array.isArray(key) ? key : [key]).map(name => [name, structuredClone(values[name])])); }, async set(items) {
@@ -42,6 +51,8 @@ async function setup(t, moduleAdditions = {}, makeModule = module => module, nod
   };
   const module = {
     memory: { buffer: memory.buffer },
+    // the session is at a built-in ENTRY node, as the real module reports (nsw_server_fp)
+    serverFingerprint() { return ENTRY_FP; },
     async unlock({ seed }) {
       calls.push(['unlock', seed]);
       const expected = nodusSigningSeed(phrase);
@@ -100,18 +111,24 @@ async function setup(t, moduleAdditions = {}, makeModule = module => module, nod
         amount: '100000000', token: NODUS_TOKEN_ID, fee: '0', peer: recipient, wire: intent, ts: '1' }] };
     },
     cancel() { calls.push(['cancel']); }, lock() { calls.push(['lock']); }, release() { calls.push(['release']); },
+    ...(light?.module ?? {}),
     ...moduleAdditions,
   };
+  if (light) {
+    // the coin a built payment creates (its id is known before it is sent): the record proves the payment by it (plan 9.1 step 3)
+    const build = module.buildAndSign;
+    module.buildAndSign = async request => ({ ...await build.call(module, request), outputs: [{ id: CREATED, amount: request.amount, self: false }] });
+  }
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request.'); });
   if (!backgroundModule) {
     const saved = Object.getOwnPropertyDescriptor(globalThis, 'chrome'); globalThis.chrome = { ...fixture, storage: { local: fixture.storage } };
     try { backgroundModule = await import('../src/background/index.js'); await (await backgroundModule.background).destroy(); }
     finally { if (saved) Object.defineProperty(globalThis, 'chrome', saved); else delete globalThis.chrome; }
   }
-  const background = await backgroundModule.createBackground({ ...fixture, nodusOptions: { factory: async () => makeModule(module), ...nodusExtra } });
+  const background = await backgroundModule.createBackground({ ...fixture, nodusOptions: { factory: async () => makeModule(module), ...nodusRest } });
   t.after(() => background.destroy());
   await background.vaultStore.create(password, phrase);
-  return { background, fixture, values, calls, state, memory, notifications };
+  return { background, fixture, values, calls, state, memory, notifications, light };
 }
 
 // Unlock is local; online-behavior tests must explicitly observe the network
@@ -130,9 +147,12 @@ async function unlockConnected(background) {
 // flags, network or disk artifacts. A notifier-only test would miss the wiring.
 // Incoming history starts the empty tracker at unlock. Advance its existing
 // 12-second timer explicitly; waiting on wall time exceeds this test's bound.
+// BEFORE package W2 the node's block page ("found in block 11") made the record "confirmed". Now a payment is "confirmed" only by
+// a PROOF: the coin it created is there with the leaf it expected (`light.present`), read against a verified block. The node's
+// report alone makes it "included" and never final, so the confirmation notice waits for the proof.
 test('a Nodus submit and its Activity confirmation notify without an open popup', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { background, state, notifications, calls } = await setup(t);
+  const { background, state, notifications, calls, light } = await setup(t, {}, undefined, { light: true });
   state.scanWait = deferred(); const finalShown = deferred();
   state.onNotification = value => { if (value.title.includes('confirmed')) finalShown.resolve(); };
   await unlockConnected(background);
@@ -143,38 +163,34 @@ test('a Nodus submit and its Activity confirmation notify without an open popup'
   await background.transactionNotifications.flush();
   assert.equal(notifications.length, 1); assert.match(notifications[0].title, /pending/u);
   assert.equal(calls.filter(([op]) => op === 'scanConfirm').length, 0, 'the existing tracker waits for its next tick');
+  // the node says "included in block 11"; the proof finds the coin the payment created
+  light.present.add(CREATED);
   state.scanWait.resolve({ found: true, tip: '11', height: '11' });
   t.mock.timers.tick(12000);
   await finalShown.promise; await background.transactionNotifications.flush();
   assert.equal(calls.filter(([op]) => op === 'scanConfirm').length, 1);
+  assert.ok(calls.some(([op, leg]) => op === 'stateProof' && leg === 1), 'the confirmation came from a proof that was asked');
   assert.equal(background.nodus.getLocalHistory()[0].status, 'confirmed');
   assert.equal(notifications.length, 2); assert.match(notifications[1].title, /confirmed/u);
   await background.nodus.getHistory(); await background.transactionNotifications.flush();
   assert.equal(notifications.length, 2);
 });
 
-// Real encrypted Activity restore resets all three saved confirmations to
-// pending before the scanner confirms them again. An empty notification store
-// models browser restart; a notifier-only final-row fixture misses that reset.
-// In-memory module/storage replies; no flags, network or generated artifacts.
-test('restored final Nodus transfers do not replay notifications when scanned again', { timeout: 10000 }, async t => {
-  const scanGate=deferred();t.after(()=>scanGate.resolve());
-  const { background, fixture, values, notifications } = await setup(t, {
-    async scanConfirm() { await scanGate.promise; return { found: true, tip: '11', height: '11' }; },
-  });
-  const rows = ['01', '02', '03'].map(prefix => savedRow({ hash: prefix.repeat(64), status: 'confirmed' }));
-  await saveActivity(values, rows);
-  const saved = deferred(), set = fixture.storage.set; let writes = 0;
-  t.mock.method(fixture.storage, 'set', async items => {
-    await set(items);
-    if (items[ACTIVITY_KEY] && ++writes === rows.length) saved.resolve();
-  });
+// Real encrypted Activity restore: a record that was final stays final (src/activity-storage.js nodusStaysFinal: one a proof ended, and
+// one an older version saved as confirmed). BEFORE package W2 the restore set it to pending and the scanner confirmed it again, and the
+// notifier had to swallow the repeat. Proves: after a restart (an empty notification store) the three records are final at once,
+// no block page is asked for them, and nothing is announced again. Can falsely pass if the tracker had not run: the account history
+// read at the end is awaited first. In-memory module/storage replies; no flags, network or generated artifacts.
+test('restored final Nodus transfers stay final, are not checked again and make no notification', { timeout: 10000 }, async t => {
+  const { background, values, notifications, calls } = await setup(t, {}, undefined, { light: true });
+  const byProof = savedRow({ hash: '01'.repeat(64), status: 'confirmed', pf: true, created: [{ id: '01'.repeat(64), amount: '100000000', self: false }] });
+  await saveActivity(values, [byProof, ...['02', '03'].map(prefix => savedRow({ hash: prefix.repeat(64), status: 'confirmed' }))]);
   await unlockConnected(background);
-  assert.deepEqual(background.nodus.getLocalHistory().map(row => row.status), ['pending', 'pending', 'pending']);
-  await background.transactionNotifications.flush(); assert.deepEqual(notifications, []);
-  scanGate.resolve();await background.nodus.getHistory(); await saved.promise;
+  assert.deepEqual(background.nodus.getLocalHistory().map(row => row.status), ['confirmed', 'confirmed', 'confirmed']);
+  await background.nodus.getHistory();
   await background.transactionNotifications.flush();
   assert.deepEqual(background.nodus.getLocalHistory().map(row => row.status), ['confirmed', 'confirmed', 'confirmed']);
+  assert.equal(calls.filter(([op]) => op === 'scanConfirm').length, 0, 'a final record is not checked again');
   assert.deepEqual(notifications, []);
 });
 
@@ -401,6 +417,10 @@ test('contract account, simulation, estimate and ticket reads use the session cl
 
 const savedRow = changes => ({ chain: 'nodus', address, to: recipient, symbol: 'NODUS', amount: '1.0', hash: '01'.repeat(64),
   createdAt: '2026-10-28T00:00:00.000Z', status: 'pending', expiryHeight: '100', fromHeight: '1', inputs: [input], ...changes });
+// A saved record that names the coin its payment created (its id is the record's hash here), so that a proof can end it as "made"
+// (package W2, plan 9.1 step 3). With the light stand-in, `light.present.add(row.hash)` is what lets the proof find that coin;
+// `light.waiting.add(row.hash)` makes the light client answer "the header is not verified yet" for it (no proof yet).
+const provableRow = (changes = {}) => { const row = savedRow(changes); return { ...row, created: [{ id: row.hash, amount: '100000000', self: false }] }; };
 async function saveActivity(values, rows = [], quarantined = []) {
   const id = parseVault(values[VAULT_KEY]).id, key = await activityKeyFor(phrase, id);
   values[ACTIVITY_KEY] = await serializeActivity(id, rows, key, quarantined.map(raw => ({ raw })));
@@ -456,7 +476,8 @@ test('discarding quarantined activity preserves readable saved and live pending 
 test('discard after a tracker persist failure keeps readable rows and busy envelopes', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const quarantined of [[], [savedRow({ amount: 'unreadable', inputs: ['03'.repeat(64)] })]]) {
-    const { background, values, state, calls, fixture } = await setup(t);
+    // the module keeps the signed bytes of a busy send (the light stand-in's proof group), so "try again" names only the intent id
+    const { background, values, state, calls, fixture } = await setup(t, {}, undefined, { light: true });
     const readable = savedRow({ inputs: ['02'.repeat(64)] });
     const { id, key } = await saveActivity(values, [readable], quarantined);
     const otherHistory = deferred();
@@ -493,7 +514,9 @@ test('discard after a tracker persist failure keeps readable rows and busy envel
     await assert.rejects(background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID }), /held by a pending send/);
     state.busy = false; state.onSubmit = undefined;
     assert.equal((await background.nodus.resubmit(intent)).outcome, 'sent');
-    assert.deepEqual(calls.filter(([op]) => op === 'submit').map(([, bytes]) => bytes), [[1, 2, 3], [1, 2, 3]]);
+    // BEFORE package W2 the page's bytes went to the node again; now the module sends the bytes it kept, by intent id only (plan 6.4 point 5)
+    assert.deepEqual(calls.filter(([op]) => op === 'submit').map(([, bytes]) => bytes), [[1, 2, 3]]);
+    assert.deepEqual(calls.filter(([op]) => op === 'resend'), [['resend', intent, 0]]);
     await background.lock();
   }
 });
@@ -517,8 +540,10 @@ test('discard refuses storage failures and history changes during sealing', asyn
 
 // Proves the shared expiry judgment releases each record separately, including shared inputs; no absence-based release.
 test('quarantine releases only beyond its validated expiry and keeps every other reservation', async t => {
+  // BEFORE package W2 the connected node's tip released a held coin; now only the light client's VERIFIED height does (plan 9.4):
+  // the stand-in's verified height is the tip the test sets (10), so an expiry of 9 is past and an expiry of 10 is not.
   for (const expiries of [['9'], ['10'], [undefined], ['9', '10']]) {
-    const { background, values } = await setup(t);
+    const { background, values } = await setup(t, {}, undefined, { light: true });
     await saveActivity(values, [], expiries.map((expiryHeight, index) => savedRow({ amount: 'unreadable', expiryHeight, hash: String(index + 3).repeat(128) })));
     await unlockConnected(background); await background.nodus.reconcileQuarantine();
     const sending = background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });
@@ -536,10 +561,11 @@ test('quarantine releases only beyond its validated expiry and keeps every other
 test('a released quarantine lock stays released after a send is saved', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 0; t.mock.method(performance, 'now', () => now);
-  const { background, values, calls } = await setup(t);
+  // BEFORE package W2 the quarantine read was a coin listing; it is now the read of the light client's verified height.
+  const { background, values, calls } = await setup(t, {}, undefined, { light: true });
   await saveActivity(values, [], [savedRow({ amount: 'unreadable', expiryHeight: '9', hash: '3'.repeat(128) })]);
   await unlockConnected(background); await background.nodus.reconcileQuarantine();
-  const reads = () => calls.filter(([op]) => op === 'list').length;
+  const reads = () => calls.filter(([op]) => op === 'verifiedHeight').length;
   const review = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });   // released: the tip 10 is past the expiry 9
   await background.nodus.confirmSend(review.id);                                                               // src/background/nodus.js persist
   assert.equal(calls.some(([op]) => op === 'submit'), true);
@@ -554,18 +580,20 @@ test('quarantine polling follows web-wallet cadence and stops on manual or inact
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 0; t.mock.method(performance, 'now', () => now);
   for (const alarm of [false, true]) {
-    const { background, values, state, calls, fixture } = await setup(t);
+    // the quarantine's chain read is the light client's verified height (stand-in: `state.heightBad` = the check did not end)
+    const { background, values, state, calls, fixture } = await setup(t, {}, undefined, { light: true });
+    const readsOf = () => calls.filter(([op]) => op === 'verifiedHeight').length;
     await saveActivity(values, [], [savedRow({ amount: 'unreadable', expiryHeight: '10' })]);
-    state.listBad = true;
+    state.heightBad = true;
     await unlockConnected(background); await background.nodus.reconcileQuarantine();
-    assert.equal(calls.filter(([op]) => op === 'list').length, 1);
-    state.listBad = false;
+    assert.equal(readsOf(), 1);
+    state.heightBad = false;
     await assert.rejects(background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID }), /held by a pending send/);
-    const reads = calls.filter(([op]) => op === 'list').length;
-    now += 14999; t.mock.timers.tick(14999); assert.equal(calls.filter(([op]) => op === 'list').length, reads);
+    const reads = readsOf();
+    now += 14999; t.mock.timers.tick(14999); assert.equal(readsOf(), reads);
     state.tip = '11';
     now++; t.mock.timers.tick(1); await background.nodus.reconcileQuarantine();
-    assert.equal(calls.filter(([op]) => op === 'list').length, reads + 1);
+    assert.equal(readsOf(), reads + 1);
     const review = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID }); background.nodus.cancelSend(review.id);
     // Keep an unreleased row for the shutdown assertion rather than stopping only because all rows released.
     await background.lock(); state.tip = '10'; await unlockConnected(background); await background.nodus.reconcileQuarantine();
@@ -578,12 +606,16 @@ test('quarantine polling follows web-wallet cadence and stops on manual or inact
 // Proves an in-flight quarantine read cannot publish a release or re-arm after lock; no timers or network escape the fixture.
 test('locking during quarantine reconciliation cancels the read and its next timer', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { background, values, state, calls } = await setup(t);
+  // the held read is the light client's verified height (stand-in `state.heightWait`), the read the quarantine makes since package W2
+  const { background, values, state, calls } = await setup(t, {}, undefined, { light: true });
   await saveActivity(values, [], [savedRow({ amount: 'unreadable', expiryHeight: '9' })]);
-  state.listWait = deferred(); state.entered = deferred();
-  await unlockConnected(background); await state.entered.promise;
-  const reading = background.nodus.reconcileQuarantine(); await background.lock(); await reading;
-  state.listWait.resolve({ tip: '10', coins: [] });
+  state.heightWait = deferred(); state.entered = deferred();
+  // the read is started here (nothing at unlock makes the quarantine read the height before it is asked for), held inside the light
+  // client's stand-in, and the lock comes while it runs
+  await unlockConnected(background);
+  const reading = background.nodus.reconcileQuarantine(); await state.entered.promise;
+  await background.lock(); await reading;
+  state.heightWait.resolve();
   const before = calls.length; t.mock.timers.tick(30000); await background.nodus.reconcileQuarantine(); assert.equal(calls.length, before);
   assert.equal(background.nodus.getState().state, 'locked');
 });
@@ -632,7 +664,9 @@ test('background attaches the real Nodus consumer and unlocks the web-wallet ide
 test('balances, send and history reach the unchanged web-wallet implementations', async t => {
   const { background, calls, values } = await setup(t);
   await unlockConnected(background);
-  assert.deepEqual(await background.nodus.getBalances(), [{ symbol: 'NODUS', balance: '5.0' }]);
+  // The sum stays; the coin the fixture lists has not been proven (no light client here), so all of it is "being checked"
+  // (package W2, plan section 9 row "Balance"). BEFORE: no `checking` field.
+  assert.deepEqual(await background.nodus.getBalances(), [{ symbol: 'NODUS', balance: '5.0', checking: '5.0' }]);
   const review = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });
   assert.equal(review.to, recipient); assert.equal(review.amount, '1.0');
   assert.ok(review.review.some(([label, value]) => label === 'Valid until block' && value === '100'));
@@ -686,13 +720,16 @@ test('Nodus smart contracts reuse the web-wallet account, Contract and ABI code'
 
 // Pins explicit busy resubmission of identical bytes and preserves the web-wallet coin reservation.
 test('a busy send keeps its envelope for explicit resubmission', async t => {
-  const { background, state, calls } = await setup(t); await unlockConnected(background);
+  // The module keeps the signed bytes of the busy send (the stand-in's proof group); "try again" names only the intent id and the module
+  // sends what it kept (plan 6.4 point 5). BEFORE package W2 the page's own copy of the bytes went to the node a second time.
+  const { background, state, calls } = await setup(t, {}, undefined, { light: true }); await unlockConnected(background);
   const review = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID }); state.busy = true;
   await assert.rejects(background.nodus.confirmSend(review.id), /fixture busy/);
   assert.equal((await background.nodus.getHistory()).local[0].canResubmit, true);
   await assert.rejects(background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID }), /held by a pending send/);
   state.busy = false; assert.equal((await background.nodus.resubmit(intent)).outcome, 'sent');
-  assert.deepEqual(calls.filter(([op]) => op === 'submit').map(([, bytes]) => bytes), [[1, 2, 3], [1, 2, 3]]);
+  assert.deepEqual(calls.filter(([op]) => op === 'submit').map(([, bytes]) => bytes), [[1, 2, 3]]);
+  assert.deepEqual(calls.filter(([op]) => op === 'resend'), [['resend', intent, 0]]);
 });
 
 // Pins the complete client lock for both manual and inactivity paths, including queued reads and module memory.
@@ -798,12 +835,14 @@ const savedHashes = async (values, id, key, addresses) => (await parseActivity(v
 // the saved activity then no longer holds it, and after lock and unlock the tracker scans nothing for it.
 // Could falsely pass if the saved file were empty for another reason: the row is asserted present before the unlock.
 test('a confirmed send the account history lists is read once, dropped from the saved activity and not scanned after unlock', async t => {
+  // Since package W2 "confirmed" is a PROOF (the coin the payment created is found), not the node's block page: the stand-in finds it.
   let reads = 0;
-  const { background, values, calls } = await setup(t, {
+  const { background, values, calls, light } = await setup(t, {
     async scanConfirm() { calls.push(['scanConfirm']); return { found: true, tip: '11', height: '11' }; },
     async addrHistory() { reads++; return pageAt('11'); },
-  });
-  const { id, key } = await saveActivity(values, [savedRow()]);
+  }, undefined, { light: true });
+  light.present.add(provableRow().hash);
+  const { id, key } = await saveActivity(values, [provableRow()]);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
   await until(async () => (await savedHashes(values, id, key, addresses)).length === 0, 'the listed row leaves the saved activity');
@@ -821,11 +860,12 @@ test('a confirmed send the account history lists is read once, dropped from the 
 // read were not the failing one, which the call counter asserts.
 test('getHistory drops a confirmed row the page lists from the saved activity', async t => {
   let reads = 0;
-  const { background, values } = await setup(t, {
+  const { background, values, light } = await setup(t, {
     async scanConfirm() { return { found: true, tip: '11', height: '11' }; },
     async addrHistory() { if (++reads === 1) throw new Error('fixture history unavailable'); return pageAt('11'); },
-  });
-  const { id, key } = await saveActivity(values, [savedRow()]);
+  }, undefined, { light: true });
+  light.present.add(provableRow().hash);   // confirmed by proof (package W2), as in the test above
+  const { id, key } = await saveActivity(values, [provableRow()]);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
   await until(() => reads === 1, 'the tracker read failed once');
@@ -836,16 +876,18 @@ test('getHistory drops a confirmed row the page lists from the saved activity', 
   assert.deepEqual(await savedHashes(values, id, key, addresses), []);
 });
 
-// Proves: a confirmed row the page does not list stays saved and is scanned again after lock and unlock.
+// Proves: a row a proof ended, which the page does not list, stays saved and stays final after lock and unlock: it is not checked again
+// (before package W2 it was scanned again, because only a node's word had confirmed it).
 // The page is valid (the read must succeed: `served` counts pages the client accepted) and holds another block (9, the
 // row is in 11), so only the block decides.
-test('a confirmed row the page does not list stays saved and is scanned again after unlock', async t => {
+test('a confirmed row the page does not list stays saved and stays final after unlock', async t => {
   let served = 0;
-  const { background, values, calls } = await setup(t, {
+  const { background, values, calls, light } = await setup(t, {
     async scanConfirm() { calls.push(['scanConfirm']); return { found: true, tip: '11', height: '11' }; },
     async addrHistory() { served++; return pageAt('9'); },
-  });
-  const { id, key } = await saveActivity(values, [savedRow()]);
+  }, undefined, { light: true });
+  light.present.add(provableRow().hash);   // confirmed by proof (package W2)
+  const { id, key } = await saveActivity(values, [provableRow()]);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
   await until(() => served === 1, 'the account history was read');
@@ -857,18 +899,21 @@ test('a confirmed row the page does not list stays saved and is scanned again af
   await background.lock();
   const scans = calls.filter(([op]) => op === 'scanConfirm').length;
   await unlockConnected(background);
-  await until(() => calls.filter(([op]) => op === 'scanConfirm').length > scans, 'the row is verified again');
+  await background.nodus.getHistory(); await settle();
+  assert.equal(background.nodus.getLocalHistory()[0].status, 'confirmed');
+  assert.equal(calls.filter(([op]) => op === 'scanConfirm').length, scans, 'not checked again');
 });
 
 // Proves: three rows confirmed in one tracker pass cause one account-history read, not three, and all three leave the
 // saved activity. Could falsely pass if no row were confirmed; the saved file is asserted empty afterwards.
 test('several rows confirmed in one tracker pass cause one account-history read', async t => {
   let reads = 0;
-  const { background, values } = await setup(t, {
+  const { background, values, light } = await setup(t, {
     async scanConfirm() { return { found: true, tip: '11', height: '11' }; },
     async addrHistory() { reads++; return pageAt('11'); },
-  });
-  const rows = ['01', '02', '03'].map(prefix => savedRow({ hash: prefix.repeat(64) }));
+  }, undefined, { light: true });
+  const rows = ['01', '02', '03'].map(prefix => provableRow({ hash: prefix.repeat(64) }));
+  for (const row of rows) light.present.add(row.hash);   // confirmed by proof (package W2)
   const { id, key } = await saveActivity(values, rows);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
@@ -883,11 +928,14 @@ test('several rows confirmed in one tracker pass cause one account-history read'
 test('a rejected account-history read keeps the rows saved and the tracker running', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let reads = 0, second = false;
-  const first = savedRow({ hash: '01'.repeat(64) }), later = savedRow({ hash: '02'.repeat(64) });
-  const { background, values } = await setup(t, {
+  const first = provableRow({ hash: '01'.repeat(64) }), later = provableRow({ hash: '02'.repeat(64) });
+  const { background, values, light } = await setup(t, {
     async scanConfirm({ intentId }) { return intentId === later.hash && !second ? { found: false, tip: '10' } : { found: true, tip: '11', height: '11' }; },
     async addrHistory() { reads++; throw new Error('fixture history unavailable'); },
-  });
+  }, undefined, { light: true });
+  // "confirmed" is a proof (package W2): the first row's coin is found at once; the second row's header is not verified yet in the
+  // first pass (no proof, and the answer is kept), and is in the next one
+  light.present.add(first.hash); light.present.add(later.hash); light.waiting.add(later.hash);
   const { id, key } = await saveActivity(values, [first, later]);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
@@ -895,7 +943,7 @@ test('a rejected account-history read keeps the rows saved and the tracker runni
   await settle();
   assert.equal(background.nodus.getState().activityError, '', 'no error note for the unrequested read');
   assert.deepEqual(await savedHashes(values, id, key, addresses), [first.hash, later.hash]);
-  second = true; t.mock.timers.tick(12000);
+  second = true; light.waiting.delete(later.hash); t.mock.timers.tick(12000);
   await until(() => reads === 2, 'the next confirmation tries again');
   assert.deepEqual(background.nodus.getLocalHistory().map(row => row.status), ['confirmed', 'confirmed']);
   assert.deepEqual(await savedHashes(values, id, key, addresses), [first.hash, later.hash]);
@@ -911,12 +959,14 @@ test('a rejected account-history read keeps the rows saved and the tracker runni
 test('a confirmation during a running listing causes exactly one further read', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let reads = 0, second = false;
-  const first = savedRow({ hash: '01'.repeat(64) }), later = savedRow({ hash: '02'.repeat(64) }), gate = deferred();
+  const first = provableRow({ hash: '01'.repeat(64) }), later = provableRow({ hash: '02'.repeat(64) }), gate = deferred();
   t.after(() => gate.resolve());
-  const { background, values, fixture } = await setup(t, {
+  const { background, values, fixture, light } = await setup(t, {
     async scanConfirm({ intentId }) { return intentId === later.hash && !second ? { found: false, tip: '10' } : { found: true, tip: '11', height: '11' }; },
     async addrHistory() { reads++; return pageAt('11'); },
-  });
+  }, undefined, { light: true });
+  // "confirmed" is a proof (package W2): the second row's header is not verified yet in the first pass, and is in the next
+  light.present.add(first.hash); light.present.add(later.hash); light.waiting.add(later.hash);
   const { id, key } = await saveActivity(values, [first, later]);
   const set = fixture.storage.set;
   t.mock.method(fixture.storage, 'set', async items => { if (items[ACTIVITY_KEY]) await gate.promise; await set(items); });
@@ -924,7 +974,7 @@ test('a confirmation during a running listing causes exactly one further read', 
   const addresses = { ...background.walletKeys.getAddresses() };
   await until(() => reads === 1, 'the first listing read');
   await settle();
-  second = true; t.mock.timers.tick(12000);
+  second = true; light.waiting.delete(later.hash); t.mock.timers.tick(12000);
   await until(() => background.nodus.getLocalHistory().every(row => row.status === 'confirmed'), 'the second row confirms during the first listing');
   await settle();
   assert.equal(reads, 1, 'the first listing is still running; no read per confirmation');
@@ -942,13 +992,14 @@ test('a confirmation during a running listing causes exactly one further read', 
 test('a listing answer arriving after lock writes nothing', async t => {
   const answer = deferred(), problems = [];
   let entered = false;
-  const { background, values } = await setup(t, {
+  const { background, values, light } = await setup(t, {
     async scanConfirm() { return { found: true, tip: '11', height: '11' }; },
     async addrHistory() { entered = true; await answer.promise; return pageAt('11'); },
-  });
+  }, undefined, { light: true });
+  light.present.add(provableRow().hash);   // confirmed by proof (package W2)
   const onProblem = error => problems.push(error); process.on('unhandledRejection', onProblem);
   t.after(() => { process.off('unhandledRejection', onProblem); answer.resolve(); });
-  const { id, key } = await saveActivity(values, [savedRow()]);
+  const { id, key } = await saveActivity(values, [provableRow()]);
   await unlockConnected(background);
   const addresses = { ...background.walletKeys.getAddresses() };
   await until(() => entered, 'the listing read started');
@@ -1048,7 +1099,9 @@ test('a NODUS page saved with an unknown kind or for another address is not show
 // and an open review stayed open and could be confirmed.
 test('case 5 of the node list: an open review is closed, and every confirm that spends NODUS refuses with the text of the case', async t => {
   let network = 'ok', changed;
-  const list = { start() { return Promise.resolve(); }, stop() { return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); }, status: () => ({ network }) };
+  const list = { start() { return Promise.resolve(); }, stop() { return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); }, status: () => ({ network }),
+    // the session is at an entry node (the wallet asks, before a build, whether the node it is connected to is one)
+    isEntry: () => true, markBadNode() {} };
   const { background } = await setup(t, {}, undefined, { createList: options => { changed = options.onChange; return list; } });
   await unlockConnected(background);
   const text = /none of the nodes it came with answers\. Sending waits until one does/;
@@ -1065,4 +1118,69 @@ test('case 5 of the node list: an open review is closed, and every confirm that 
   await assert.rejects(background.nodus.confirmSend(another.id), text);
   network = 'ok';
   await background.nodus.confirmSend(another.id);                 // case 5 over: it goes through
+});
+
+// Package W2 (plan section 9, rows "New incoming coin", "Account history", "Notices of the extension"): a received line of the node's
+// account history is only that node's word, and so is a coin that is merely listed. The notice "funds received" needs BOTH, a
+// received line AND a newly proven coin that stands for it, and a block above the height the session began to watch at.
+// Stand-ins: the module (the history lines and the coin list the test writes; `w`) and the light client (`light.present` is what the
+// proof finds, the verified height follows `state.tip`). They prove the wallet's decisions on those answers, not that a real node lies
+// this way. Nothing is left behind.
+const COIN_A = 'f1'.repeat(64), COIN_B = 'f3'.repeat(64);
+const listedCoin = (id, amount, txHash = 'f2'.repeat(64)) => ({ nullifier: id, amount, txHash, outputIndex: 0, unlockBlock: '0' });
+const receivedLine = (h, i, amount = '100000000') => ({ h: String(h), i: String(i), q: '0', kind: 'spend_in', amount, token: NODUS_TOKEN_ID, fee: '0', peer: recipient, wire: intent, ts: '1' });
+// a session whose node lists `w.coins` (and says `w.truncated`) and whose account history holds `w.lines` (newest first)
+async function watching(t) {
+  const w = { coins: [], lines: [], truncated: false };
+  const made = await setup(t, {
+    async list() { return { tip: made.state.tip ?? '10', truncated: w.truncated, coins: [{ nullifier: input, amount: '500000000' }, ...w.coins] }; },
+    async addrHistory() { return { enabled: true, from_height: '1', entries: w.lines }; },
+  }, undefined, { light: true });
+  await unlockConnected(made.background);
+  assert.deepEqual(await made.background.nodus.getIncomingCoins(), [], 'the first read is the baseline: it tells nothing');
+  return { ...made, w, told: () => made.background.nodus.getIncomingCoins(), proven: async () => { await settle(); await settle(); } };
+}
+test('the notice needs a received line AND a newly proven coin: an invented line, a coin without a line and a second line tell nothing', async t => {
+  const { background, state, light, w, told, proven } = await watching(t);
+  state.tip = '13';
+  // an invented line with no coin behind it: "being checked", no notice
+  w.lines = [receivedLine(12, 0)];
+  assert.deepEqual((await background.nodus.getHistory()).rows.map(row => row.proven), [false]);
+  assert.deepEqual(await told(), []);
+  // a coin with no line (the change of this wallet's own payment made on another device with the same words has none): no notice
+  w.lines = []; w.coins = [listedCoin(COIN_A, '300000000', 'ab'.repeat(64))]; light.present.add(COIN_A);
+  await told(); await proven();
+  assert.deepEqual(await told(), [], 'a coin without a line tells nothing');
+  // a line for a real coin, and a second line of the same amount: ONE notice, for the coin
+  w.coins = [listedCoin(COIN_A, '300000000', 'ab'.repeat(64)), listedCoin(COIN_B, '100000000')]; light.present.add(COIN_B);
+  w.lines = [receivedLine(12, 1), receivedLine(12, 0)];
+  await told(); await proven();
+  assert.deepEqual(await told(), [{ id: COIN_B, amount: '1.0 NODUS' }]);
+  assert.deepEqual((await background.nodus.getHistory()).rows.map(row => [row.proven, 'coin' in row]), [[true, false], [false, false]], 'one line is proven, the other is being checked; no coin id goes to the page');
+});
+// An old coin is never told as new: a first list that was cut (or from which a node held a coin back) makes the coin look new when it
+// shows up later, but its line has its old block, which is not above the height the session began to watch at.
+for (const [what, truncated] of [['a first list that was cut', true], ['a coin a node held back at first', false]]) {
+  test(`an old coin is never told as new: ${what}`, async t => {
+    const { state, light, w, told, proven } = await watching(t);
+    w.truncated = truncated;                       // the first list left COIN_A out
+    await told();
+    state.tip = '13'; w.truncated = false;         // later the list is whole and shows it, with its OLD block (8, the session watches from 10)
+    w.coins = [listedCoin(COIN_A, '100000000')]; light.present.add(COIN_A); w.lines = [receivedLine(8, 0)];
+    await told(); await proven();
+    assert.deepEqual(await told(), [], 'the line is at block 8, not above 10');
+    // the same coin with a line above the watch height is told: the check is the block, not the coin
+    w.lines = [receivedLine(12, 0)];
+    assert.deepEqual(await told(), [{ id: COIN_A, amount: '1.0 NODUS' }]);
+  });
+}
+
+test('a coin of the wallet\'s own payment is never "funds received", even beside a received line of its amount', async t => {
+  const { background, state, light, w, told, proven } = await watching(t);
+  state.tip = '13';
+  const review = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });
+  await background.nodus.confirmSend(review.id);              // the record's hash is `intent`: the transaction of the coin below
+  w.coins = [listedCoin(COIN_B, '100000000', intent)]; light.present.add(COIN_B); w.lines = [receivedLine(12, 0)];
+  await told(); await proven();
+  assert.deepEqual(await told(), [], 'its own change is not a notice');
 });

@@ -1,4 +1,5 @@
-// A NODUS transaction the node answered "busy" at Confirm (web 0.1.124).
+// A NODUS transaction the node answered "busy" at Confirm (web 0.1.119), and the signed bytes of a payment that is
+// sent again (web 0.1.124; package W2 of docs/plans/approved/2026-12-29-wallet-node-list.md, 6.4 point 5, 9.1).
 //
 // Since 0.1.119 a node's RATE_LIMITED answer reaches the wallet as an Error
 // marked `busy` (./client.js isNodusBusy): the node forwarded NOTHING and the
@@ -6,22 +7,17 @@
 // and its Activity record — whose inputs hold the coins (src/adapters/
 // nodus.js lockedInputs) — is already durable. Building a new envelope cannot
 // help: it could not use the held coins, and a new signing gives different
-// bytes (the ML-DSA-87 signature is hedged). So the adapter puts the SAME
-// signed bytes and their intent id on the busy error (src/adapters/nodus.js
-// submitSigned), and the wallet keeps them on the record and offers "Try
-// again", which sends exactly those bytes again — same intent id, same wire
-// id — until the record is final:
-//   - accepted          -> bytes dropped; tracked to confirmed as any send;
-//   - busy again        -> bytes kept, same state;
-//   - any other answer  -> bytes dropped; today's handling: 'unknown',
-//                          coins held until the scan sees the expiry block;
-//   - record final      -> bytes dropped (included, or expired: the scan saw
-//                          the chain pass its expiry block and its coins are
-//                          free again, as before).
-// The bytes live on the record in memory only (`envelope`, like `wire`):
-// src/activity-storage.js serializeActivity writes an explicit field list
-// that does not include them, and the lock empties the record list. After a
-// reload the record stays pending until its expiry block, as before 0.1.124.
+// bytes (the ML-DSA-87 signature is hedged).
+//
+// THE SIGNED BYTES STAY IN THE MODULE. When the user has confirmed and the module sends a transaction for the first
+// time it keeps a copy under its intent id (nodus-send-wasm.c nsw_kept_put: at most 64, wiped when the record is final
+// and at the lock). The page never holds them and never hands them back: "Try again" and the send again of 9.1 step 6
+// name only the intent id (client.resend), so only bytes that were shown for review and confirmed can go out. The record
+// carries `ready: true` while the module holds its bytes; a restart empties the module and the flag.
+//   - accepted          -> tracked to final as any send;
+//   - busy again        -> kept, same state;
+//   - any other answer  -> today's handling: 'unknown', coins held until a proof frees them (src/nodus/coin-proofs.js);
+//   - record final      -> the module's copy is wiped (src/adapters/nodus.js checkNodusActivity).
 import { isNodusBusy } from './client.js';
 import { terminal } from '../activity.js';
 
@@ -34,52 +30,51 @@ export const NODUS_UNCERTAIN_NOTE = 'Broadcast outcome uncertain. Tracking the s
 export const NODUS_SUBMITTED_NOTE = 'Broadcast submitted; awaiting confirmation.';
 
 // After the first submission of `record`'s envelope failed with `error`:
-// when the node answered busy for THIS record's envelope, keep its signed
-// bytes on the record, leave it pending and return true. Otherwise change
-// nothing and return false (the caller applies today's handling).
+// when the node answered busy for THIS record's envelope (the error names its intent id), mark the record ready — the
+// module kept the bytes — leave it pending and return true. Otherwise change nothing and return false (the caller
+// applies today's handling).
 export function keepBusyEnvelope(record, error) {
   if (!record || terminal(record.status) || !isNodusBusy(error)) return false;
-  if (!(error.envelope instanceof Uint8Array) || error.envelope.length === 0 || error.intentId !== record.hash) return false;
-  record.envelope = error.envelope;
+  if (error.intentId !== record.hash) return false;
+  record.ready = true;
   record.status = 'pending';
   record.note = busyReadyText(record.kind);
   return true;
 }
 
 // Whether `row` offers "Try again" now.
-export const canResubmit = row => !!row && row.envelope instanceof Uint8Array && row.envelope.length > 0 && !terminal(row.status);
+export const canResubmit = row => !!row && row.ready === true && !terminal(row.status);
 
-// Drops the kept bytes of a record that became final (included or expired).
+// Forgets the ready mark of a record that became final (included, expired, ...).
 export function dropSettledEnvelope(row) {
-  if (row && row.envelope !== undefined && terminal(row.status)) delete row.envelope;
+  if (row && row.ready !== undefined && terminal(row.status)) delete row.ready;
 }
 
-// Sends the kept bytes of `record` again through `submit` (envelope ->
-// Promise<{ accepted, message? }>, the NODUS client's submit) and applies the
-// outcome to the record. Resolves { outcome, error?, message? } with outcome
-//   'sent'     accepted: bytes dropped, note "submitted";
-//   'busy'     answered busy again: bytes kept, status unchanged;
-//   'refused'  refused or failed otherwise: bytes dropped, 'unknown';
-//   'settled'  the record is already final: bytes dropped, nothing sent;
-//   'none'     no kept bytes: nothing sent.
-export async function resubmitKept(record, submit) {
-  if (!record || !(record.envelope instanceof Uint8Array)) return { outcome: 'none' };
-  if (terminal(record.status)) { delete record.envelope; return { outcome: 'settled' }; }
-  const envelope = record.envelope;
+// Sends the kept bytes of `record` again through `resend` (intent id -> Promise<{ accepted, message? }>, the NODUS
+// client's resend over the main session) and applies the outcome to the record. Resolves { outcome, error?, message? }
+// with outcome
+//   'sent'     accepted: note "submitted";
+//   'busy'     answered busy again: kept, status unchanged;
+//   'refused'  refused or failed otherwise: 'unknown', the coins stay held;
+//   'settled'  the record is already final: nothing sent;
+//   'none'     the module holds no bytes for it: nothing sent.
+export async function resubmitKept(record, resend) {
+  if (!record || record.ready !== true) return { outcome: 'none' };
+  if (terminal(record.status)) { delete record.ready; return { outcome: 'settled' }; }
   let result;
-  try { result = await submit(envelope); }
+  try { result = await resend(record.hash); }
   catch (error) {
     if (isNodusBusy(error)) {
       // The record may have become final while the node was asked.
-      if (terminal(record.status)) { delete record.envelope; return { outcome: 'settled' }; }
+      if (terminal(record.status)) { delete record.ready; return { outcome: 'settled' }; }
       record.note = busyReadyText(record.kind);
       return { outcome: 'busy', error };
     }
-    delete record.envelope;
+    delete record.ready;
     if (!terminal(record.status)) { record.status = 'unknown'; record.note = NODUS_UNCERTAIN_NOTE; }
     return { outcome: 'refused', error };
   }
-  delete record.envelope;
+  delete record.ready;
   if (result?.accepted === true) {
     if (!terminal(record.status)) record.note = NODUS_SUBMITTED_NOTE;
     return { outcome: 'sent' };

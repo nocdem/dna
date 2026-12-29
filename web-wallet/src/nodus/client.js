@@ -44,7 +44,13 @@
 //                                `tokenCoins: [{ nullifier, amount, tokenId }]`
 //                                (pinned tokens' coins) and `tokens: [{
 //                                tokenId, listed, truncated }]` (TOKEN_OPS).
-//     buildAndSign({ to, tokenId, amount, expiryHeight, coins })
+//     buildAndSign({ to, tokenId, amount, expiryHeight, coins, expiryBase?, gasPrice? })
+//                                (stakeBuild, hf6Build, nameBuild and evmBuild
+//                                take `expiryBase` and `gasPrice` too: the
+//                                verified height the expiry counts from and
+//                                the proven price of a gas unit, decimal
+//                                text; a build whose node reports another
+//                                price fails with `error.gasMismatch`.)
 //                                `tokenId` is REQUIRED: the explicit all-zero
 //                                id (128 zeros) = NODUS; anything else is
 //                                refused (a pinned token goes through
@@ -300,6 +306,11 @@ const COMPAT_OPS = ['rulesetCompat'];
 // synchronous (it reads statics: never reaches emscripten_sleep),
 // tokenBuildAndSign is queued like buildAndSign.
 const TOKEN_OPS = ['tokenPins', 'tokenBuildAndSign'];
+// OPTIONAL (package W2, plan 6.4 points 5 and 6, 6.8, 9.1 — shapes in src/nodus/send-module.js): a proof carried as
+// received, the kept signed bytes of a payment (sent again by intent id only) and the second session. A module
+// without all of them still unlocks and sends; this client then answers "not available" and the wallet frees no
+// coin and calls no payment expired (src/nodus/coin-proofs.js).
+const PROOF_OPS = ['stateProof', 'resend', 'keptHas', 'keptDrop', 'secondOpen', 'secondClose'];
 const U32_DEC = /^(0|[1-9]\d{0,9})$/;
 // A page request, checked: `limit` 1..NODUS_HISTORY_MAX_LIMIT (default
 // NODUS_HISTORY_LIMIT); `before` (optional) the cursor { h, i, q } of
@@ -465,7 +476,7 @@ export const isNodusBusy = error => error?.busy === true;
 // lock; reentrant lock calls and a throwing host cannot skip the wipe.
 export function createNodusClient({ factory, onState, onBeforeLock, steps, setInterval: every = globalThis.setInterval, clearInterval: stopEvery = globalThis.clearInterval, setTimeout: after = globalThis.setTimeout, clearTimeout: stopAfter = globalThis.clearTimeout } = {}) {
   if (typeof factory !== 'function') throw new Error('The Nodus send module is not available.');
-  let module, state = 'idle', stopped = false, started = false, timer, inFlight, tickQueued = false, fingerprint, chainId, claimable = false, stakeable = false, stakingRules, hf6able = false, hf6Rules, connectable = false, nameable = false, registrable = false, vaultable = false, splittable = false, connecting, evmGen = 0, evmBuildable = false, evmReadable = false, historyReadable = false, compatReadable = false, tokenable = false;
+  let module, state = 'idle', stopped = false, started = false, timer, inFlight, tickQueued = false, fingerprint, chainId, claimable = false, stakeable = false, stakingRules, hf6able = false, hf6Rules, connectable = false, nameable = false, registrable = false, vaultable = false, splittable = false, connecting, evmGen = 0, evmBuildable = false, evmReadable = false, historyReadable = false, compatReadable = false, tokenable = false, proofable = false, verifier = null;
   // The connection step running now ({ name, handle }) and whether the first
   // keepalive after 'ready' is still to be logged.
   let currentStep, firstTick = false;
@@ -710,6 +721,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     historyReadable = ADDR_HISTORY_OPS.every(name => typeof loaded[name] === 'function');
     compatReadable = COMPAT_OPS.every(name => typeof loaded[name] === 'function');
     tokenable = TOKEN_OPS.every(name => typeof loaded[name] === 'function');
+    proofable = PROOF_OPS.every(name => typeof loaded[name] === 'function');
   }
   // Smart contracts only where the node runs the EVM generation: a node
   // that has not voted the EVM in (or does not say) offers neither group
@@ -812,6 +824,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
   const noHf6 = () => new Error('Witness and storage roles are not available in this wallet version.');
   const hf6Call = op => (args, options) => hf6able ? call(op)(args, options) : Promise.reject(noHf6());
   const noMessages = () => new Error('Messages is not available in this wallet version.');
+  const proofCall = op => (args, options) => proofable ? call(op)(args, options) : Promise.reject(new Error('Checking a payment by proof is not available in this wallet version.'));
   const nameCall = op => (args, options) => nameable ? call(op)(args, options) : Promise.reject(new Error('Chain names are not available in this wallet version.'));
   const registerCall = op => (args, options) => registrable ? call(op)(args, options) : Promise.reject(new Error('Registering a chain name is not available in this wallet version.'));
   const vaultCall = op => (args, options) => vaultable ? call(op)(args, options) : Promise.reject(new Error('Shared vaults are not available in this wallet version.'));
@@ -855,6 +868,25 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     tokenPins() { return tokenable && state === 'ready' && module ? module.tokenPins() : []; },
     tokenBuildAndSign: (args, options) => tokenable ? call('tokenBuildAndSign')(args, options) : Promise.reject(new Error('Tokens are not available in this wallet version.')),
     submit: call('submit'),
+    // What the page gives every build that spends coins (src/adapters/nodus.js senderBasis: prepare, prepareStake, prepareHf6,
+    // prepareName and the smart-contract builds) to judge the connected node's height, price and the payments waiting for a check:
+    // { heights: async () => BigInt | null, gasPrice: async ({ force }) => BigInt | null, entryNode: () => boolean,
+    //   isEntry: fp => boolean, isProven: coin => boolean, unresolved: () => number, proofs }.
+    // `gasPrice()` is the proven price of a gas unit, the one remembered from the last list refresh when there is one;
+    // `gasPrice({ force: true })` proves the settings again. `proofs.book` holds the coins the wallet proved (the height each
+    // input was proven at goes into its record when it is made).
+    // Set by the surface that owns the node list; null where there is none (the node's own tip is used, marked).
+    get verifier() { return verifier; },
+    setVerifier(next) { verifier = next && typeof next === 'object' ? next : null; },
+    // Proofs, kept signed bytes and the second session (PROOF_OPS): whether the module offers them, and the calls
+    // (queued like every other; one operation at a time in the module).
+    get proofable() { return proofable && state === 'ready'; },
+    stateProof: proofCall('stateProof'),
+    resend: proofCall('resend'),
+    keptHas: proofCall('keptHas'),
+    keptDrop: proofCall('keptDrop'),
+    secondOpen: proofCall('secondOpen'),
+    secondClose: proofCall('secondClose'),
     scanConfirm: call('scanConfirm'),
     rulesetInfo: (options) => call('rulesetInfo')(undefined, options),
     // Update notice (COMPAT_OPS): the module's compatibility with the node's

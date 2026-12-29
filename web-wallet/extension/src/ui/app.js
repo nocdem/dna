@@ -23,7 +23,7 @@ export async function mountWalletPage({ document = globalThis.document, window =
   const navigation = document.getElementById('wallet-navigation'), status = document.getElementById('wallet-status');
   logPageErrors(window);
   if (renderEntry) { const boot = document.createElement('p'); boot.id = 'wallet-boot-status'; boot.className = 'hint'; boot.setAttribute('role', 'status'); boot.textContent = 'Loading wallet…'; root.replaceChildren(boot); }
-  let page = 'home', receiveNetwork, fields, revealed, busy = false, disposed = false, revision = 0, closeAsked = false;
+  let proofRound, page = 'home', receiveNetwork, fields, revealed, busy = false, disposed = false, revision = 0, closeAsked = false;
   let sendChain, sendReview, stopSendReview;
   let portfolioText, openScreen;
   // One-shot: the next open-wallet mount starts on Connect (the address asked for it, or a notification click did while
@@ -93,6 +93,11 @@ export async function mountWalletPage({ document = globalThis.document, window =
     let state = await ui.refresh();
     if (disposed) return;
     showNodes(state);
+    // A proof round of the listed coins ended with a change (src/background/nodus.js proofsEnded): the history page is read again,
+    // so that a received line that was "being checked" shows what is proven now.
+    const round = state.nodusProofRound ?? 0, roundMoved = proofRound !== undefined && round !== proofRound;
+    proofRound = round;
+    if (roundMoved && state.isUnlocked && page === 'nodus-history') void run(() => ui.loadNodusHistory());
     if (state.isUnlocked && page === 'chain-history' && previousNetworks &&
       previousNetworks[receiveNetwork] !== state.networks?.[receiveNetwork]) {
       await ui.loadSolanaTronHistory(receiveNetwork); state = ui.state;

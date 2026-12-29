@@ -66,7 +66,11 @@ export function chainBalances(chain, rows, observedAt = Date.now(), assets = ASS
     try {
       if (matches.length !== 1 || matches[0].error) throw new Error();
       const units = balanceUnits(matches[0].balance, asset.decimals);
-      return [asset.key, { state: 'ready', units, observedAt }];
+      // `checking` (src/adapters/nodus.js balances): the part of the sum that is not proven yet. It counts only as a part of the
+      // sum: an invalid, zero or larger value is left out.
+      let checking = 0n;
+      if (matches[0].checking !== undefined) { try { checking = balanceUnits(matches[0].checking, asset.decimals); } catch { checking = 0n; } }
+      return [asset.key, { state: 'ready', units, observedAt, ...(checking > 0n && checking <= units ? { checking } : {}) }];
     } catch {
       // `unavailable`: the row's reader says the asset itself cannot be used
       // right now (a pinned token whose chain metadata does not equal the
@@ -181,7 +185,10 @@ export function portfolioSnapshot(balances, quotes, now = Date.now(), assets = A
       return { ...asset, state: 'unsupported', balance: last ? formatUnits(last.units, asset.decimals) : null,
         ...(last ? { units: last.units, keptAt: last.observedAt } : {}), usd: null, positive: false, priceMissing: false };
     }
-    const balance = balances[asset.key] || { state: 'idle' }, quote = quotes[asset.key];
+    // `checking`: the part of a read balance that is not proven yet (src/adapters/nodus.js balances). It is shown only with a
+    // balance that was read now; a kept (last read) balance shows nothing of it.
+    const { checking: unproven, ...balance } = balances[asset.key] || { state: 'idle' };
+    const quote = quotes[asset.key];
     const priced = asset.priceId !== undefined;
     const freshBalance = balance.state === 'ready' && now - balance.observedAt <= maxAge && balance.observedAt <= now;
     const freshPrice = quote && now - quote.observedAt <= PRICE_MAX_AGE && quote.observedAt <= now + 60000;
@@ -200,6 +207,7 @@ export function portfolioSnapshot(balances, quotes, now = Date.now(), assets = A
     const keptUsd = keptPrice ? last.units * keptPrice.units / (10n ** BigInt(asset.decimals)) : null;
     return { ...asset, ...balance, state: balance.state === 'ready' && !freshBalance ? 'stale' : balance.state,
       balance: freshBalance ? formatUnits(balance.units, asset.decimals) : last ? formatUnits(last.units, asset.decimals) : null,
+      ...(freshBalance && typeof unproven === 'bigint' && unproven > 0n ? { checking: formatUnits(unproven, asset.decimals) } : {}),
       ...(last ? { units: last.units, keptAt: last.observedAt } : {}), usd: usd ?? keptUsd,
       ...(keptUsd !== null && usd === null ? { keptUsd: true, keptPriceAt: keptPrice.observedAt } : {}),
       positive: freshBalance && balance.units > 0n, priceMissing: priced && freshBalance && balance.units > 0n && !freshPrice };

@@ -11,6 +11,9 @@ import { createWalletUi } from '../src/ui/wallet-ui.js';
 import { mountWalletPage } from '../src/ui/app.js';
 import { renderNodusSiteApproval } from '../src/ui/nodus-site-screens.js';
 import log from 'loglevel';
+import { ENTRY_FP, lightStandIn } from '../../test/nodus-mock-module.js';
+import { identityKeyFor, serializeIdentity } from '../../src/activity-storage.js';
+import { IDENTITY_KEY, VAULT_KEY, parseVault } from '../../src/vault.js';
 
 // Node >=22.14, installed pinned packages and committed derivation WASM.
 // In-memory storage/module/window fixtures; no network or output artifacts.
@@ -24,8 +27,13 @@ const account = { address, publicKey: `0x${publicKey}` };
 function event() { const listeners = new Set(); return { addListener(fn) { listeners.add(fn); }, removeListener(fn) { listeners.delete(fn); } }; }
 function deferred() { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; }
 let backgroundModule, nextId = 0;
+// `names` (optional): the module's nameOf. A session with names is at a built-in ENTRY node (as the real module reports it) and has the
+// light client's stand-in (test/nodus-mock-module.js lightStandIn) and the module's proof group, so a name answered by the node is
+// proven in the background (package W2, plan section 9 row "Address to name"). `light.waitName`: the light client has no header yet,
+// so no name proof ends.
 async function setup(t, { names } = {}) {
   const values = {}, calls = [], logs = [], windows = [], state = {};
+  const light = names ? lightStandIn({ tip: '10' }, []) : null;
   const fixture = {
     runtime: { id: 'nodus-site-test', onConnect: event(), getManifest: () => ({ version: '0.1.132' }), getURL: path => `chrome-extension://nodus-site-test/${path}` },
     storage: { async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, structuredClone(values[key])])); },
@@ -44,8 +52,9 @@ async function setup(t, { names } = {}) {
       async rulesetInfo() { return { generation: '1', tip: '1', gen2Height: '0' }; },
       cancel() {}, lock() {}, release() {}, memory: { buffer: new ArrayBuffer(64) },
       // Chain-name reads exist only when a test passes `names` (nameOf), so every other test keeps a module without them.
-      ...(names ? { nameOf: names.nameOf, nameLookup: async () => ({ found: false, committedHeight: '1' }), profileAddress: async () => ({ found: false, committedHeight: '1' }) } : {}),
-    }) },
+      ...(names ? { nameOf: names.nameOf, nameLookup: async () => ({ found: false, committedHeight: '1' }), profileAddress: async () => ({ found: false, committedHeight: '1' }),
+        serverFingerprint() { return ENTRY_FP; }, ...light.module } : {}),
+    }), ...(names ? { createList: light.createList } : {}) },
   };
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request.'); });
   for (const method of ['info', 'debug', 'error']) t.mock.method(log, method, (...args) => logs.push(args));
@@ -99,8 +108,11 @@ async function setup(t, { names } = {}) {
     assert.deepEqual((await request).result, [name ? { ...account, name } : account]);
   }
   t.after(async () => { engines.forEach(engine => engine.destroy()); await background.destroy(); });
-  return { background, site, senderSite, nextApproval, connect, calls, logs, windows, values, state };
+  return { background, site, senderSite, nextApproval, connect, calls, logs, windows, values, state, light };
 }
+const settle = async (rounds = 40) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve)); };
+// a name the node answers, with the height it was registered at (the proof needs it)
+const named = (name, extra = {}) => ({ found: true, name, committedHeight: '5', registeredHeight: '3', ...extra });
 
 // Decision 2026-10-28-extension-nodus-site-signing.md:20: disk pages cannot
 // obtain the Nodus identity or sign, including through generic permissions.
@@ -449,8 +461,9 @@ test('notification shows the Nodus origin and full message with working approval
 // requestData.accountName, while the signed bytes (requestData.data) and text are untouched. Can falsely pass if
 // accountName were filled from anything but the lookup; the fallback tests below cover the opposite case.
 test('Nodus signature approval carries the confirmed own chain name and the unchanged signed data', async t => {
-  const f = await setup(t, { names: { nameOf: async () => ({ found: true, name: 'alice', committedHeight: '5' }) } }), remote = f.site();
+  const f = await setup(t, { names: { nameOf: async () => named('alice') } }), remote = f.site();
   await f.connect(remote, 'alice');
+  await settle();   // the proof of the name ran on in the background: now it is the confirmed name
   assert.deepEqual(await f.background.nodus.getOwnName(), { found: true, name: 'alice' });
   const request = remote.request('nodus_signMessage', ['hello', address]), pending = await f.nextApproval(request);
   assert.equal(pending.requestData.accountName, 'alice');
@@ -476,8 +489,8 @@ test('Nodus signature approval does not wait for a chain-name read and shows the
   assert.equal(pendingFirst.requestData.accountName, '');
   assert.equal(asked.length, 2); assert.deepEqual(asked[1], { owner: address });
   f.background.approvals.reject(pendingFirst.id); assert.equal((await first).error.code, 4001);
-  answers[1].resolve({ found: true, name: 'alice', committedHeight: '5' });
-  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  answers[1].resolve(named('alice'));
+  await settle();   // the name is proven in the background and is then the confirmed name
   const second = remote.request('nodus_signMessage', ['two', address]), pendingSecond = await f.nextApproval(second);
   assert.equal(pendingSecond.requestData.accountName, 'alice'); assert.equal(asked.length, 2);
   f.background.approvals.reject(pendingSecond.id); assert.equal((await second).error.code, 4001);
@@ -485,8 +498,8 @@ test('Nodus signature approval does not wait for a chain-name read and shows the
 
 // Proves the site's FIRST account answer (nodus_requestAccounts) carries the chain name (operator 2026-11-14: the
 // swap site showed the ID on the first connect and the name only after a reload): with the connection ready, the answer
-// starts one own-name read, waits for it and carries { name: 'alice' }; a later answer uses the confirmed name without
-// another lookup. Can falsely pass if the answer were read after the lookup by chance: the lookup answers only after the
+// starts one own-name read, waits for the NODE'S answer (never for the proof of the name) and carries { name: 'alice' } when the
+// answer is an entry node's; a later answer uses the name without another lookup. Can falsely pass if the answer were read after the lookup by chance: the lookup answers only after the
 // connect request is pending, and the count of lookups is checked.
 test('the site\'s first account answer waits for the own-name read and carries the chain name', async t => {
   const answer = deferred(), asked = [];
@@ -497,7 +510,7 @@ test('the site\'s first account answer waits for the own-name read and carries t
   for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(asked.length, 1, 'the answer started one own-name read');
   assert.equal(settled, false, 'the answer waits for the read in flight');
-  answer.resolve({ found: true, name: 'alice', committedHeight: '5' });
+  answer.resolve(named('alice'));
   const accounts = (await request).result;
   assert.equal(accounts.length, 1); assert.equal(accounts[0].address, address); assert.equal(accounts[0].name, 'alice');
   assert.deepEqual((await remote.request('nodus_requestAccounts')).result, accounts);
@@ -521,6 +534,79 @@ test('Nodus signature approval shows no name when none is confirmed', async t =>
   for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual((await remote.request('nodus_requestAccounts')).result, [account], 'an answer of no name: no name field, no new read');
   assert.equal(asked, 3);
+});
+
+// Package W2 (plan section 9 row "Address to name"; operator 2026-11-14, swap site first connect). A light client with no header yet
+// holds no proof back from the first answer: the answer carries the entry node's name at once, the proof stays open, and the
+// signature window (confirmed names only) shows the address. Can falsely pass if the answer came after the proof: the light
+// client's stand-in answers "no header" for ever (frozen timers), so the proof cannot end in this test.
+test('the first account answer does not wait for a proof: a light client with no header yet holds it up not at all', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const asked = [];
+  const f = await setup(t, { names: { nameOf: async args => { asked.push(args); return named('alice'); } } }), remote = f.site();
+  f.light.noHeader = true;
+  await f.connect(remote, 'alice');
+  assert.equal(asked.length, 1, 'one lookup');
+  const request = remote.request('nodus_signMessage', ['one', address]), pending = await f.nextApproval(request);
+  assert.equal(pending.requestData.accountName, '', 'the name is not proven: the signature window shows the address');
+  f.background.approvals.reject(pending.id); assert.equal((await request).error.code, 4001);
+  assert.equal(asked.length, 1, 'the proof still waits for its header: no second lookup');
+});
+
+// The first answer may carry an entry node's word before the proof. Proves: once the proof has shown that name to be false, a site gets no
+// name any more in this session, although the node goes on naming it. Fails on the code before the change (every later answer asked
+// the node again and carried its word). Can falsely pass if the proof had not run: the first answer carries the name, and the node is
+// asked a second time.
+test('a name the proof has shown to be false goes to no site any more', async t => {
+  const asked = [];
+  const f = await setup(t, { names: { nameOf: async args => { asked.push(args); return named('alice'); } } }), remote = f.site();
+  f.light.nameState = 'OTHER';
+  await f.connect(remote, 'alice');
+  await settle();   // the proof has answered: the name belongs to somebody else
+  assert.deepEqual((await remote.request('nodus_requestAccounts')).result, [account]);
+  assert.ok(asked.length >= 2, 'the node still says it');
+  await assert.rejects(f.background.nodus.getOwnName(), /could not be checked/, 'the wallet\'s own page shows it neither');
+  const request = remote.request('nodus_signMessage', ['one', address]), pending = await f.nextApproval(request);
+  assert.equal(pending.requestData.accountName, '', 'the signature window never showed it');
+  f.background.approvals.reject(pending.id); assert.equal((await request).error.code, 4001);
+});
+
+// A name that was PROVEN is kept with the saved identity as proven and is the confirmed name at the next unlock at once, with no
+// lookup (a chain name is permanent, docs/plans/decisions/2026-10-02-onchain-names.md item 4).
+test('a kept proven name is the confirmed name at the next unlock, without a lookup', async t => {
+  const asked = [];
+  const f = await setup(t, { names: { nameOf: async args => { asked.push(args); return named('alice'); } } }), remote = f.site();
+  await f.connect(remote, 'alice');
+  await settle();   // proven and kept
+  await f.background.lock();
+  const before = asked.length;
+  await f.background.unlock(password, options);
+  const deadline = performance.now() + 2000;
+  while (f.background.nodus.getState().state !== 'ready') { assert.ok(performance.now() < deadline); await new Promise(resolve => setImmediate(resolve)); }
+  assert.equal(await f.background.nodus.accountName(address), 'alice', 'confirmed at once');
+  assert.deepEqual((await remote.request('nodus_requestAccounts')).result, [{ ...account, name: 'alice' }], 'the site (allowed before) gets it at once');
+  const request = remote.request('nodus_signMessage', ['again', address]), pending = await f.nextApproval(request);
+  assert.equal(pending.requestData.accountName, 'alice', 'the signature window shows it at once');
+  f.background.approvals.reject(pending.id); assert.equal((await request).error.code, 4001);
+  assert.equal(asked.length, before, 'no lookup was needed');
+});
+
+// A kept name without the mark (a record of an earlier version: a node's word, never proven) is shown as last known only and is not
+// used in the signature window.
+test('a kept name without the proof mark is not used in the signature window', async t => {
+  const f = await setup(t, { names: { nameOf: async () => ({ found: false, committedHeight: '5' }) } }), remote = f.site();
+  await f.connect(remote);
+  const id = parseVault(f.values[VAULT_KEY]).id;
+  await f.background.lock();
+  f.values[IDENTITY_KEY] = await serializeIdentity(id, { name: 'alice', addresses: { nodus: address } }, await identityKeyFor(phrase, id));
+  await f.background.unlock(password, options);
+  const deadline = performance.now() + 2000;
+  while (f.background.nodus.getState().state !== 'ready') { assert.ok(performance.now() < deadline); await new Promise(resolve => setImmediate(resolve)); }
+  assert.equal(f.background.nodus.getState().keptOwnName, 'alice', 'it is shown as last known');
+  assert.deepEqual((await remote.request('nodus_requestAccounts')).result, [account], 'the site gets no name');
+  const request = remote.request('nodus_signMessage', ['one', address]), pending = await f.nextApproval(request);
+  assert.equal(pending.requestData.accountName, '');
+  f.background.approvals.reject(pending.id); assert.equal((await request).error.code, 4001);
 });
 
 // Proves the signature window: confirmed name -> "Account" shows the name and "Address" the address; no name ->

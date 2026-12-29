@@ -26,6 +26,7 @@ import { readFileSync } from 'node:fs';
 import {
   createNodeBook, createNodeList, isPublicIPv4, ATTEMPT_ADDRESSES, KEEP_SECONDS, BAD_SECONDS, MAX_LEARNED, GOOD_TARGET, SESSIONS_AT_LEARNED_NODES,
   NODE_TEXTS, networkNotice, sendingWaits, nodesBoxRows, mountNodesBox,
+  PRICE_KEEP_BLOCKS,
 } from '../src/nodus/node-book.js';
 import { NODE_STATE_STRINGS, updateNoticeOfNodeList, createNetworkNotice, UPDATE_WALLET_TEXT } from '../src/nodus/update-notice.js';
 import { NETWORK_STATE } from '../src/nodus/light.js';
@@ -1289,4 +1290,20 @@ test('12: carryAttackRecords carries only the records that are not cleared, each
   assert.equal(await carryAttackRecords(from, to), 1);
   assert.deepEqual((await to.load()).records.map(r => [r.seq, [...r.bytes], r.cleared]), [[5, [6], false], [6, [8], false]]);
   assert.equal(await carryAttackRecords(await make(), to), 0);
+});
+
+// The remembered price of a gas unit (plan section 9, row "Gas price"): it counts for 24 epochs of blocks after the block it was
+// proven for, measured with the newest verified block. Fails on the code before the change: a price from any time ago counted as
+// proven, so a node that went on naming a price from before a vote was believed as long as the list was not refreshed.
+// Can falsely pass if the fake light's trusted block were not the one the controller reads (the first assertion would then fail).
+test('a remembered price is proven again when it is older than 24 epochs of blocks, and is not used without a verified block', async () => {
+  const { list } = setup();
+  await list.start();
+  list.notePrice(121n, 100);
+  assert.equal(list.rememberedPrice(), null, 'no verified block yet: its age cannot be measured');
+  await list.afterReady({ fingerprint: pin(2) });
+  const seen = async height => { FakeLight.instances.at(-1).trusted = { height, time: T0 }; const out = await list.withLight(async () => list.rememberedPrice()); return out.value; };
+  assert.equal(await seen(100 + PRICE_KEEP_BLOCKS), 121n);
+  assert.equal(PRICE_KEEP_BLOCKS, 17280);
+  assert.equal(await seen(101 + PRICE_KEEP_BLOCKS), null);
 });

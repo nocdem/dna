@@ -38,7 +38,7 @@
 import { Interface, decodeRevert } from './abi.js';
 import { bytesToHex, evmAddressFromFingerprint, parseAddress, toChecksumAddress } from './address.js';
 import { formatRaw, formatWei, weiToWord } from './units.js';
-import { NODUS_REVIEW_MS, expiryCapRows, expiryHeightFor, parseBalance, parseCoins, parseRulesetInfo, parseTip } from '../adapters/nodus.js';
+import { NODUS_REVIEW_MS, builtCoins, expiryCapRows, expiryHeightFor, parseBalance, parseCoins, parseRulesetInfo, parseTip, senderBasis } from '../adapters/nodus.js';
 
 const HEX64 = /^[0-9a-f]{64}$/, HEX128 = /^[0-9a-f]{128}$/, RAW = /^(0|[1-9]\d{0,19})$/;
 const OPS = Object.freeze(['call', 'create', 'deposit', 'withdraw', 'redeem']);
@@ -99,7 +99,9 @@ export function decodeEvmBuilt(built) {
     nonce: d.op === 'redeem' ? null : raw(d.nonce, 'nonce'), units: raw(d.units, 'resource ceiling'),
     amount: isVm ? (d.amount === '' ? 0n : (() => { throw invalid(); })()) : raw(d.amount, 'amount'), dest: d.dest, ticketId: d.ticketId, dataLength: d.dataLength,
     fee: raw(d.fee, 'network fee'), change: raw(d.change, 'change amount'), expiryHeight: raw(d.expiryHeight, 'expiry height'),
-    created
+    // `created` above is the address of a new contract; the coins the transaction creates (its change) and its refund coin are
+    // `proofCoins` (src/adapters/nodus.js builtCoins: { created, refund }, or none)
+    created, proofCoins: builtCoins(built)
   };
 }
 
@@ -201,6 +203,10 @@ export class EvmAccount {
     const valueWei = req.valueWei ?? 0n;
     if (typeof valueWei !== 'bigint' || valueWei < 0n) throw new Error('Invalid value.');
     if (!isVm && (data.length || valueWei !== 0n)) throw new Error('Contract data was given for a transfer.');
+    // the expiry counts from the verified height and the build takes the proven price (src/adapters/nodus.js senderBasis); more
+    // payments waiting for their check than a saved record can hold are refused before anything is built
+    const basis = senderBasis(this.client);
+    basis.refuseTooMany();
     // the nonce: the account's current one (one pending per sender)
     const acct = await this.account();
     let gasLimit = req.gasLimit, units = req.units ?? 0n;
@@ -225,20 +231,22 @@ export class EvmAccount {
     }
     if (isVm && (typeof gasLimit !== 'bigint' || gasLimit <= 0n)) throw new Error('Invalid gas limit.');
     const { spendable } = parseBalance(await this.client.balance());
-    const listing = await this.client.list();
+    const listing = await basis.seen(() => this.client.list());
     const coins = parseCoins(listing);
     if (coins.length === 0 && spendable > 0n) throw new Error('Your coin list could not be read. Nothing was sent; try again later.');
-    const ruleset = parseRulesetInfo(await this.client.rulesetInfo());
-    const tip = parseTip(listing.tip), expiryHeight = expiryHeightFor(tip, ruleset);
+    const ruleset = parseRulesetInfo(await basis.seen(() => this.client.rulesetInfo()));
+    const tip = parseTip(listing.tip), base = await basis.height(tip), expiryHeight = expiryHeightFor(base, ruleset, tip);
+    await basis.price();
     const locked = this.lockedInputs();
     const candidates = coins.filter(c => !locked.has(c.nullifier));
     if (candidates.length === 0) throw new Error(locked.size ? 'Your coins are held by a pending transaction. Wait for it to be included or to expire.' : 'Insufficient NODUS balance for the network fee.');
-    const d = decodeEvmBuilt(await this.client.evmBuild({
+    const d = decodeEvmBuilt(await basis.build(extra => this.client.evmBuild({
       op, to: op === 'call' ? req.to : '', valueWei: weiToWord(valueWei), gasLimit: isVm ? gasLimit.toString() : '0',
       nonce: acct.nonce.toString(), data, accessList: req.accessList ?? [], amount: (req.amountRaw ?? 0n).toString(),
       dest: req.dest ?? '', ticketId: req.ticketId ?? '', units: units.toString(), estimateUnits: estimateUnits.toString(),
-      estimateGas: estimateGas.toString(), expiryHeight: expiryHeight.toString(), coins: candidates
-    }));
+      estimateGas: estimateGas.toString(), expiryHeight: expiryHeight.toString(), coins: candidates, ...extra
+    })));
+    basis.finish('transaction');
     // The signed envelope must be exactly what was requested.
     const same = d.op === op && d.chainId === this.client.chainId && d.expiryHeight === expiryHeight &&
       (op === 'redeem' || d.nonce === acct.nonce) && (!isVm || (d.valueWei === valueWei && d.gasLimit === gasLimit && d.dataLength === data.length)) &&
@@ -264,10 +272,12 @@ export class EvmAccount {
     if (op === 'redeem') review.push(['Ticket', d.ticketId]);
     review.push(...(req.extraRows || []));
     review.push(['Network fee (most it can cost)', nodusText(d.fee)], ['Resource ceiling', `${d.units} units`], ['Change back to you', nodusText(d.change)],
-      ['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(tip, d.expiryHeight, ruleset), ['Chain ID', d.chainId]);
+      ['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(base, d.expiryHeight, ruleset), ...basis.rows(), ['Chain ID', d.chainId]);
+    // From rule-set generation 7 a transaction the network refuses while running it pays its fee as well (nodus_witness_v2_apply.c
+    // :7849-7860, decision 2026-09-25-failed-tx-pays-fee.md): "nothing is charged" is not true for a transfer any more
     review.push(isVm
       ? ['Fee note', 'The whole fee shown is charged once the network runs this transaction, even if the contract rejects it; unused gas is not refunded.']
-      : ['Fee note', 'If the network refuses this transaction, nothing is charged.']);
+      : ['Fee note', 'The network fee may be charged even if the transaction fails.']);
     if (listing.truncated === true) review.push(['Coin list', 'Your coin list may be incomplete; only the coins listed are used.']);
 
     let used = false, settled, timer;
@@ -297,7 +307,8 @@ export class EvmAccount {
           if (Date.now() >= expiresAt) throw new Error('Review expired. Prepare it again.');
           if (typeof onBroadcast !== 'function') throw new Error('This transaction cannot be recorded in Activity. Nothing was sent.');
           // the record is durable before the envelope leaves the browser
-          await onBroadcast({ hash: d.intentId, expiryHeight: d.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...d.inputs] });
+          // d.created is the address of a new contract; the record takes the list of coins from d.proofCoins instead
+          await onBroadcast(basis.details({ decoded: { intentId: d.intentId, expiryHeight: d.expiryHeight, inputs: d.inputs, ...d.proofCoins }, tip, coins, proofKind: 'evm' }));
         } catch (error) { settle(); throw error; }
         // From here the envelope may reach the network: the next
         // transaction of this account waits for this one's receipt or

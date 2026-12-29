@@ -18,7 +18,7 @@ test('names reject taken names and return decoded registration reviews', async t
   assert.equal((await nodus.quoteName('taken')).status, 'taken'); await assert.rejects(nodus.prepareName('taken'), /already registered/);
   const review = await nodus.prepareName('available'); assert.ok(review.review.some(([label, value]) => label === 'Name' && value === 'available'));
   nodus.cancelSend(review.id);
-  ownsName = true; assert.deepEqual(await nodus.getOwnName(), { found: true, name: 'publicname' });
+  ownsName = true; assert.deepEqual(await nodus.getOwnName(), { found: true, name: 'publicname', reportedByOne: true }, 'no light client here: the word of one node, marked');
   const bare = await walletSession(t); assert.equal(bare.nodus.getState().registrable, false);
   await assert.rejects(bare.nodus.prepareName('available'), /not available/);
 });

@@ -61,7 +61,10 @@ function fakeClient({ over = {}, nameOf } = {}) {
   const api = {
     num(name, _types, values) {
       log.push({ name, args: values || [] });
-      calls.push(name); last = name; args = values || [];
+      calls.push(name);
+      // synchronous, sets three fields and leaves the result of an operation that is still running alone (connect/nc_wasm.c nc_own_set)
+      if (name === 'nc_own_set') return 0;
+      last = name; args = values || [];
       if (name === 'nc_words_alloc' || name === 'nc_group_in_alloc') return 64;
       if (name === 'nc_lock' || name === 'nc_error_busy') return 0;
       if (!answers[name]) unknown.push(name);
@@ -143,6 +146,56 @@ test('headless session reports its unread total, drops it on read and reports cl
   assert.deepEqual(session.unread(), { count: 0, caughtUp: true });
   session.close();
   assert.deepEqual(session.unread(), { count: 0, caughtUp: false });
+});
+
+// A name is proven against a block, which can take up to a minute. Proves on the real session: the PROOF of the own name, which never
+// comes here, and a contact's lookup that never answers keep neither the opening nor the message check from finishing; and a wallet
+// opened after a lock asks its names at once, although the names round of the closed one is still waiting. Fails on the code before
+// the change (the opening waited for the own proof, the check stood behind the names, a lock did not end the round). Can falsely pass
+// if no name were asked at all: the lists say who was asked.
+test('a chain name that never comes keeps neither the messages nor the next wallet waiting', async t => {
+  let asked = [], proofs = 0, answers = false;
+  const nameOf = owner => { asked.push(owner); return answers || owner === OWN ? { found: true, name: owner === OWN ? 'fixtureowner' : 'fixturepeer', registeredHeight: '9', committedHeight: '10' } : new Promise(() => {}); };
+  const f = fakeClient({ nameOf }), session = createMessagesSession();
+  t.after(() => session.close());
+  const start = async () => {
+    f.client.state = 'identified'; f.client.serverFingerprint = () => 'e1'.repeat(64);
+    f.client.verifier = { proofs: { proveNames: items => { proofs++; return answers ? Promise.resolve(items.map(() => ({ state: 'OWNED', height: 10 }))) : new Promise(() => {}); } }, isEntry: () => true, entryNode: () => true };
+    await session.open({ client: f.client, phrase: PHRASE });
+    f.client.state = 'ready'; session.ready({ client: f.client });
+    await until(() => session.snapshot().caughtUp, () => JSON.stringify(session.snapshot()));
+  };
+  await start();
+  assert.ok(session.snapshot().messages.some(m => m.text === 'Hello from the fixture peer'), 'the messages are here');
+  assert.ok(asked.includes(OWN) && asked.includes(PEER) && proofs > 0, 'the names were asked and the own proof was started');
+  assert.equal(session.snapshot().ownNameConfirmed, false, 'the own name is not confirmed without its proof');
+  session.close(); answers = true; asked = [];
+  await start();
+  await until(() => session.snapshot().profiles.find(p => p.fp === PEER)?.chain === 'fixturepeer', () => JSON.stringify(session.snapshot().profiles));
+  assert.ok(asked.includes(PEER));
+  assert.equal(session.snapshot().ownNameConfirmed, true);
+});
+
+// A name only an entry node reports (no proof can be had) reaches the extension's window with its mark, so that it is not drawn with the
+// verified look there; a proven one has no mark; a lock forgets the marks. Fails on the code before the change: the public state
+// had no mark, and a lock kept the old ones. Stand-in proofs (test/nodus-proven-names.test.js holds the rules themselves).
+test('the mark "reported by one node" goes with the name into the public state, and a lock forgets it', async t => {
+  let proof = { unavailable: 'no-header' };
+  const nameOf = owner => ({ found: true, name: owner === OWN ? 'fixtureowner' : 'fixturepeer', registeredHeight: '9', committedHeight: '10' });
+  const f = fakeClient({ nameOf }), session = createMessagesSession();
+  t.after(() => session.close());
+  const verifier = () => ({ proofs: { proveNames: async items => items.map(() => proof) }, isEntry: () => true, entryNode: () => true });
+  const start = async () => {
+    f.client.state = 'identified'; f.client.verifier = verifier(); f.client.serverFingerprint = () => 'e1'.repeat(64);
+    await session.open({ client: f.client, phrase: PHRASE });
+    f.client.state = 'ready'; session.ready({ client: f.client });
+    await until(() => session.snapshot().profiles.find(p => p.fp === PEER)?.chain === 'fixturepeer', () => JSON.stringify(session.snapshot().profiles));
+    return session.snapshot().profiles.find(p => p.fp === PEER);
+  };
+  assert.equal((await start()).reported, true);
+  session.close();
+  proof = { state: 'OWNED', height: 10 };
+  assert.equal((await start()).reported, false);
 });
 
 test('headless actions reuse message/reaction/profile and contact operations without DOM', async t => {

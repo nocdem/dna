@@ -468,6 +468,29 @@ describe('mounted extension screens follow the web-wallet layout and preserve pr
           return;
         }
         await open('home'); await assertHome(page, kind === 'popup');
+        // Package W2 (plan section 9 row "Balance"): a balance with a part that is not proven yet keeps its sum and says so under it.
+        // The line is part of the NODUS row: nothing in the row overlaps (every pair of its parts), and it stays inside the row.
+        // Public fixture reply only (`?checking`); the page is opened again as before for the steps that follow.
+        await page.goto(`${origin}/extension/test/fixtures/layout.html?${new URLSearchParams({ page: kind, stage: 'home', checking: '1' })}`);
+        await page.waitForFunction(() => Boolean(window.layout)); await waitHome(page);
+        await page.evaluate(() => { document.querySelector('.asset-group[data-chain="nodus"]').open = true; });
+        const balanceRow = page.locator('.asset-group[data-chain="nodus"] .chain-holding');
+        assert.equal(await balanceRow.locator('.holding-value strong').textContent(), '12.34 NODUS', `${kind} ${width}: the sum stays`);
+        assert.equal(await balanceRow.locator('.balance-checking').textContent(), 'of which 2.5 NODUS is being checked', `${kind} ${width}: the part being checked is said under the sum`);
+        const parts = await balanceRow.evaluate(row => {
+          const box = node => node.getBoundingClientRect().toJSON();
+          return { row: box(row), parts: ['.holding-select', '.holding-value strong', '.holding-value small:not(.balance-checking)', '.balance-checking']
+            .flatMap(selector => [...row.querySelectorAll(selector)].map(node => ({ selector, ...box(node) }))) };
+        });
+        const overlap = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+        for (let i = 0; i < parts.parts.length; i++) {
+          const a = parts.parts[i];
+          assert.ok(a.left >= parts.row.left - 1 && a.right <= parts.row.right + 1 && a.bottom <= parts.row.bottom + 1, `${kind} ${width}: ${a.selector} stays inside its row`);
+          for (let j = i + 1; j < parts.parts.length; j++) assert.equal(overlap(a, parts.parts[j]), false, `${kind} ${width}: ${a.selector} and ${parts.parts[j].selector} do not overlap`);
+        }
+        const note = parts.parts.find(part => part.selector === '.balance-checking'), sum = parts.parts.find(part => part.selector === '.holding-value strong');
+        assert.ok(note.top >= sum.bottom - 1, `${kind} ${width}: the line is under the sum`);
+        await open('home'); await assertHome(page, kind === 'popup');
         // Real reference-page wiring, public fake background, no live keys or
         // RPC. Visibility alone cannot prove native keyboard activation locks.
         for (const key of ['click', 'Enter', 'Space']) {

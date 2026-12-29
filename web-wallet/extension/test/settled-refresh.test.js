@@ -12,6 +12,12 @@ import { mountEarn } from '../src/ui/earn-page.js';
 import { mountClaimAction } from '../src/ui/claim-action.js';
 import { activityKeyFor, serializeActivity } from '../../src/activity-storage.js';
 import { ACTIVITY_KEY } from '../../src/vault.js';
+import { ENTRY_FP, lightStandIn } from '../../test/nodus-mock-module.js';
+
+// Package W2 (plan 9.1): a transaction turns final only by a PROOF. The light stand-in (test/nodus-mock-module.js lightStandIn)
+// finds the coin a record's payment created exactly when `chain.confirmed` is set ("the chain commits it"), as the node's
+// block page does in `scanConfirm`; the node's page alone makes a record "included", never final. The one-proof-in-6-blocks
+// pace runs on `clock`, which each tracker pass advances by one minute.
 
 // What this file proves (web wallet contract, src/app.js:660-667): when a Nodus transaction of this wallet moves from a
 // non-final to a final status, the screen that is ALREADY OPEN reads again, once, what that transaction may have changed:
@@ -49,12 +55,12 @@ function chainModule(chain, scans) {
   const validator = (fingerprint, delegated) => ({ fingerprint, selfStake: '1000000000000000', delegated, commissionBps: 500, status: 0 });
   return {
     // chain names
-    async nameOf() { return { found: chain.confirmed && chain.name, name: 'regname', committedHeight: '10' }; },
+    async nameOf() { return { found: chain.confirmed && chain.name, name: 'regname', registeredHeight: '10', committedHeight: '10' }; },
     async nameLookup() { return { found: false, committedHeight: '10' }; },
     async profileAddress() { throw new Error('Unexpected profile read.'); },
     async namePrices() { return { prices: ['100', '100', '100', '100'], scheduled: [] }; },
     async rulesetInfo() { return { generation: '2', tip: '10', gen2Height: '0' }; },
-    async nameBuild(request) { return { envelope: Uint8Array.of(1, 2), intentId: intent, decoded: { name: request.name, owner: address,
+    async nameBuild(request) { return { envelope: Uint8Array.of(1, 2), intentId: intent, outputs: [{ id: 'ee'.repeat(64), amount: '100', self: true }], decoded: { name: request.name, owner: address,
       chainId: '12'.repeat(32), inputs: [input], price: '100', fee: '1', change: (COIN - 101n).toString(), expiryHeight: request.expiryHeight } }; },
     // staking: the validator list grows when the delegation is included
     stakingRules: { minDelegation: '10000000000', selfStake: '1000000000000000', commissionMaxBps: '5000', undelegateLockEpochs: '12', epochLength: '720', maxDelegators: '2048' },
@@ -62,7 +68,7 @@ function chainModule(chain, scans) {
     async delegations() { return []; },
     async balance() { return { total: COIN.toString(), spendable: COIN.toString() }; },
     async list() { return { tip: '10', coins: [{ nullifier: input, amount: COIN.toString() }], truncated: false }; },
-    async stakeBuild(request) { return { envelope: Uint8Array.of(7, 7), intentId: intent, decoded: { op: request.op, validator: request.validator, validatorId: '',
+    async stakeBuild(request) { return { envelope: Uint8Array.of(7, 7), intentId: intent, outputs: [{ id: 'ee'.repeat(64), amount: '100', self: true }], decoded: { op: request.op, validator: request.validator, validatorId: '',
       amount: request.amount, commissionBps: request.commissionBps, fee: '1', change: (COIN - BigInt(request.amount) - 1n).toString(),
       expiryHeight: request.expiryHeight, chainId: '12'.repeat(32), inputs: request.coins.map(coin => coin.nullifier) } }; },
     // claim
@@ -80,7 +86,7 @@ function chainModule(chain, scans) {
 // onStateChanged callback counted: it is what posts walletStateChanged to every open page (background/index.js).
 // The mocked timers are enabled BEFORE the session starts, as in nodus-background.test.js: the tracker starts at unlock and
 // schedules its next pass with setTimeout, so a mock enabled later would never fire it.
-async function startSession(t, module, saved) {
+async function startSession(t, module, saved, light, clock) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const values = { [VAULT_KEY]: await encryptVault(phrase, password) }, id = parseVault(values[VAULT_KEY]).id;
   const wallet = deriveWallet(phrase), addresses = { ...wallet.addresses, nodus: address };
@@ -90,9 +96,10 @@ async function startSession(t, module, saved) {
   const fullModule = { memory: { buffer: new ArrayBuffer(256) }, async unlock() { return { fingerprint: address, chainId: '12'.repeat(32) }; },
     async identify() { return { fingerprint: address, chainId: '12'.repeat(32) }; }, async connectNetwork() {},
     async buildAndSign() { throw new Error('Unexpected fixture build.'); }, async submit() { return { accepted: true }; },
-    async tick() {}, cancel() {}, lock() {}, release() {}, ...module };
+    async tick() {}, cancel() {}, lock() {}, release() {}, serverFingerprint() { return ENTRY_FP; }, ...light.module, ...module };
   const lockCoordinator = createLockCoordinator();
   const nodus = createNodus({ storage, lockCoordinator, getAddresses: () => addresses, factory: async () => fullModule, getWords: () => phrase,
+    createList: light.createList, proofClock: () => clock.now,
     onStateChanged() { published.count++; } });
   if (saved) values[ACTIVITY_KEY] = await serializeActivity(id, saved, await activityKeyFor(phrase, id));
   await lockCoordinator.unlock(() => nodus.consumeNodusSeed(nodusSigningSeed(phrase), { phrase, id, addresses,
@@ -106,7 +113,9 @@ async function startSession(t, module, saved) {
 // rows: saved activity records of this wallet that exist before the wallet opens (still pending).
 async function openWallet(t, { rows = [], what } = {}) {
   const chain = { confirmed: false, name: what === 'name', stake: what === 'stake', claim: what === 'claim' }, scans = [];
-  const { nodus, published } = await startSession(t, chainModule(chain, scans), rows.length ? rows : undefined);
+  const light = lightStandIn({ tip: '10' }, []), clock = { now: 0 };
+  light.present = { has: () => chain.confirmed };
+  const { nodus, published } = await startSession(t, chainModule(chain, scans), rows.length ? rows : undefined, light, clock);
   const calls = [], pending = new Set(), nodes = new Map(), node = id => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
   const ui = { state: { addresses: { nodus: address }, nodus: nodus.getState(), nodusSettled: nodus.getSettled() },
     // Every screen request is kept until it answers: some answers take real time (getOwnName saves the name, encrypted,
@@ -124,13 +133,15 @@ async function openWallet(t, { rows = [], what } = {}) {
   // One tracker pass: the mocked 12 s timer fires, the tracker finishes, then the screen takes the new public state.
   // Waits until no screen request is still answering, then lets the screens write the answers.
   const drain = async () => { await settle(); while (pending.size) { await Promise.allSettled([...pending]); await settle(); } };
-  const pass = async () => { await settle(); t.mock.timers.tick(12000); await settle(); await sync(); };
+  const pass = async () => { await settle(); clock.now += 60000; t.mock.timers.tick(12000); await settle(); await sync(); };
   const count = method => calls.filter(name => name === method).length;
   return { nodus, published, chain, scans, ui, calls, node, names, earn, claim, sync, pass, drain, count, action: () => action };
 }
 
 const savedRow = changes => ({ chain: 'nodus', address, to: 'ab'.repeat(64), symbol: 'NODUS', amount: '1.0', hash: '01'.repeat(64),
-  createdAt: '2026-10-28T00:00:00.000Z', status: 'pending', expiryHeight: '100', fromHeight: '1', inputs: ['aa'.repeat(64)], ...changes });
+  createdAt: '2026-10-28T00:00:00.000Z', status: 'pending', expiryHeight: '100', fromHeight: '1', inputs: ['aa'.repeat(64)],
+  // the coin its payment created: the proof finds it when the chain has committed the payment
+  created: [{ id: 'dd'.repeat(64), amount: '100000000', self: false }], ...changes });
 
 // Proves the reported defect is gone: after the registration is confirmed, the open screen still says "no chain name yet"
 // (the first read found the transaction only in the mempool); when the chain commits the name, the transaction turns

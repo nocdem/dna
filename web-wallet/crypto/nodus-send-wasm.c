@@ -248,9 +248,17 @@ static char g_error[256];
  * (src/nodus/send-module.js failure: error.busy). Every nsw_fail clears it;
  * nsw_begin clears it with g_error. */
 static int g_error_busy;
+/* 1 while g_error is the refusal of nsw_gas_refused: the price of a gas unit
+ * the node reports is not the one the page proved (nsw_set_gas_price_expected).
+ * The page reads it through nsw_error_gas() and proves the settings again once
+ * before it gives up (src/adapters/nodus.js senderBasis; plan section 9, row
+ * "Gas price": "a vote can change the price"). Every nsw_fail clears it;
+ * nsw_gas_refused sets it after its own nsw_fail; nsw_begin clears it. */
+static int g_error_gas;
 
 const char *nsw_error(void) { return g_error; }
 int nsw_error_busy(void)    { return g_error_busy; }
+int nsw_error_gas(void)     { return g_error_gas; }
 
 static int nsw_fail(const char *fmt, ...) {
     va_list ap;
@@ -258,6 +266,7 @@ static int nsw_fail(const char *fmt, ...) {
     vsnprintf(g_error, sizeof(g_error), fmt, ap);
     va_end(ap);
     g_error_busy = 0;
+    g_error_gas = 0;
     QGP_LOG_WARN(LOG_TAG, "%s", g_error);
     return -1;
 }
@@ -276,6 +285,7 @@ static int nsw_fail_rc(int rc, const char *fmt, ...) {
     if (rc == NODUS_ERR_RATE_LIMITED) {
         snprintf(g_error, sizeof(g_error), "%s", NSW_BUSY_TEXT);
         g_error_busy = 1;
+        g_error_gas = 0;
         QGP_LOG_WARN(LOG_TAG, "%s (rc=%d)", g_error, rc);
         return -1;
     }
@@ -284,6 +294,7 @@ static int nsw_fail_rc(int rc, const char *fmt, ...) {
     vsnprintf(g_error, sizeof(g_error), fmt, ap);
     va_end(ap);
     g_error_busy = 0;
+    g_error_gas = 0;
     QGP_LOG_WARN(LOG_TAG, "%s", g_error);
     return -1;
 }
@@ -530,6 +541,21 @@ typedef struct {
      * token's units; `change` stays the NATIVE change in every case. */
     char     token[129];
     char     token_change[NSW_U64_DEC];
+    /* A SPEND (nsw_build_core): every output the chain will create for this
+     * envelope, read back from the signed bytes. A staking, HF-6, name or
+     * smart-contract envelope (nsw_stake_core, nsw_hf6_core, nsw_name_core,
+     * nsw_evm_core): its change coin, the one output it can have
+     * (nsw_built_set_change). Each: its coin id, the amount, the token (128
+     * zeros = NODUS), whether it pays this wallet (the change) and the output
+     * number the chain writes for it (out_index). The page proves these coins
+     * to know the transaction was made (plan 9.1 step 3). 0 for every other
+     * envelope: nothing is claimed for them. */
+    int      n_out;
+    char     out_id[NODUS_V2_SPEND_MAX_OUTS][129];
+    char     out_amount[NODUS_V2_SPEND_MAX_OUTS][NSW_U64_DEC];
+    char     out_token[NODUS_V2_SPEND_MAX_OUTS][129];
+    int      out_self[NODUS_V2_SPEND_MAX_OUTS];
+    uint32_t out_index[NODUS_V2_SPEND_MAX_OUTS];
     int      n_in;
     char     in_hex[NODUS_V2_SPEND_MAX_IN][129];
     /* 0 = a SPEND (nsw_build_core); else the staking op (DNA_SYSRULE_*:
@@ -596,6 +622,79 @@ const char *nsw_built_in(int i) {
     return (i >= 0 && i < g_built.n_in) ? g_built.in_hex[i] : "";
 }
 
+/* The coins the last SPEND creates (plan 6.4 point 7, 9.1): count, and for
+ * each its id, amount, token and whether it is this wallet's own change. */
+int nsw_built_n_out(void)           { return g_built.env ? g_built.n_out : 0; }
+const char *nsw_built_out_id(int i) {
+    return (g_built.env && i >= 0 && i < g_built.n_out) ? g_built.out_id[i] : "";
+}
+const char *nsw_built_out_amount(int i) {
+    return (g_built.env && i >= 0 && i < g_built.n_out) ? g_built.out_amount[i] : "";
+}
+const char *nsw_built_out_token(int i) {
+    return (g_built.env && i >= 0 && i < g_built.n_out) ? g_built.out_token[i] : "";
+}
+int nsw_built_out_self(int i) {
+    return (g_built.env && i >= 0 && i < g_built.n_out) ? g_built.out_self[i] : 0;
+}
+/* The output number the chain writes for output i (the leaf's output_index,
+ * which the proof compares): its position in the wire's output list. The
+ * SPEND executor (rtn_xfer_exec) and the funding executors write every wire
+ * output with its own position, `o`: rtn_utxo_create_eff stores
+ * `(uint32_t)o` (nodus/src/witness/nodus_witness_rt_native.c:3022), called
+ * with `o` by rtn_name_exec (:3594-3598), and with cidx[nc] = o by
+ * rtn_sysfund_exec (:3942-3951, :3986) and rtn_evmfund_exec (:4164-4173,
+ * :4205). The release coins those two add (UNDELEGATE 100, EVM release 101)
+ * are not handed out here. */
+int nsw_built_out_index(int i) {
+    return (g_built.env && i >= 0 && i < g_built.n_out) ? (int)g_built.out_index[i] : 0;
+}
+
+/* The change coin of a staking, HF-6, name or smart-contract envelope: those
+ * carry at most one wire output, the change to this wallet, native, so its
+ * output number is 0 (above). `id` is the coin id the builder's read-back
+ * derived (decoded change_id: nodus_v2_stake.h, nodus_v2_name.h; the EVM
+ * builder's change_id, checked against the decoded call). Called only after
+ * the envelope was read back and its change owner compared with this
+ * wallet's own address. */
+#define NSW_CHANGE_OUT_INDEX ((uint32_t)0)
+static void nsw_built_set_change(const uint8_t id[64], uint64_t amount) {
+    static const uint8_t zero64[64] = {0};
+    g_built.n_out = 1;
+    nsw_fmt_hex(id, 64, g_built.out_id[0]);
+    nsw_fmt_u64(amount, g_built.out_amount[0]);
+    nsw_fmt_hex(zero64, 64, g_built.out_token[0]);
+    g_built.out_self[0] = 1;
+    g_built.out_index[0] = NSW_CHANGE_OUT_INDEX;
+}
+
+/* The id of the refund coin of a failed transaction of this intent: the chain
+ * pays the fee from the first coin and returns the rest as a coin with this id
+ * (nodus_rt_core_fee_refund_id, nodus/src/witness/nodus_witness_rt_native.c:
+ * 4529-4537): SHA3-512(intent_id ‖ RTN_FEEREF_KIND ‖ RTN_FEEREF_INDEX as 4
+ * bytes, big-endian) with RTN_FEEREF_KIND 0x24 (:4387) and RTN_FEEREF_INDEX
+ * 300 (:4388). The witness file is not part of this module, so the two
+ * constants are written here and pinned by test/nodus-send-refund.test.js
+ * against that function's vector (nodus/tests/test_hf10_z04.c:501). "" when no
+ * envelope was built. */
+#define NSW_FEEREF_KIND  ((uint8_t)0x24)
+#define NSW_FEEREF_INDEX ((uint32_t)300)
+static char g_refund_hex[129];
+const char *nsw_built_refund_id(void) {
+    g_refund_hex[0] = '\0';
+    if (!g_built.env) return g_refund_hex;
+    uint8_t pre[64 + 1 + 4], id[64];
+    memcpy(pre, g_built.intent_id, 64);
+    pre[64] = NSW_FEEREF_KIND;
+    pre[65] = (uint8_t)(NSW_FEEREF_INDEX >> 24);
+    pre[66] = (uint8_t)(NSW_FEEREF_INDEX >> 16);
+    pre[67] = (uint8_t)(NSW_FEEREF_INDEX >> 8);
+    pre[68] = (uint8_t)NSW_FEEREF_INDEX;
+    if (qgp_sha3_512(pre, sizeof(pre), id) != 0) return g_refund_hex;
+    nsw_fmt_hex(id, 64, g_refund_hex);
+    return g_refund_hex;
+}
+
 /* ── the build: nodus-cli's request for ONE native spend ────────────── */
 
 /* HF-4 — the rule-set generation an envelope is built for, and the facts
@@ -625,7 +724,48 @@ static int nsw_ruleset(uint32_t gen, nodus_v2_ruleset_id_t *rs,
     return 0;
 }
 
-/* The ONE expiry rule (nodus-cli cli_env_expiry): tip + NSW_EXPIRY_AHEAD,
+/* The block height the page gives for the expiry of the next build, 0 = use
+ * the listing's tip (plan 6.4 point 9, section 9 row "Height used for a new
+ * transaction's expiry"). The page sets it from a height the light client
+ * verified, before a build, and clears it after: the module never keeps a
+ * height of its own making. A decimal text, so no 64-bit number crosses the
+ * boundary as a number. @return 0 / -1 (reason in nsw_error). */
+static uint64_t g_expiry_base;
+int nsw_set_expiry_base(const char *dec) {
+    uint64_t v = 0;
+    if (!dec || nsw_parse_u64(dec, &v) != 0)
+        return nsw_fail("The block height for the expiry is not a number.");
+    g_expiry_base = v;
+    return 0;
+}
+
+/* The price of one declared gas unit that the page proved against a block the light client verified (plan section 9, row
+ * "Gas price": "a build refuses another price"). Set before a build, cleared ("" or never set) after it. While set, a build
+ * whose node reports another price in dnac_fee_info is refused before anything is signed; a price of 0 is a price (the rule
+ * is off, dnac.h DNAC_CFG_GAS_PRICE_RAW_PER_UNIT). Not set: the node's price is used as before. */
+static int g_gas_expect_on;
+static uint64_t g_gas_expect;
+int nsw_set_gas_price_expected(const char *dec) {
+    uint64_t v = 0;
+    if (!dec || dec[0] == '\0') { g_gas_expect_on = 0; g_gas_expect = 0; return 0; }
+    if (nsw_parse_u64(dec, &v) != 0)
+        return nsw_fail("The network fee price to expect is not a number.");
+    g_gas_expect = v;
+    g_gas_expect_on = 1;
+    return 0;
+}
+/* 1 (reason in nsw_error) when the node's price is not the proven one. Only the networked builds read a node's price. */
+#ifndef NODUS_SEND_OFFLINE_ONLY
+static int nsw_gas_refused(uint64_t node_price) {
+    if (!g_gas_expect_on || node_price == g_gas_expect) return 0;
+    nsw_fail("The network fee price this node reports is not the one the chain has set. "
+             "Nothing was built.");
+    g_error_gas = 1;
+    return 1;
+}
+#endif
+
+/* The ONE expiry rule (nodus-cli cli_env_expiry): base + NSW_EXPIRY_AHEAD,
  * and — for an envelope of rule-set generation 1 while a RULESET_GEN2
  * height H is committed — never past H-1: a generation-1 envelope must not
  * outlive the last generation-1 block. Validity is judged against the MORE
@@ -637,9 +777,14 @@ static int nsw_expiry_for(uint64_t tip, const nsw_gen_t *g, uint64_t *out) {
     if (tip == 0)
         return nsw_fail("The current Nodus block height is unknown. Nothing "
                         "was built.");
-    if (tip > UINT64_MAX - NSW_EXPIRY_AHEAD)
+    /* The height the expiry counts from: the one the page gives
+     * (nsw_set_expiry_base, a block the light client verified) when it gave
+     * one, else the listing's tip. The listing's tip stays in the validity
+     * judgement below (`hi`) either way. */
+    const uint64_t base = g_expiry_base != 0 ? g_expiry_base : tip;
+    if (base > UINT64_MAX - NSW_EXPIRY_AHEAD)
         return nsw_fail("The current Nodus block height is out of range.");
-    uint64_t e = tip + NSW_EXPIRY_AHEAD;
+    uint64_t e = base + NSW_EXPIRY_AHEAD;
     const uint64_t hi = tip > g->ri_tip ? tip : g->ri_tip;
     if (g->gen == 1u && g->h != 0) {
         if (g->h - 1u <= hi)
@@ -992,6 +1137,17 @@ static int nsw_build_core(const uint8_t *pk, const uint8_t *sk,
     g_built.n_in = d->n_in;
     for (int i = 0; i < d->n_in; i++)
         nsw_fmt_hex(d->in_nul[i], 64, g_built.in_hex[i]);
+    /* the coins this envelope creates, as the signed bytes say (d->out_id is
+     * the id the chain derives, SHA3-512(owner ‖ seed) mixed with the chain id
+     * from generation 7: nodus_v2_spend_decode_ex) */
+    g_built.n_out = d->n_out;
+    for (int o = 0; o < d->n_out; o++) {
+        nsw_fmt_hex(d->out_id[o], 64, g_built.out_id[o]);
+        nsw_fmt_u64(d->out_amount[o], g_built.out_amount[o]);
+        nsw_fmt_hex(d->out_token[o], 64, g_built.out_token[o]);
+        g_built.out_self[o] = memcmp(d->out_owner[o], own_hex, 128) == 0;
+        g_built.out_index[o] = (uint32_t)o;    /* the wire position, see nsw_built_out_index */
+    }
     nodus_v2_spend_built_free(&built);
     return 0;
 }
@@ -1343,6 +1499,8 @@ static int nsw_stake_core(const uint8_t *pk, const uint8_t *sk,
     for (int i = 0; i < d->n_in; i++)
         nsw_fmt_hex(d->in_nul[i], 64, g_built.in_hex[i]);
     g_built.op = op;
+    /* the change coin (its owner was compared with own_hex above) */
+    if (d->n_out == 1) nsw_built_set_change(d->change_id, change);
     rc = 0;
 
 done:
@@ -2083,6 +2241,8 @@ static int nsw_hf6_core(const uint8_t *pk, const uint8_t *sk,
     if (!is_unstake) nsw_fmt_hex(node_fp, 64, g_built.node_fp);
     if (is_unstake) nsw_fmt_hex(d->validator_id, 64, g_built.validator_id);
     if (cop != 0) nsw_fmt_u64(d->consent_expiry, g_built.consent_expiry);
+    /* the change coin (its owner was compared with own_hex above) */
+    if (d->n_out == 1) nsw_built_set_change(d->change_id, change);
     rc = 0;
 
 done:
@@ -2610,6 +2770,13 @@ static struct {
     uint64_t amount[NSW_MAX_COINS];
     char     nul_hex[NSW_MAX_COINS][129];
     char     amount_dec[NSW_MAX_COINS][NSW_U64_DEC];
+    /* the rest of each coin's leaf (plan 6.4 point 8; the leaf is nullifier,
+     * owner, amount, token, transaction id, output number, unlock height:
+     * nodus_witness_merkle_leaf_hash): without them a proof cannot be
+     * compared with what the node listed */
+    char     tx_hex[NSW_MAX_COINS][129];
+    uint32_t out_index[NSW_MAX_COINS];
+    char     unlock_dec[NSW_MAX_COINS][NSW_U64_DEC];
     char     tip_dec[NSW_U64_DEC];
     int      truncated;
 } g_list;
@@ -2630,6 +2797,9 @@ static struct {
     uint64_t amount[NSW_MAX_COINS * NSW_PIN_COUNT];
     char     nul_hex[NSW_MAX_COINS * NSW_PIN_COUNT][129];
     char     amount_dec[NSW_MAX_COINS * NSW_PIN_COUNT][NSW_U64_DEC];
+    char     tx_hex[NSW_MAX_COINS * NSW_PIN_COUNT][129];
+    uint32_t out_index[NSW_MAX_COINS * NSW_PIN_COUNT];
+    char     unlock_dec[NSW_MAX_COINS * NSW_PIN_COUNT][NSW_U64_DEC];
     int      listed[NSW_PIN_COUNT];
     int      truncated[NSW_PIN_COUNT];
     int      rc[NSW_PIN_COUNT];
@@ -2684,6 +2854,26 @@ const char *nsw_list_nul(int i) {
 }
 const char *nsw_list_amount(int i) {
     return (g_list.valid && i >= 0 && i < g_list.n) ? g_list.amount_dec[i] : "";
+}
+/* The rest of coin i's leaf (native list): transaction id, output number,
+ * unlock height. */
+const char *nsw_list_tx(int i) {
+    return (g_list.valid && i >= 0 && i < g_list.n) ? g_list.tx_hex[i] : "";
+}
+int nsw_list_out_index(int i) {
+    return (g_list.valid && i >= 0 && i < g_list.n) ? (int)g_list.out_index[i] : -1;
+}
+const char *nsw_list_unlock(int i) {
+    return (g_list.valid && i >= 0 && i < g_list.n) ? g_list.unlock_dec[i] : "";
+}
+const char *nsw_list_tok_tx(int i) {
+    return (g_list.valid && i >= 0 && i < g_list_tok.n) ? g_list_tok.tx_hex[i] : "";
+}
+int nsw_list_tok_out_index(int i) {
+    return (g_list.valid && i >= 0 && i < g_list_tok.n) ? (int)g_list_tok.out_index[i] : -1;
+}
+const char *nsw_list_tok_unlock(int i) {
+    return (g_list.valid && i >= 0 && i < g_list_tok.n) ? g_list_tok.unlock_dec[i] : "";
 }
 /* The pinned tokens' coins of the last listing; each carries its token (the
  * pin's id), and the amount is in that token's raw units. */
@@ -2824,6 +3014,7 @@ static int nsw_begin(void) {
     g_busy = 1;
     g_error[0] = '\0';
     g_error_busy = 0;
+    g_error_gas = 0;
     return 0;
 }
 
@@ -3343,6 +3534,9 @@ int nsw_list(void) {
         g_list.amount[g_list.n] = e->amount;
         nsw_fmt_hex(e->nullifier, 64, g_list.nul_hex[g_list.n]);
         nsw_fmt_u64(e->amount, g_list.amount_dec[g_list.n]);
+        nsw_fmt_hex(e->tx_hash, 64, g_list.tx_hex[g_list.n]);
+        g_list.out_index[g_list.n] = e->output_index;
+        nsw_fmt_u64(e->unlock_block, g_list.unlock_dec[g_list.n]);
         g_list.n++;
     }
     g_list.truncated = list_trunc ? 1 : 0;
@@ -3387,6 +3581,9 @@ int nsw_list(void) {
             g_list_tok.amount[at] = e->amount;
             nsw_fmt_hex(e->nullifier, 64, g_list_tok.nul_hex[at]);
             nsw_fmt_u64(e->amount, g_list_tok.amount_dec[at]);
+            nsw_fmt_hex(e->tx_hash, 64, g_list_tok.tx_hex[at]);
+            g_list_tok.out_index[at] = e->output_index;
+            nsw_fmt_u64(e->unlock_block, g_list_tok.unlock_dec[at]);
         }
         const int trunc = tlist_trunc ? 1 : 0;
         nodus_client_free_utxo_result(&tres);
@@ -3486,6 +3683,7 @@ static int nsw_build_net(const char *to_hex, int pin, const char *amount_dec,
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
     if (g_cancel) return nsw_end(-1);
+    if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     rc = nsw_build_core(g_id.pk.bytes, g_id.sk.bytes, g_net.chain, g_list.tip,
                         fi.gas_price, to_raw, pin, amount, expiry,
                         nsw_rand_csprng, &gen);
@@ -3599,8 +3797,8 @@ uint8_t *nsw_req_env_alloc(int len) {
  * mempool CheckTx, nodus_witness_handlers.c:2303-2373).
  * @return the client's rc (0 = an answer; `*approved` says which), or -1
  *         with nsw_error set when the submission could not be signed. */
-static int nsw_dnac_spend(const uint8_t tx_hash[64], const uint8_t *bytes,
-                          size_t len, int *approved) {
+static int nsw_dnac_spend_on(nodus_client_t *client, const uint8_t tx_hash[64],
+                             const uint8_t *bytes, size_t len, int *approved) {
     nodus_pubkey_t spk;
     nodus_sig_t ssig;
     *approved = 0;
@@ -3609,7 +3807,7 @@ static int nsw_dnac_spend(const uint8_t tx_hash[64], const uint8_t *bytes,
         return nsw_fail("Signing the submission failed.");
     nodus_dnac_spend_result_t sres;
     memset(&sres, 0, sizeof(sres));
-    int src = nodus_client_dnac_spend(&g_client, tx_hash, bytes,
+    int src = nodus_client_dnac_spend(client, tx_hash, bytes,
                                       (uint32_t)len, &spk, &ssig, 0, &sres);
     if (src < 0)                             /* not sent: session / memory */
         return nsw_fail("The submission could not be sent to the Nodus node.");
@@ -3623,6 +3821,103 @@ static void nsw_req_env_free(void) {
     g_req_env_len = 0;
 }
 
+static int nsw_dnac_spend(const uint8_t tx_hash[64], const uint8_t *bytes,
+                          size_t len, int *approved) {
+    return nsw_dnac_spend_on(&g_client, tx_hash, bytes, len, approved);
+}
+
+/* What the node's answer to a submission means: 0 = accepted by its mempool
+ * CheckTx, 1 = refused (message in nsw_error), -1 = no answer (transport /
+ * RPC fault). `src` and `approved` are nsw_dnac_spend_on's. */
+static int nsw_spend_answer(int src, int approved) {
+    if (src < 0)
+        return -1;
+    if (src == NODUS_ERR_PROTOCOL_ERROR)
+        /* code 7 is BOTH the server's CheckTx refusal (handle_dnac_spend
+         * answers it as an error reply with this code) AND the client's
+         * "the reply could not be read / carried no status"
+         * (nodus_client_dnac_spend) — the client does not tell them
+         * apart, so the message names both. Outcome unchanged. */
+        return nsw_fail("The Nodus node refused this transfer, or its "
+                        "answer could not be read (code %d). Check the "
+                        "activity before sending again.", src);
+    if (src != 0)                           /* RATE_LIMITED: nothing was
+                                             * forwarded (nsw_fail_rc)      */
+        return nsw_fail_rc(src, "The Nodus node did not answer the "
+                           "submission (rc=%d).", src);
+    if (!approved) {
+        nsw_fail("The Nodus network refused this transfer.");
+        return 1;
+    }
+    return 0;
+}
+
+/* ── signed bytes kept under their intent id (plan 6.4 point 5, 9.1) ──
+ * When the user has confirmed and nsw_submit sends a transaction for the
+ * first time, the module keeps a copy of the signed bytes under the intent
+ * id. A new send of the same payment (nsw_resend) names only that id, so the
+ * page never hands bytes back and only what was shown for review and
+ * confirmed can go out. At most NSW_KEPT_MAX copies are kept; a copy is wiped
+ * when the page says its record is final (nsw_kept_drop) and every copy at the
+ * lock. When the table is full a new payment is sent all the same but cannot
+ * be sent again by itself; the log says so. */
+#define NSW_KEPT_MAX 64
+static struct {
+    int      used;
+    uint8_t  intent[64], wire[64];
+    uint8_t *env;
+    size_t   len;
+} g_kept[NSW_KEPT_MAX];
+
+static int nsw_kept_find(const char *intent_hex) {
+    uint8_t raw[64];
+    if (!intent_hex || nsw_parse_hex(intent_hex, raw, 64) != 0) return -1;
+    for (int i = 0; i < NSW_KEPT_MAX; i++)
+        if (g_kept[i].used && memcmp(g_kept[i].intent, raw, 64) == 0) return i;
+    return -1;
+}
+
+static void nsw_kept_free(int i) {
+    if (g_kept[i].env) { nsw_wipe(g_kept[i].env, g_kept[i].len); free(g_kept[i].env); }
+    memset(&g_kept[i], 0, sizeof(g_kept[i]));
+}
+
+/* The bytes of the envelope built last, kept under its intent id. Nothing
+ * changes when they are kept already (the same bytes: one build, one send). */
+static void nsw_kept_put(void) {
+    if (!g_built.env || g_built.env_len == 0) return;
+    for (int i = 0; i < NSW_KEPT_MAX; i++)
+        if (g_kept[i].used && memcmp(g_kept[i].intent, g_built.intent_id, 64) == 0) return;
+    for (int i = 0; i < NSW_KEPT_MAX; i++) {
+        if (g_kept[i].used) continue;
+        uint8_t *copy = malloc(g_built.env_len);
+        if (!copy) break;
+        memcpy(copy, g_built.env, g_built.env_len);
+        g_kept[i].used = 1;
+        g_kept[i].env = copy;
+        g_kept[i].len = g_built.env_len;
+        memcpy(g_kept[i].intent, g_built.intent_id, 64);
+        memcpy(g_kept[i].wire, g_built.wire_id, 64);
+        return;
+    }
+    QGP_LOG_WARN(LOG_TAG, "the signed bytes of %.16s could not be kept (table full or no memory); "
+                 "this payment cannot be sent again by itself", g_built.intent_hex);
+}
+
+int nsw_kept_count(void) {
+    int n = 0;
+    for (int i = 0; i < NSW_KEPT_MAX; i++) n += g_kept[i].used;
+    return n;
+}
+int nsw_kept_has(const char *intent_hex) { return nsw_kept_find(intent_hex) >= 0; }
+/* Wipes the copy of a payment whose record is final. 0 / -1 (none kept). */
+int nsw_kept_drop(const char *intent_hex) {
+    const int i = nsw_kept_find(intent_hex);
+    if (i < 0) return -1;
+    nsw_kept_free(i);
+    return 0;
+}
+
 /* 0 = accepted by the node's mempool CheckTx, 1 = refused (message in
  * nsw_error), -1 = no answer (transport / RPC fault). */
 int nsw_submit(void) {
@@ -3634,30 +3929,217 @@ int nsw_submit(void) {
     } else if (nsw_session_ok() != 0) {
         rc = -1;
     } else {
+        /* the user confirmed these bytes: they are kept before they leave */
+        nsw_kept_put();
         int src = nsw_dnac_spend(g_built.wire_id, g_built.env,
                                  g_built.env_len, &approved);
-        if (src < 0)
-            rc = -1;
-        else if (src == NODUS_ERR_PROTOCOL_ERROR)
-            /* code 7 is BOTH the server's CheckTx refusal (handle_dnac_spend
-             * answers it as an error reply with this code) AND the client's
-             * "the reply could not be read / carried no status"
-             * (nodus_client_dnac_spend) — the client does not tell them
-             * apart, so the message names both. Outcome unchanged. */
-            rc = nsw_fail("The Nodus node refused this transfer, or its "
-                          "answer could not be read (code %d). Check the "
-                          "activity before sending again.", src);
-        else if (src != 0)                  /* RATE_LIMITED: nothing was
-                                             * forwarded (nsw_fail_rc)      */
-            rc = nsw_fail_rc(src, "The Nodus node did not answer the "
-                             "submission (rc=%d).", src);
-        else if (!approved) {
-            nsw_fail("The Nodus network refused this transfer.");
-            rc = 1;
-        } else
-            rc = 0;
+        rc = nsw_spend_answer(src, approved);
     }
     nsw_req_env_free();
+    return nsw_end(rc);
+}
+
+/* ── the second session (plan 6.8) ──
+ * A second client object, one at a time beside the main one, to one node with
+ * one key (a dial offers that key only), for a proof request and for sending
+ * the same bytes again to another node. It uses the wallet's own identity
+ * (the wallet's own key: a node allows four sessions of one identity,
+ * nodus_server.h NODUS_MAX_SESSIONS_PER_IDENTITY). Closed when the work is
+ * done and at the lock. The page decides which node: it never dials the one
+ * the main session is at for a question about that node's own word. */
+static nodus_client_t g_client2;
+static int g_client2_inited;
+static nodus_key_t g_client2_pin;           /* the config keeps the pointer */
+static char g_second_fp_hex[129];
+
+static void nsw_second_drop(void) {
+    if (!g_client2_inited) return;
+    nodus_client_close(&g_client2);
+    nsw_wipe(&g_client2.identity, sizeof(g_client2.identity));
+    g_client2_inited = 0;
+    g_second_fp_hex[0] = '\0';
+}
+
+/* 0 = open and ready, -1 (reason in nsw_error) */
+static int nsw_second_ready(void) {
+    if (!g_client2_inited || !nodus_client_is_ready(&g_client2))
+        return nsw_fail("The second Nodus connection is not open.");
+    return 0;
+}
+
+/* Opens the second session to `ip`:`port` with the one key `fp_hex` (128 hex,
+ * SHA3-512 of the node's public key); a session that is open is closed first.
+ * The chain id is checked as the main session's is. 0 / -1 (nsw_error). */
+int nsw_second_open(const char *ip, int port, const char *fp_hex) {
+    if (nsw_begin() != 0) return -1;
+    int rc = -1;
+    nodus_client_config_t cfg;
+    bool has = false;
+    uint8_t c[DNA_CHAIN_ID_LEN];
+    nodus_key_t k;
+    memset(&cfg, 0, sizeof(cfg));
+    nsw_second_drop();
+    if (!g_identified) {
+        nsw_fail("The wallet identity is not ready.");
+        goto out;
+    }
+    if (!ip || strnlen(ip, sizeof(cfg.servers[0].ip)) >= sizeof(cfg.servers[0].ip) ||
+        ip[0] == '\0' || port < 1 || port > 65535 ||
+        qgp_fp_hex_to_raw(fp_hex, g_client2_pin.bytes) != 0) {
+        nsw_fail("Invalid address or key for the second Nodus connection.");
+        goto out;
+    }
+    memcpy(cfg.servers[0].ip, ip, strlen(ip));
+    cfg.servers[0].port = (uint16_t)port;
+    cfg.server_count           = 1;
+    cfg.auto_reconnect         = false;     /* a short session: no redial   */
+    cfg.server_pins            = &g_client2_pin;
+    cfg.pinned_server_fps      = &g_client2_pin;
+    cfg.pinned_server_fp_count = 1;
+    cfg.connect_timeout_ms     = NSW_CONNECT_TIMEOUT_MS;
+    memcpy(cfg.chain_id, g_net.chain, sizeof(cfg.chain_id));
+    cfg.has_chain_id           = true;
+    if (nodus_client_init(&g_client2, &cfg, &g_id) != 0) {
+        nsw_wipe(&g_client2.identity, sizeof(g_client2.identity));
+        nsw_fail("The second Nodus connection could not be set up.");
+        goto out;
+    }
+    g_client2_inited = 1;
+    if (g_cancel) goto out;
+    if (nodus_client_connect(&g_client2) != 0) {
+        nsw_second_drop();
+        nsw_fail("Could not open a verified second connection to that node.");
+        goto out;
+    }
+    const int crc = nodus_client_dnac_chain_id32(&g_client2, &has, c);
+    if (crc != 0 || !has || memcmp(c, g_net.chain, sizeof(c)) != 0 ||
+        !g_client2.has_server_dil_pk || nodus_client_server_fp(&g_client2, &k) != 0) {
+        nsw_second_drop();
+        nsw_fail("That node does not serve this chain.");
+        goto out;
+    }
+    qgp_fp_raw_to_hex(k.bytes, g_second_fp_hex);
+    rc = 0;
+out:
+    return nsw_end(rc);
+}
+
+int nsw_second_close(void) {
+    if (nsw_begin() != 0) return -1;
+    nsw_second_drop();
+    return nsw_end(0);
+}
+
+/* The key hash of the node the second session is at ("" when none). */
+const char *nsw_second_fp(void) { return g_client2_inited ? g_second_fp_hex : ""; }
+
+/* Sends the kept bytes of `intent_hex` again, over the main session
+ * (`session` 0) or the second one (1). Only bytes that were kept after the
+ * user confirmed them can go. Same answer codes as nsw_submit. */
+int nsw_resend(const char *intent_hex, int session) {
+    if (nsw_begin() != 0) return -1;
+    int rc = -1;
+    const int k = nsw_kept_find(intent_hex);
+    nodus_client_t *c = NULL;
+    if (k < 0) {
+        nsw_fail("These signed bytes are not kept any more. Nothing was sent.");
+    } else if (session == 0) {
+        if (nsw_session_ok() == 0) c = &g_client;
+    } else if (session == 1) {
+        if (nsw_second_ready() == 0) c = &g_client2;
+    } else {
+        nsw_fail("Unknown connection.");
+    }
+    if (c) {
+        int approved = 0;
+        const int src = nsw_dnac_spend_on(c, g_kept[k].wire, g_kept[k].env,
+                                          g_kept[k].len, &approved);
+        rc = nsw_spend_answer(src, approved);
+    }
+    return nsw_end(rc);
+}
+
+/* ── a proof, carried and not read (plan 6.4 point 6, 9.3) ──
+ * dnac_state_proof over the main session (`session` 0) or the second one (1),
+ * the answer handed out AS RECEIVED: this module does not decode or judge it;
+ * the light module that holds no private key does (src/nodus/light.js
+ * checkCoinsProof / checkNameProof). The keys are laid end to end in the
+ * buffer nsw_proof_keys_alloc made, their lengths in nsw_proof_lens(). */
+static uint8_t *g_pr_keys;
+static size_t   g_pr_keys_len;
+static uint32_t g_pr_lens[NODUS_DNAC_STATE_PROOF_MAX_KEYS];
+static uint8_t *g_pr_raw;
+static size_t   g_pr_raw_len;
+static int      g_pr_server_err;
+
+uint8_t *nsw_proof_keys_alloc(int len) {
+    free(g_pr_keys);
+    g_pr_keys = NULL;
+    g_pr_keys_len = 0;
+    if (len <= 0 || (size_t)len > (size_t)NODUS_DNAC_STATE_PROOF_MAX_KEYS * NODUS_DNAC_STATE_PROOF_KEY_MAX) return NULL;
+    g_pr_keys = malloc((size_t)len);
+    if (g_pr_keys) g_pr_keys_len = (size_t)len;
+    return g_pr_keys;
+}
+uint32_t *nsw_proof_lens(void) { return g_pr_lens; }
+const uint8_t *nsw_proof_raw(void) { return g_pr_raw; }
+int nsw_proof_raw_len(void) { return (int)g_pr_raw_len; }
+/* the node's own error code of the last request (NODUS_ERR_*), 0 = none */
+int nsw_proof_server_err(void) { return g_pr_server_err; }
+void nsw_proof_release(void) {
+    free(g_pr_raw);
+    g_pr_raw = NULL;
+    g_pr_raw_len = 0;
+    free(g_pr_keys);
+    g_pr_keys = NULL;
+    g_pr_keys_len = 0;
+}
+
+/* 0 = the answer is in nsw_proof_raw; -1 = none (nsw_error, and
+ * nsw_proof_server_err when the node said why). */
+int nsw_state_proof(int session, int leg, int n_keys) {
+    if (nsw_begin() != 0) return -1;
+    free(g_pr_raw);
+    g_pr_raw = NULL;
+    g_pr_raw_len = 0;
+    g_pr_server_err = 0;
+    int rc = -1;
+    nodus_client_t *c = NULL;
+    if (n_keys < 1 || n_keys > (int)NODUS_DNAC_STATE_PROOF_MAX_KEYS || !g_pr_keys)
+        return nsw_end(nsw_fail("The proof request has no keys."));
+    if (session == 0) { if (nsw_session_ok() == 0) c = &g_client; }
+    else if (session == 1) { if (nsw_second_ready() == 0) c = &g_client2; }
+    else nsw_fail("Unknown connection.");
+    if (c) {
+        const uint8_t *ptr[NODUS_DNAC_STATE_PROOF_MAX_KEYS];
+        size_t lens[NODUS_DNAC_STATE_PROOF_MAX_KEYS];
+        size_t off = 0;
+        int ok = 1;
+        for (int i = 0; i < n_keys; i++) {
+            if (g_pr_lens[i] == 0 || g_pr_lens[i] > NODUS_DNAC_STATE_PROOF_KEY_MAX ||
+                off + g_pr_lens[i] > g_pr_keys_len) { ok = 0; break; }
+            ptr[i] = g_pr_keys + off;
+            lens[i] = g_pr_lens[i];
+            off += g_pr_lens[i];
+        }
+        if (!ok) {
+            nsw_fail("The proof request is not well formed.");
+        } else {
+            int server_err = 0;
+            const int prc = nodus_client_dnac_state_proof_raw(c, leg, ptr, lens,
+                                                              (size_t)n_keys, &g_pr_raw,
+                                                              &g_pr_raw_len, &server_err);
+            if (prc == 0 && g_pr_raw && g_pr_raw_len > 0) {
+                rc = 0;
+            } else {
+                g_pr_server_err = server_err != 0 ? server_err : prc;
+                free(g_pr_raw);
+                g_pr_raw = NULL;
+                g_pr_raw_len = 0;
+                nsw_fail_rc(prc, "The node did not answer the proof request (rc=%d).", prc);
+            }
+        }
+    }
     return nsw_end(rc);
 }
 
@@ -4267,6 +4749,7 @@ int nsw_stake_build(int op, const char *validator_fp_hex, const char *amount_dec
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
     if (g_cancel) return nsw_end(-1);
+    if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     /* HF-8: a DELEGATE needs this wallet's chain name while param 17 is in
      * force (nsw_name_precheck). UNDELEGATE is never name-gated; a STAKE
      * here is below generation 4 (a generation-4 STAKE is refused in
@@ -4424,6 +4907,7 @@ int nsw_hf6_build(int op, const char *consent_text, const char *target_hex,
     }
     rc = -1;
     if (g_cancel) goto out;
+    if (nsw_gas_refused(fi.gas_price)) goto out;
     /* HF-8 rev 3: a STAKE here is a generation-4 STAKE (nsw_hf6_gen_ok
      * above) and needs this wallet's chain name while param 17 is in force,
      * with no exemption (nsw_name_precheck). STORAGE_REGISTER /
@@ -4775,6 +5259,8 @@ static int nsw_name_core(const uint8_t *pk, const uint8_t *sk,
     for (int i = 0; i < d->n_in; i++)
         nsw_fmt_hex(d->in_nul[i], 64, g_built.in_hex[i]);
     g_built.op = 0;
+    /* the change coin (its owner was compared with own_hex above) */
+    if (d->n_out == 1) nsw_built_set_change(d->change_id, change);
     rc = 0;
 
 done:
@@ -4978,6 +5464,7 @@ int nsw_name_build(const char *name, const char *expiry_dec) {
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
     if (g_cancel) return nsw_end(-1);
+    if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     rc = nsw_name_core(g_id.pk.bytes, g_id.sk.bytes, g_net.chain, g_list.tip,
                        fi.gas_price, name, price, expiry, nsw_rand_csprng,
                        &gen);
@@ -5684,6 +6171,7 @@ int nsw_msig_build(const char *to_hex, const char *amount_dec) {
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
+    if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     bool has_tip = false;
     uint64_t tip = 0;
     rc = nodus_client_dnac_supply_tip(&g_client, &has_tip, &tip);
@@ -6558,6 +7046,10 @@ static int nsw_evm_core(const uint8_t *pk, const uint8_t *sk,
     for (int i = 0; i < b->n_in; i++)
         nsw_fmt_hex(b->in_nul[i], 64, g_built.in_hex[i]);
     g_built.op = 0;
+    /* the change coin: one native output to this wallet when there is change;
+     * the builder's read-back compared its owner, amount and id with the
+     * decoded call (nodus_v2_evm.c v2e_readback) */
+    if (b->change > 0) nsw_built_set_change(b->change_id, b->change);
     /* recipient: the fingerprint value leaves to (WITHDRAW / REDEEM), or
      * this wallet's own (DEPOSIT: the EVM address is derived from it);
      * "" for a contract call / deployment (its target is evm_built_to) */
@@ -6765,6 +7257,7 @@ static int nsw_evm_net(dna_evm_call_t *call, const char *units_dec,
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
     if (g_cancel) return nsw_end(-1);
+    if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     if (nsw_expiry_check(g_list.tip, &gen, expiry) != 0) return nsw_end(-1);
     nodus_v2_ruleset_id_t rs;
     dna_meter_policy_t *pol = calloc(1, sizeof(*pol));
@@ -7765,6 +8258,28 @@ void nsw_lock(void) {
             g_client_inited = 0;
         }
         nsw_wipe(&g_client.identity, sizeof(g_client.identity));
+    }
+    /* the second session (plan 6.8), the kept signed bytes (plan 6.4 point 5)
+     * and a proof request: same care as the main session above */
+    if (g_client2_inited) {
+        if (g_busy) {
+            nodus_client_force_disconnect(&g_client2);
+        } else {
+            nodus_client_close(&g_client2);
+            g_client2_inited = 0;
+        }
+        nsw_wipe(&g_client2.identity, sizeof(g_client2.identity));
+    }
+    for (int i = 0; i < NSW_KEPT_MAX; i++) {
+        if (g_busy) { if (g_kept[i].env) nsw_wipe(g_kept[i].env, g_kept[i].len); }
+        else nsw_kept_free(i);
+    }
+    nsw_wipe(g_pr_lens, sizeof(g_pr_lens));
+    if (g_busy) {
+        if (g_pr_keys) nsw_wipe(g_pr_keys, g_pr_keys_len);
+        if (g_pr_raw) nsw_wipe(g_pr_raw, g_pr_raw_len);
+    } else {
+        nsw_proof_release();
     }
     nsw_wipe(&g_id, sizeof(g_id));
     nsw_site_message_clear();

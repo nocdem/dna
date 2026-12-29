@@ -9,8 +9,11 @@
 # module also carries the Nodus Connect thin core (web-wallet/connect/, JSON
 # exports connect/nc_wasm.c) on the one session of this module — the
 # wallet's one module of design docs/plans/2026-09-24-web-connect-design.md
-# rev 5 §1.1 (two sessions of one identity evict each other on a node,
-# nodus_auth.c:95-116). src/connect/core.js drives it through the wallet's
+# rev 5 §1.1 (written when a second session of one identity evicted the first on a node;
+# since nodus 0.25.5 a node keeps up to 4 sessions of one identity,
+# nodus_server.h:612-628 NODUS_MAX_SESSIONS_PER_IDENTITY, nodus_auth.c:95-116). The module
+# keeps ONE main session and, for a proof or a send again, one second session at a time
+# (nsw_second_open). src/connect/core.js drives it through the wallet's
 # queue (src/nodus/client.js).
 #
 # Usage:
@@ -337,8 +340,10 @@ sources=(
 
 exports_common=(
   # nsw_error_busy (web 0.1.119): 1 when nsw_error is the "network is busy"
-  # text of a node's RATE_LIMITED answer (nodus-send-wasm.c nsw_fail_rc)
-  nsw_error nsw_error_busy nsw_seed_buf nsw_req_reset nsw_req_add_coin
+  # text of a node's RATE_LIMITED answer (nodus-send-wasm.c nsw_fail_rc);
+  # nsw_error_gas: 1 when it is the refusal of a price that is not the proven
+  # one (nsw_gas_refused), so that the page proves the settings again
+  nsw_error nsw_error_busy nsw_error_gas nsw_seed_buf nsw_req_reset nsw_req_add_coin
   nsw_out_seed_buf nsw_out_seed_load nsw_offline_build
   nsw_built_env nsw_built_env_len nsw_built_intent nsw_built_wire
   nsw_built_chain nsw_built_recipient nsw_built_amount nsw_built_fee
@@ -347,6 +352,23 @@ exports_common=(
   # one key per address, replaceable between two attempts (plan 6.4), and the
   # key hash of the connected node
   nsw_net_add_server nsw_net_replace nsw_server_fp
+  # package W2 (plan 6.4 points 4 to 9, 6.8, 9.1): the coins a transaction
+  # creates and its refund coin (getters, no network); the rest of each coin's
+  # leaf in the coin list (getters); the expiry height the page gives
+  # (synchronous); the signed bytes kept under their intent id (nsw_resend
+  # waits on the network — ccall { async: true }; the others do not); the
+  # second session (nsw_second_open waits, ccall { async: true }) and a proof
+  # carried as received (nsw_state_proof waits, ccall { async: true }; its
+  # buffers do not)
+  nsw_built_n_out nsw_built_out_id nsw_built_out_amount nsw_built_out_token
+  nsw_built_out_self nsw_built_out_index nsw_built_refund_id
+  nsw_list_tx nsw_list_out_index nsw_list_unlock
+  nsw_list_tok_tx nsw_list_tok_out_index nsw_list_tok_unlock
+  nsw_set_expiry_base nsw_set_gas_price_expected
+  nsw_kept_count nsw_kept_has nsw_kept_drop nsw_resend
+  nsw_second_open nsw_second_close nsw_second_fp
+  nsw_proof_keys_alloc nsw_proof_lens nsw_proof_raw nsw_proof_raw_len
+  nsw_proof_server_err nsw_proof_release nsw_state_proof
   nsw_unlock nsw_identify nsw_connect
   nsw_site_message_alloc nsw_site_sign_message nsw_site_signature nsw_site_public_key
   # TOKENS (design docs/plans/2026-10-22-connect-native-tokens-design.md §6):

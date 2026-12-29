@@ -30,6 +30,9 @@ import { timed } from '../debug-log.js';
 import { NODUS_ASSET, NODUS_TOKEN_ID, nodusTokens } from '../nodus/network.js';
 import { chainName, chainNameOk, parseNameOf } from '../nodus/names.js';
 import { isNodusBusy } from '../nodus/client.js';
+import { validCreated, PROOF_TEXTS, MAX_RECORDS_NOT_FINAL, PROOF_WINDOW_BLOCKS } from '../nodus/coin-proofs.js';
+import { provenNameAnswer } from '../nodus/proven-names.js';
+import { proofKindNote } from '../activity.js';
 
 const HEX128 = /^[0-9a-f]{128}$/, HEX64 = /^[0-9a-f]{64}$/, RAW = /^(0|[1-9]\d{0,19})$/;
 const ZERO128 = '0'.repeat(128);
@@ -54,16 +57,17 @@ const DECIMALS = NODUS_ASSET.decimals;
 const builtWire = built => (typeof built?.wireId === 'string' && HEX128.test(built.wireId) ? { wire: built.wireId } : {});
 // Submits one signed envelope (dnac_spend). A node that answered "busy"
 // (web 0.1.119, isNodusBusy) forwarded nothing, so its error carries the
-// SAME signed bytes and their intent id (web 0.1.124): the wallet keeps them
-// with the pending record and sends exactly them again on "Try again"
-// (src/nodus/resubmit.js). A new signing would give different bytes (hedged
-// signature) and could not use the coins the record holds. `refused(result)`
-// is the text of a refusal; any other failure is thrown as it came.
+// intent id (web 0.1.124): the module kept the SAME signed bytes under it when it
+// sent them for the first time (plan 6.4 point 5), and "Try again" sends exactly
+// them again by that id (src/nodus/resubmit.js) — the page never holds the bytes.
+// A new signing would give different bytes (hedged signature) and could not use
+// the coins the record holds. `refused(result)` is the text of a refusal; any
+// other failure is thrown as it came.
 async function submitSigned(client, envelope, intentId, refused) {
   let result;
   try { result = await client.submit({ envelope }); }
   catch (error) {
-    if (isNodusBusy(error)) Object.assign(error, { envelope, intentId });
+    if (isNodusBusy(error)) Object.assign(error, { intentId });
     throw error;
   }
   if (!result || result.accepted !== true) throw new Error(refused(result));
@@ -123,12 +127,15 @@ export function parseRulesetCompat(result) {
 // nodus-cli cli_env_expiry: tip + 90, and for a generation-1 envelope while
 // a switch at H is committed never past H - 1, judged against the larger
 // of the two tips; with H - 1 not above it no expiry is valid.
-export function expiryHeightFor(tip, ruleset) {
+// `tip` is the height the expiry counts from: a height the light client verified when there is one (plan 6.4 point 9),
+// else the connected node's. `validityTip` (default `tip`) is the connected node's own tip, which stays in the
+// judgement against a rule change (nodus-send-wasm.c nsw_expiry_for: `hi`).
+export function expiryHeightFor(tip, ruleset, validityTip = tip) {
   if (typeof tip !== 'bigint' || tip <= 0n) throw new Error('The current Nodus block height is unknown. Nothing was sent; try again later.');
   if (!ruleset || typeof ruleset.generation !== 'bigint' || typeof ruleset.gen2Height !== 'bigint' || typeof ruleset.tip !== 'bigint') throw new Error('The Nodus network rules are unknown. Nothing was sent; try again later.');
   let expiry = tip + NODUS_EXPIRY_AHEAD;
   if (expiry > U64_MAX) throw new Error('The current Nodus block height is out of range.');
-  const hi = tip > ruleset.tip ? tip : ruleset.tip, H = ruleset.gen2Height;
+  const hi = validityTip > ruleset.tip ? validityTip : ruleset.tip, H = ruleset.gen2Height;
   if (ruleset.generation === 1n && H !== 0n) {
     if (H - 1n <= hi) throw new Error(`The Nodus network switches to new transaction rules at block ${H}, and a transaction made now could not be included before it. Nothing was sent; try again after block ${H}.`);
     if (expiry > H - 1n) expiry = H - 1n;
@@ -166,12 +173,45 @@ export function parseNameLookup(result) {
 // `name` (lower-case, src/nodus/names.js) -> its owner's fingerprint, from
 // ONE node's committed state. A name nobody holds is an error, never a
 // fallback to anything else.
+// Package W2 (plan section 9, row "Name to address"): the connected node's answer is proven against a block the light client
+// verified (leg 4: name and owner, src/nodus/coin-proofs.js proveName) before money goes to it. A lie is refused. When no
+// proof can be had the answer of an ENTRY node counts as it did before, and the review says "reported by one node"; the answer
+// of a node the wallet did not come with is never used alone.
+// An answer counts as an ENTRY node's only when the session was at the same entry node before and after the call (the module
+// redials by itself): serverFingerprint() read on both sides, not empty, equal, and an entry node. A surface without a
+// verifier (no light client) has nothing to compare with and counts as before.
+export function sameEntryNode(client, before) {
+  const v = client.verifier;
+  if (!v) return true;
+  const after = client.serverFingerprint?.() ?? '';
+  if (before === '' || before !== after) return false;
+  return typeof v.isEntry === 'function' ? v.isEntry(after) === true : (typeof v.entryNode === 'function' ? v.entryNode() : true);
+}
+export const NAME_NOT_CONFIRMED_TEXT = 'The chain name could not be confirmed: the node\u2019s answer does not match the chain. Nothing was sent.';
 export async function resolveChainName(client, name) {
   if (!client || client.state !== 'ready' || !client.nameable) throw new Error('Sending to a chain name needs the Nodus network connection, which is not available right now.');
   if (!chainNameOk(name)) throw new Error('Not a chain name: 3 to 36 letters a-z and digits.');
+  const fingerprintBefore = client.serverFingerprint?.() ?? '';
   const found = parseNameLookup(await client.nameLookup({ name }));
+  const proofs = client.verifier?.proofs;
+  let proof = { unavailable: 'no-proofs' };
+  // asked through `client` — the view of the user flow that is resolving the name (a call on another client would wait
+  // behind that flow for ever, src/nodus/client.js OPERATION QUEUE)
+  if (proofs?.proveName) proof = await proofs.proveName({ name, owner: found.found ? found.owner : ZERO128, registeredHeight: found.found ? found.registeredHeight : 0n, client });
+  // A FALSE proof is not "no proof": the name is refused, also when the node is one of ours (plan 5.2)
+  if (proof.bad) throw new Error(NAME_NOT_CONFIRMED_TEXT);
+  if (proof.unavailable) {
+    // no proof: only an entry node's word is used, marked as such. The node counts as an entry node only when the session was at
+    // the same entry node before and after the lookup (the module redials by itself).
+    const entry = sameEntryNode(client, fingerprintBefore);
+    if (!entry) throw new Error('The chain name could not be checked yet, so nothing was sent. Try again later.');
+    if (!found.found) throw new Error(`No one has registered the chain name "${name}". Nothing was sent.`);
+    return { ...found, ...(client.verifier ? { reportedByOne: true } : {}) };
+  }
+  // proven: the name is owned by the owner the node named, or by nobody; anything else is a node that lied
+  if (found.found ? proof.state !== 'OWNED' : proof.state !== 'FREE') throw new Error(NAME_NOT_CONFIRMED_TEXT);
   if (!found.found) throw new Error(`No one has registered the chain name "${name}". Nothing was sent.`);
-  return found;
+  return { ...found, provenHeight: String(proof.height) };
 }
 // The profile wallet field of each network a name can be sent to on
 // (messenger/dht/client/dna_profile.h dna_wallets_t). No field is used for
@@ -192,10 +232,13 @@ export async function resolveNameAddress({ client, chain, name }) {
 // The review rows that say where an address came from: the name, its
 // source and (showOwner) the Nodus ID that owns it. `via`: how the address
 // was read after the owner was found (non-NODUS sends).
-export function nameReviewRows({ name, owner, committedHeight }, { via = '', showOwner = true } = {}) {
+export function nameReviewRows({ name, owner, committedHeight, provenHeight, reportedByOne }, { via = '', showOwner = true } = {}) {
+  // proven against the chain's block (plan 9, "Name to address"), or the word of one entry node, said so
+  const source = provenHeight !== undefined ? `checked against block ${provenHeight} of the chain`
+    : `looked up on one Nodus node (state of block ${committedHeight})${reportedByOne ? ', reported by one node' : ''}`;
   const rows = [
     ['To (chain name)', name],
-    ['Recipient source', `Chain name${via ? `, then ${via}` : ''} — looked up on one Nodus node (state of block ${committedHeight}).`]
+    ['Recipient source', `Chain name${via ? `, then ${via}` : ''} — ${source}.`]
   ];
   if (showOwner) rows.push(['Name owner (Nodus ID)', owner]);
   return rows;
@@ -235,25 +278,36 @@ export function isClaimRow(row) {
     && row.tokenId === undefined && row.symbol === NODUS_ASSET.symbol && typeof row.address === 'string' && row.to === row.address;
 }
 // Coins of every NODUS send that is not known to have stayed out of the chain.
-// Only a scan result sets 'expired' (tip past expiry_height and the intent not
-// found); 'confirmed' coins are spent; every other state keeps them locked.
-// A claim record holds no coin of this wallet (its "input" is the coin it
-// creates), so it locks nothing.
+// A coin is free only when its record lists it in `freed`: a proof (src/nodus/
+// coin-proofs.js judgePayment, plan 9.1) found it there after the payment could no
+// longer be carried out, or after it failed. No status frees a coin by itself and
+// no node's word does: a record that is pending, included, confirmed, failed,
+// expired or unverified holds every input it does not list as freed. A claim
+// record holds no coin of this wallet (its "input" is the coin it creates), so it
+// locks nothing.
 export function lockedInputs(rows) {
   const locked = new Set();
-  for (const row of rows) if (isNodusRow(row) && !isClaimRow(row) && row.status !== 'expired') for (const input of row.inputs || []) locked.add(input);
+  for (const row of rows) {
+    if (!isNodusRow(row) || isClaimRow(row)) continue;
+    const freed = new Set(Array.isArray(row.freed) ? row.freed : []);
+    for (const input of row.inputs || []) if (!freed.has(input)) locked.add(input);
+  }
   return locked;
 }
-// The chain tip as the connected node reports it, for releasing the lock of a
-// quarantined Activity record (src/app.js reconcileQuarantine). A tip of 0 (the
-// node's answer to a failed read) or an invalid one is an error, never a tip.
-// -> { tip: BigInt }. A lagging node reports a LOWER tip, never a higher one.
-export async function coinView({ client, from } = {}) {
+// The chain height that releases the lock of a quarantined Activity record (src/app.js reconcileQuarantine; BUGS
+// W-27, plan 9.4): a VERIFIED height only — the newest block the light client checked in this occasion (src/nodus/
+// node-book.js withLight) — never the connected node's word, which a lie could push past a record's expiry. It needs
+// light blocks and no proof. When no height can be verified (no light client, the lock of two signed histories, a
+// check that did not end) this is an error and the record keeps its lock: the coins stay held until it can.
+// -> { tip: BigInt }.
+export async function coinView({ client, from, nodeList } = {}) {
   if (!client || client.state !== 'ready') throw new Error('Nodus connection is not ready.');
   if (from !== client.fingerprint) throw new Error('Nodus address does not match the connected identity.');
-  const tip = parseTip((await client.list()).tip);
-  if (tip <= 0n) throw new Error('The chain height could not be read.');
-  return { tip };
+  if (typeof nodeList?.withLight !== 'function') throw new Error('The chain height could not be verified.');
+  // 'update-required' (newer rules than this wallet knows) does not stop it: blocks can still be checked (plan 9.2)
+  const out = await nodeList.withLight(light => light.newestVerified(), { tolerate: ['update-required'] });
+  if (!out.ok || !Number.isSafeInteger(out.value) || out.value <= 0) throw new Error('The chain height could not be verified yet.');
+  return { tip: BigInt(out.value) };
 }
 // The quarantined records that still lock coins: every record object not in
 // `released` (a Set of the record objects themselves — two records may list the
@@ -294,8 +348,19 @@ export function parseCoins(listing) {
     seen.add(coin.nullifier);
     const amount = rawUnits(coin.amount, 'coin amount');
     if (amount === 0n) throw new Error('The Nodus module returned an invalid coin list.');
-    return { nullifier: coin.nullifier, amount: coin.amount };
+    return { nullifier: coin.nullifier, amount: coin.amount, ...coinLeaf(coin) };
   });
+}
+// The rest of a coin's leaf, as the node listed it (plan 6.4 point 8): the transaction id, the output number and the
+// unlock height. Present only when all three are well formed; a module that does not hand them out (an older build)
+// gives none, and the coin is then compared with nothing (src/nodus/coin-proofs.js: its proof says DIFFERENT, never
+// PRESENT).
+function coinLeaf(coin) {
+  if (typeof coin.txHash === 'string' && HEX128.test(coin.txHash) && Number.isSafeInteger(coin.outputIndex) && coin.outputIndex >= 0 && coin.outputIndex <= 0xffffffff &&
+      typeof coin.unlockBlock === 'string' && RAW.test(coin.unlockBlock)) {
+    return { txHash: coin.txHash, outputIndex: coin.outputIndex, unlockBlock: coin.unlockBlock };
+  }
+  return {};
 }
 export function parseBalance(result) {
   if (!result) throw new Error('The Nodus module returned an invalid balance.');
@@ -350,7 +415,7 @@ export function parseTokenCoins(listing, tokenId) {
     seen.add(coin.nullifier);
     if (rawUnits(coin.amount, 'coin amount') === 0n) throw invalid();
     return coin.tokenId === tokenId;
-  }).map(coin => ({ nullifier: coin.nullifier, amount: coin.amount }));
+  }).map(coin => ({ nullifier: coin.nullifier, amount: coin.amount, tokenId: coin.tokenId, ...coinLeaf(coin) }));
   const status = Array.isArray(listing?.tokens) ? listing.tokens.find(t => t?.tokenId === tokenId) : undefined;
   return { coins, listed: status?.listed === true, truncated: status?.truncated === true };
 }
@@ -369,8 +434,24 @@ export function decodeBuilt(built) {
     envelope: built.envelope, intentId: built.intentId, recipient: d.recipient, chainId: d.chainId, inputs: [...d.inputs],
     amount: rawUnits(d.amount, 'transaction amount'), fee: rawUnits(d.fee, 'network fee'), change: rawUnits(d.change, 'change amount'),
     tokenId: d.tokenId, tokenChange: rawUnits(d.tokenChange, 'token change amount'),
-    expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built)
+    expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built), ...builtCoins(built)
   };
+}
+// The coins the signed bytes create and the refund coin of a failed transaction, as the module read them back
+// (plan 6.4 point 7): [{ id, amount, self, index, token? }] in output order, `index` being the output number the chain writes
+// for the coin, and the refund coin's id. A spend lists every output; a staking, HF-6, name or smart-contract envelope lists
+// its change coin, and none when it has no change: `created` is then empty and the refund coin alone is known (a failed
+// transaction ends by it, plan 9.1 step 4). A module that hands none out gives none, and the record then has no created-coin
+// proof (its payment can end only by the other steps of 9.1).
+export function builtCoins(built) {
+  const outputs = Array.isArray(built?.outputs) ? built.outputs : [];
+  const created = outputs.map((o, position) => ({
+    id: o?.id, amount: o?.amount, self: o?.self === true, index: Number.isSafeInteger(o?.index) ? o.index : position,
+    ...(o?.tokenId && o.tokenId !== ZERO128 ? { token: o.tokenId } : {})
+  }));
+  const refund = typeof built?.refundId === 'string' && HEX128.test(built.refundId) ? built.refundId : undefined;
+  if (!validCreated(created) || (created.length === 0 && refund === undefined)) return {};
+  return { created, ...(refund ? { refund } : {}) };
 }
 const nodusText = units => `${formatUnits(units, DECIMALS)} ${NODUS_ASSET.symbol}`;
 
@@ -382,12 +463,33 @@ const nodusText = units => `${formatUnits(units, DECIMALS)} ${NODUS_ASSET.symbol
 // balance row is missing or invalid an error row — neither touches the NODUS
 // row. (An address holding more than 256 token kinds makes the node refuse
 // the whole answer, and with it this read: no balance, never a zero.)
-export async function balances(chain, address, _endpoint, { signal, client } = {}) {
+export async function balances(chain, address, _endpoint, { signal, client, proofs = null } = {}) {
   if (chain !== NODUS_ASSET.chain || !client || client.state !== 'ready') throw new Error('Nodus connection is not ready.');
   if (address !== client.fingerprint) throw new Error('Nodus address does not match the connected identity.');
   const result = await client.balance({ signal });
   const { spendable } = parseBalance(result);
-  const rows = [{ symbol: NODUS_ASSET.symbol, balance: formatUnits(spendable, DECIMALS) }];
+  // Package W2 (plan section 9, row "Balance"): the part of the sum that this wallet has not proven yet is handed out as
+  // `checking` ("being checked"); it can be spent all the same (plan 9.1). The read does NOT wait for the proof: what is
+  // known of the book answers at once and the proof of the rest runs in the background (a later read finds it done). `balance`
+  // stays the sum the node reports until the screens that show balances (src/portfolio-view.js, the extension's balance
+  // screens) show the two parts apart: reducing it to the proven part with the rest invisible would show a wallet's funds as
+  // missing. A coin list that cannot be read hands out no `checking`.
+  let checking = 0n;
+  if (proofs?.checkingOf) {
+    try {
+      const before = client.serverFingerprint?.() ?? '';
+      const listing = await client.list({ signal });
+      // the node that gave this list: known only when the session was at the same node before and after the question
+      const lister = before === (client.serverFingerprint?.() ?? '') ? before : '';
+      const coins = parseCoins(listing);
+      checking = proofs.checkingOf(coins).reduce((sum, coin) => sum + BigInt(coin.amount), 0n);
+      if (checking > spendable) checking = spendable;
+      const complete = listing.truncated !== true;
+      // a round also when the list leaves out a coin the wallet proved (plan 9, row "A coin the wallet knew is missing")
+      if (checking > 0n || (complete && proofs.missesKnown?.(coins))) void proofs.proveInBackground(coins, { complete, height: listing.tip ?? null, lister });
+    } catch { checking = 0n; }
+  }
+  const rows = [{ symbol: NODUS_ASSET.symbol, balance: formatUnits(spendable, DECIMALS), ...(checking > 0n ? { checking: formatUnits(checking, DECIMALS) } : {}) }];
   for (const pin of pinnedTokens(client)) {
     const row = pin.available ? tokenBalanceOf(result, pin.tokenId) : null;
     rows.push(!pin.available ? { symbol: pin.symbol, error: true, unavailable: true }
@@ -396,15 +498,169 @@ export async function balances(chain, address, _endpoint, { signal, client } = {
   return rows;
 }
 
+// ── What every NODUS build that spends coins takes from the verified chain (package W2, plan 6.4 points 7 to 9, section 9
+// rows "Gas price" and "Height used for a new transaction's expiry", 9.1) ───────────────────────────────────────────────
+// prepare(), prepareStake, prepareHf6, prepareName and the smart-contract builds (src/evm/contract.js) all use it, so that no
+// builder signs an expiry that counts from the connected node's word or builds with a price that node names unchecked:
+//   - the expiry counts from the height the light client verified (`heights`), after the client moved forward; a node whose
+//     tip is more than 30 blocks above or below it is not believed; when no height can be verified the tip of an ENTRY node
+//     counts, marked "reported by one node"; a node the wallet did not come with is never believed alone, and then nothing is built;
+//   - the price of a gas unit is the proven one (`verifier.gasPrice()`), and the module refuses a node that reports another;
+//     when the two differ the settings are proven again once (`gasPrice({ force: true })`, a vote can change the price); when
+//     they cannot be proven an entry node's price counts, marked;
+//   - an answer is an entry node's only when the session was at the same entry node before and after each call (`seen`);
+//   - the light client has a time of its own (`within`): 20 s for the height and the price together, 60 s when a name was typed;
+//   - more payments waiting for their check than a saved record can hold are refused BEFORE anything is built.
+// Without a verifier (no light client on this surface) nothing is compared, no mark is made and the request carries neither
+// `expiryBase` nor `gasPrice`: the module counts from the listing's tip and takes the node's price, as it always did.
+// `heights` (optional): async () => BigInt | null; `entryNode`: whether the connected node is one the wallet came with when no
+// verifier can tell; `unresolved`: the number of this wallet's records that are not final.
+export function senderBasis(client, { heights = null, entryNode = true, unresolved = 0, budgetMs = 20_000 } = {}) {
+  const verifier = client.verifier ?? null;
+  if (heights === null && typeof verifier?.heights === 'function') heights = verifier.heights;
+  let entrySteady = true;
+  const entryAt = fp => (typeof verifier.isEntry === 'function' ? verifier.isEntry(fp) === true : (typeof verifier.entryNode === 'function' ? verifier.entryNode() : true));
+  // An answer is an ENTRY node's only when the session was at the same entry node before and after each call (the module
+  // redials by itself): serverFingerprint() is read on both sides of the listing, the ruleset and the build, not once at the
+  // start. Without a verifier (no light client) nothing is compared.
+  const seen = async work => {
+    const before = client.serverFingerprint?.() ?? '';
+    const value = await work();
+    if (verifier) {
+      const after = client.serverFingerprint?.() ?? '';
+      if (before === '' || before !== after || !entryAt(after)) entrySteady = false;
+    }
+    return value;
+  };
+  const started = Date.now();
+  const within = async work => {
+    const left = Math.max(1000, budgetMs - (Date.now() - started));
+    let timer;
+    try { return await Promise.race([work(), new Promise(resolve => { timer = setTimeout(() => resolve(null), left); })]); }
+    finally { clearTimeout(timer); }
+  };
+  if (typeof verifier?.unresolved === 'function') unresolved = Math.max(unresolved, verifier.unresolved());
+  const isEntryNode = () => (verifier ? entrySteady : entryNode);
+  const facts = { tip: 0n, base: 0n, verified: null, reportedByOne: false, price: null, priceReportedByOne: false };
+  const priceWaits = () => new Error('The network fee could not be checked yet, so nothing was sent. Try again later.');
+  const basis = {
+    verifier, seen, within,
+    // More payments waiting for their check than a saved record can hold: refused BEFORE anything is sent (plan 9.1).
+    refuseTooMany() { if (unresolved >= MAX_RECORDS_NOT_FINAL) throw new Error(PROOF_TEXTS.tooMany); },
+    get entryNode() { return isEntryNode(); },
+    get base() { return facts.base; },
+    get verified() { return facts.verified; },
+    get price() { return facts.price; },
+    // The height the expiry counts from, judged against `tip` (the connected node's, from its coin listing).
+    async height(tip) {
+      facts.tip = tip;
+      let verified = null;
+      if (typeof heights === 'function') { try { verified = await within(() => heights()); } catch { verified = null; } }
+      facts.verified = typeof verified === 'bigint' && verified > 0n ? verified : null;
+      facts.reportedByOne = false;
+      if (facts.verified !== null) {
+        const spread = BigInt(PROOF_WINDOW_BLOCKS);
+        if (tip > facts.verified + spread || tip + spread < facts.verified) throw new Error('The connected Nodus node reports a block height that does not fit the chain. Nothing was sent; try again later.');
+        facts.base = facts.verified;
+      } else if (isEntryNode()) {
+        // marked only where the surface has a light client (a verifier): a page without one has nothing to compare with
+        facts.base = tip;
+        facts.reportedByOne = verifier !== null;
+      } else {
+        throw new Error('The block height could not be checked yet, so nothing was sent. Try again later.');
+      }
+      return facts.base;
+    },
+    // The price of a gas unit the chain set: the proven one; else an entry node's, marked; else nothing is built. Called after
+    // height(): a remembered price is as old as the newest VERIFIED block says (node-book.js rememberedPrice), so without a
+    // verified height its age is not known and it does not count as proven.
+    async price() {
+      let proven = null;
+      if (typeof verifier?.gasPrice === 'function' && (facts.verified !== null || typeof heights !== 'function')) { try { proven = await within(() => verifier.gasPrice()); } catch { proven = null; } }
+      facts.priceReportedByOne = false;
+      if (typeof proven === 'bigint') { facts.price = proven; return proven; }
+      if (!isEntryNode()) throw priceWaits();
+      facts.price = null;
+      facts.priceReportedByOne = verifier !== null;
+      return null;
+    },
+    // `run({ expiryBase?, gasPrice? })` makes the module's build call; the node's answers count as an entry node's only while
+    // the session stays at one (`seen`). A node that reports another price than the proven one makes the module refuse
+    // (`error.gasMismatch`): the settings are then proven again, once, and the build repeated with what they say.
+    async build(run) {
+      const extra = () => ({
+        ...(facts.base !== facts.tip ? { expiryBase: facts.base.toString() } : {}),
+        ...(facts.price !== null ? { gasPrice: facts.price.toString() } : {})
+      });
+      try { return await seen(() => run(extra())); }
+      catch (error) {
+        if (error?.gasMismatch !== true || facts.price === null) throw error;
+        let again = null;
+        try { again = await within(() => verifier.gasPrice({ force: true })); } catch { again = null; }
+        if (typeof again === 'bigint') {
+          // the node still names another price than the chain's settings say: it is wrong, nothing is built
+          if (again === facts.price) throw error;
+          facts.price = again; facts.priceReportedByOne = false;
+        } else if (isEntryNode()) {
+          facts.price = null; facts.priceReportedByOne = verifier !== null;
+        } else throw priceWaits();
+        return seen(() => run(extra()));
+      }
+    },
+    // After the build: the node's price, height and listing counted as an entry node's only while the session stayed at one.
+    finish(what = 'transfer') {
+      if (verifier && !entrySteady && (facts.reportedByOne || facts.priceReportedByOne)) throw new Error(`The connection to the network changed while the ${what} was being made. Nothing was sent; try again.`);
+    },
+    // The review rows that say what rests on one node's word.
+    rows() {
+      return [...(facts.reportedByOne ? [['Block height', 'Reported by one node']] : []), ...(facts.priceReportedByOne ? [['Fee price', 'Reported by one node']] : [])];
+    },
+    // The height at which an input was proven present, from the coin book, when the coin is listed with exactly the proven
+    // leaf (plan 9.3); 0 when it never was. Kept in the record when it is made, so that it is known from the first check on.
+    provenAt(coin) {
+      const book = verifier?.proofs?.book;
+      if (!book || typeof book.matches !== 'function' || !coin || !book.matches(coin.nullifier, coin)) return 0;
+      return Number(book.get(coin.nullifier)?.height) || 0;
+    },
+    // What the pending record is made from (src/activity.js recordActivity): the inputs, the expiry, the coins the transaction
+    // creates and its refund coin, the height its expiry counts from ('0' = the connected node's own), the leaf each input had in
+    // the listing (this tab only) and the height each was proven at. `coins`: the listing's coins (parseCoins shape).
+    // `decoded`: the module's read-back with `created` / `refund` / `wire` as decodeBuilt and its kin give them.
+    details({ decoded, tip, coins, proofKind }) {
+      const listed = new Map(coins.map(coin => [coin.nullifier, coin]));
+      const leaves = Object.fromEntries(coins.filter(coin => decoded.inputs.includes(coin.nullifier) && coin.txHash).map(coin => [coin.nullifier, { amount: coin.amount, tokenId: coin.tokenId, txHash: coin.txHash, outputIndex: coin.outputIndex, unlockBlock: coin.unlockBlock }]));
+      const proven = decoded.inputs.map(input => basis.provenAt(listed.get(input)));
+      return {
+        hash: decoded.intentId, expiryHeight: decoded.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...decoded.inputs], ...(decoded.wire ? { wire: decoded.wire } : {}),
+        ...(decoded.created ? { created: decoded.created, ...(decoded.refund ? { refund: decoded.refund } : {}) } : {}),
+        base: facts.verified !== null && facts.base === facts.verified ? facts.base.toString() : '0',
+        leaves, ...(proven.some(h => h > 0) ? { proven } : {}), ...(proofKind ? { proofKind } : {})
+      };
+    }
+  };
+  return basis;
+}
+
 // Builds and signs one SPEND for review. `locked`: coins of pending sends
 // (lockedInputs). `inputs`: a resend's exact coins (resendInputs), else null.
 // `tokenId` (REQUIRED, 128 hex; all zeros = NODUS): the asset being sent — the
 // send form's identity, never a symbol (design 2026-10-22-connect-native-
 // tokens-design.md §6 item 1). A pinned token is sent through the module's
 // token build; its amount is in that token's decimals.
-export async function prepare({ client, from, to, amount, tokenId, locked = new Set(), inputs = null }) {
+// Package W2 (plan 6.4 point 9, 9.1): `heights` is the page's way to a height the light client verified,
+// `async () => BigInt | null` (the verified height after the light client was moved forward, or null when none can be
+// verified); `entryNode` says whether the connected node is one the wallet came with (a built-in entry node); `unresolved`
+// is the number of this wallet's records that are not final. Without `heights` (a surface that has no light client)
+// the connected node's tip is used and marked, as before.
+export async function prepare({ client, from, to, amount, tokenId, locked = new Set(), inputs = null, heights = null, entryNode = true, unresolved = 0 }) {
   if (!client || client.state !== 'ready') throw new Error('Nodus sending is not available right now.');
   if (from !== client.fingerprint) throw new Error('Nodus address does not match the connected identity.');
+  // what the page gave the client (client.setVerifier) stands in for what the caller did not pass; the light client has a time of
+  // its own: 20 s for the verified height and the price together, 60 s when a name has to be proven (the name's proof is bounded
+  // by its own loop); after it the rules for "no proof" apply (senderBasis)
+  const basis = senderBasis(client, { heights, entryNode, unresolved, budgetMs: typeof to === 'string' && !HEX128.test(to.trim().toLowerCase()) ? 60_000 : 20_000 });
+  const { seen } = basis;
+  basis.refuseTooMany();
   const asset = sendAsset(client, tokenId);
   const units = asset.native ? nodusAmountUnits(amount) : (() => {
     const value = amountUnits(typeof amount === 'string' ? amount.trim() : amount, asset.decimals);
@@ -417,7 +673,7 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
   const { recipient, resolved } = await step('recipient-resolve', () => resolveNodusRecipient(client, to));
   const balanceAnswer = await step('balance', () => client.balance());
   const { spendable } = parseBalance(balanceAnswer);
-  const listing = await step('list', () => client.list());
+  const listing = await step('list', () => seen(() => client.list()));
   const coins = parseCoins(listing);
   // A read error on the node answers "0 coins" (design §1.4); with a positive
   // spendable balance, an empty list is a read failure, not "insufficient".
@@ -436,8 +692,13 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
     if (tokenCoins.length === 0 && tokenSpendable > 0n) throw new Error(`Your ${asset.symbol} coin list could not be read. Nothing was sent; try again later.`);
   }
   // HF-4: which rules the node runs, then the expiry they allow.
-  const ruleset = parseRulesetInfo(await step('ruleset-info', () => client.rulesetInfo()));
-  const tip = parseTip(listing.tip), expiryHeight = expiryHeightFor(tip, ruleset);
+  const ruleset = parseRulesetInfo(await step('ruleset-info', () => seen(() => client.rulesetInfo())));
+  const tip = parseTip(listing.tip);
+  // The height the expiry counts from and the price of a gas unit (plan section 9, rows "Height used for a new transaction's
+  // expiry" and "Gas price"): the verified ones; else an entry node's, marked; else nothing is built (senderBasis).
+  const base = await basis.height(tip);
+  const expiryHeight = expiryHeightFor(base, ruleset, tip);
+  await basis.price();
   let candidates;
   if (inputs) {
     const listed = new Map([...coins, ...tokenCoins].map(coin => [coin.nullifier, coin]));
@@ -454,7 +715,20 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
     }
   }
   const request = { to: recipient, amount: units.toString(), expiryHeight: expiryHeight.toString(), coins: candidates };
-  const decoded = decodeBuilt(await step('build-and-sign', () => (asset.native ? client.buildAndSign({ ...request, tokenId: asset.tokenId }) : client.tokenBuildAndSign({ ...request, tokenId: asset.tokenId }))));
+  const buildWith = list => basis.build(extra => (asset.native ? client.buildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId }) : client.tokenBuildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId })));
+  // Proven coins are taken first (plan 9.1): the build is tried with them alone, and with every candidate only when they do not
+  // cover it. A resend of exact coins (`inputs`) is built as it is.
+  const verifier = basis.verifier;
+  const isProvenCoin = typeof verifier?.isProven === 'function' ? verifier.isProven : null;
+  const provenOnly = !inputs && isProvenCoin ? candidates.filter(coin => isProvenCoin(coin)) : [];
+  let built;
+  if (provenOnly.length > 0 && provenOnly.length < candidates.length) {
+    try { built = await step('build-and-sign', () => buildWith(provenOnly)); }
+    catch (error) { if (!/Insufficient|Not enough/i.test(error?.message ?? '')) throw error; }
+  }
+  built ??= await step('build-and-sign', () => buildWith(candidates));
+  const decoded = decodeBuilt(built);
+  basis.finish();
   // The signed envelope must be exactly what was requested — the TOKEN too
   // (§6 item 1: prepare() refuses when decoded.token differs from the
   // requested one) — or nothing is shown.
@@ -475,7 +749,8 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
     ...(asset.native ? [['Change back to you', nodusText(decoded.change)]]
       : [[`${asset.symbol} change back to you`, `${formatUnits(decoded.tokenChange, asset.decimals)} ${asset.symbol}`], ['NODUS change back to you', nodusText(decoded.change)]]),
     ['Valid until block', decoded.expiryHeight.toString()],
-    ...expiryCapRows(tip, decoded.expiryHeight, ruleset),
+    ...expiryCapRows(base, decoded.expiryHeight, ruleset),
+    ...basis.rows(),
     ['Chain ID', decoded.chainId],
     ['Fee note', 'The network fee may be charged even if the transfer fails.']
   ];
@@ -492,7 +767,11 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
     async send(onBroadcast) {
       if (used) throw new Error('This review is already closed.');
       used = true;
-      await onBroadcast({ hash: decoded.intentId, expiryHeight: decoded.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...decoded.inputs], ...(decoded.wire ? { wire: decoded.wire } : {}) });
+      // `created` and `refund` (the coins the chain will create and the refund coin of a failed payment), `base` (the
+      // height the expiry counts from, 0 when it is the node's own) and `leaves` (the leaf each input had in the
+      // listing, this tab only) are what 9.1 proves the payment's end by (src/nodus/coin-proofs.js); `proven` is the height
+      // each input was proven present at, from the coin book (senderBasis details).
+      await onBroadcast(basis.details({ decoded, tip, coins: [...coins, ...tokenCoins] }));
       await submitSigned(client, decoded.envelope, decoded.intentId, () => 'The Nodus network did not accept this transfer. Its coins stay held until the transfer expires.');
       return decoded.intentId;
     }
@@ -500,28 +779,43 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
 }
 
 // Activity tracker check for a pending NODUS send (src/activity.js
-// watchActivity `check`): scans blocks fromHeight..expiryHeight for its
-// intent_id. The answer comes from ONE node (design §3 A3, §5 item 16).
+// watchActivity `check`). The connected node's block pages (scanConfirm) are a
+// REPORT of ONE node and decide nothing about money: found there only makes the
+// record "included", which is not final (plan 9.1 step 2). What ends a payment,
+// frees its coins or calls it made is a proof (src/nodus/coin-proofs.js
+// `proofs.checkPayment`, judgePayment): the coins this payment created, its refund
+// coin and its input coins, proven against a block the light client verified. When
+// no proof can be had (no light client, a lock, a header that is not verified yet,
+// a busy node) nothing changes and the coins stay held (step 9, 9.2). This function
+// never sends anything (plan 9.1: the code that watches records never sends).
 //
 // A claim record (isClaimRow) is scanned the same way: the module also
 // matches an applied claim that created the coin `row.hash`. A claim has no
 // expiry block — the record's expiryHeight only bounds this scan — so past
 // it the answer comes from claimStatus(): claimed (proven) -> confirmed,
-// otherwise 'expired' with a note that says what that means for a claim.
-export async function checkNodusActivity(row, { signal, client } = {}) {
+// otherwise 'expired' with a note that says what that means for a claim. A claim
+// holds no coin of this wallet and stays with its own rule (section 9, "Claims").
+export async function checkNodusActivity(row, { signal, client, proofs = null } = {}) {
   if (!isNodusRow(row) || !HEX128.test(row.hash)) throw new Error('Invalid activity record.');
   if (!client || client.state !== 'ready') throw new Error('Nodus connection is not ready.');
   const claim = isClaimRow(row);
   const fromHeight = rawUnits(row.fromHeight, 'block height'), expiryHeight = rawUnits(row.expiryHeight, 'block height');
+  const askedAt = client.serverFingerprint?.() ?? '';
   const result = await client.scanConfirm({ intentId: row.hash, fromHeight: row.fromHeight, toHeight: row.expiryHeight }, { signal });
+  // the node whose page this is: known only when the session was at the same node before and after (the module redials by itself)
+  const reportedBy = askedAt !== '' && askedAt === (client.serverFingerprint?.() ?? '') ? askedAt : '';
   if (!result || typeof result.found !== 'boolean') throw new Error('The Nodus module returned an invalid status.');
   const tip = rawUnits(result.tip, 'block height');
+  let reportedBlock = null;
   if (result.found) {
     const height = rawUnits(result.height, 'block height');
     if (height < fromHeight || height > expiryHeight) throw new Error('The Nodus module returned an invalid status.');
-    // `block`: the inclusion height, for the status line after a submission
-    // (src/activity.js submissionStatus); src/activity-storage.js does not keep it.
-    return { status: 'confirmed', block: height.toString(), note: claim ? `Allocation claimed in block ${height} (reported by one Nodus node).` : `Included in block ${height} (reported by one Nodus node).` };
+    if (claim) {
+      // `block`: the inclusion height, for the status line after a submission
+      // (src/activity.js submissionStatus); src/activity-storage.js does not keep it.
+      return { status: 'confirmed', block: height.toString(), note: `Allocation claimed in block ${height} (reported by one Nodus node).` };
+    }
+    reportedBlock = height.toString();
   }
   if (claim) {
     if (tip <= expiryHeight) return { status: 'pending', note: `Waiting for the claim to be included (checking up to block ${expiryHeight}).` };
@@ -529,8 +823,33 @@ export async function checkNodusActivity(row, { signal, client } = {}) {
     if (status.found && status.claimed === 'yes') return { status: 'confirmed', note: 'Your allocation has been claimed (reported by one Nodus node).' };
     return { status: 'expired', note: `Not seen in blocks ${fromHeight} to ${expiryHeight}. If your allocation is still offered for claiming, you can claim it again; an allocation is never paid out twice.` };
   }
-  if (tip > expiryHeight) return { status: 'expired', note: `Not included before block ${expiryHeight}; it can no longer be included and its coins are free again.` };
-  return { status: 'pending', note: `Waiting for inclusion; valid until block ${expiryHeight}.` };
+  // what one node said, shown as such until a proof settles it
+  const provisional = reportedBlock !== null
+    ? { status: 'included', block: reportedBlock, note: PROOF_TEXTS.seen(reportedBlock) }
+    : { status: 'pending', note: tip > expiryHeight ? PROOF_TEXTS.noProof : PROOF_TEXTS.waiting(expiryHeight) };
+  if (!proofs) return provisional;
+  const outcome = await proofs.checkPayment(row, { reportedBlock, reportedBy });
+  // a round that is paced (one proof for one payment in 6 blocks) leaves the record as it is, its note too, unless the node's
+  // report has just made it "included"
+  if (outcome.unavailable === 'paced') return reportedBlock !== null && row.status !== 'included' ? provisional : {};
+  if (outcome.unavailable) {
+    // no proof: the record keeps what it had (a final record never gets here); the node's report may raise it to "included"
+    return reportedBlock !== null ? provisional : { status: row.status === 'included' ? 'included' : 'pending', note: provisional.note };
+  }
+  const update = {
+    // "Delegation made: checked." for a delegation, "Payment made: checked." for a payment (the words of the record's kind)
+    status: outcome.status, note: proofKindNote(row.proofKind, outcome.status, outcome.note), proven: outcome.proven, proofHeight: String(outcome.height),
+    ...(reportedBlock !== null ? { block: reportedBlock } : {}),
+    resendDue: outcome.resend === true
+  };
+  if (outcome.final) {
+    // a proof ended the payment: the record keeps it across a restart (`pf`), its free coins are listed, the signed bytes go
+    update.pf = true;
+    update.freed = outcome.free.map(i => row.inputs[i]);
+    update.resendDue = false;
+    try { await client.keptDrop?.({ intentId: row.hash }); } catch { /* the bytes are wiped with the module anyway */ }
+  }
+  return update;
 }
 
 // ── Staking (0.1.29) ──────────────────────────────────────────────────────
@@ -666,7 +985,7 @@ function decodeStake(built) {
   return {
     envelope: built.envelope, intentId: built.intentId, op: d.op, validator: d.validator, validatorId, chainId: d.chainId, inputs: [...d.inputs],
     amount: rawUnits(d.amount, 'transaction amount'), commissionBps: rawUnits(d.commissionBps, 'commission'), fee: rawUnits(d.fee, 'network fee'),
-    change: rawUnits(d.change, 'change amount'), expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built)
+    change: rawUnits(d.change, 'change amount'), expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built), ...builtCoins(built)
   };
 }
 // A STAKE from Earn under the HF-6 generation: its layout needs the node's
@@ -683,9 +1002,12 @@ export const HF6_STAKE_CONSENT_TEXT = 'Becoming a witness now needs your node\'s
 // hex (delegate / undelegate). `amount`: NODUS text (delegate /
 // undelegate; stake always bonds exactly the self-bond). `commissionBps`:
 // integer text (stake). `locked`: coins of pending NODUS transactions
-// (lockedInputs) — never offered to the builder.
-export async function prepareStake({ client, from, kind, validator, amount, commissionBps, locked = new Set() } = {}) {
+// (lockedInputs) — never offered to the builder. The expiry counts from the verified height and the build takes the proven
+// price (senderBasis); `heights`, `entryNode` and `unresolved` are its optional inputs, as for prepare().
+export async function prepareStake({ client, from, kind, validator, amount, commissionBps, locked = new Set(), heights = null, entryNode = true, unresolved = 0 } = {}) {
   stakeReady(client, from);
+  const basis = senderBasis(client, { heights, entryNode, unresolved });
+  basis.refuseTooMany();
   if (!['delegate', 'undelegate', 'stake'].includes(kind)) throw new Error('Unknown staking action.');
   // Fresh lists: the module resolves the validator's key from ITS last
   // listing, and the rules below read the current rows.
@@ -724,19 +1046,21 @@ export async function prepareStake({ client, from, kind, validator, amount, comm
     }
   }
   const { spendable } = parseBalance(await client.balance());
-  const listing = await client.list();
+  const listing = await basis.seen(() => client.list());
   const coins = parseCoins(listing);
   if (coins.length === 0 && spendable > 0n) throw new Error('Your coin list could not be read. Nothing was sent; try again later.');
   // HF-4: which rules the node runs, then the expiry they allow.
-  const ruleset = parseRulesetInfo(await client.rulesetInfo());
+  const ruleset = parseRulesetInfo(await basis.seen(() => client.rulesetInfo()));
   // The module refuses this too (it is the authority: it asks the node again
   // when it builds); a module without hf6Rules leaves it to the module.
   const hf6Generation = client.hf6Rules && Number.isSafeInteger(client.hf6Rules.generation) && client.hf6Rules.generation >= 1 ? BigInt(client.hf6Rules.generation) : null;
   if (kind === 'stake' && hf6Generation !== null && ruleset.generation >= hf6Generation) throw new Error(HF6_STAKE_CONSENT_TEXT);
-  const tip = parseTip(listing.tip), expiryHeight = expiryHeightFor(tip, ruleset);
+  const tip = parseTip(listing.tip), base = await basis.height(tip), expiryHeight = expiryHeightFor(base, ruleset, tip);
+  await basis.price();
   const candidates = coins.filter(coin => !locked.has(coin.nullifier));
   if (candidates.length === 0) throw new Error(locked.size ? 'Your coins are held by a pending transaction. Wait for it to be included or to expire.' : 'Insufficient NODUS balance.');
-  const d = decodeStake(await client.stakeBuild({ op: kind, validator: kind === 'stake' ? '' : target, amount: units.toString(), commissionBps: commission.toString(), expiryHeight: expiryHeight.toString(), coins: candidates }));
+  const d = decodeStake(await basis.build(extra => client.stakeBuild({ op: kind, validator: kind === 'stake' ? '' : target, amount: units.toString(), commissionBps: commission.toString(), expiryHeight: expiryHeight.toString(), coins: candidates, ...extra })));
+  basis.finish('transaction');
   // The signed envelope must be exactly what was requested, or nothing is shown.
   if (d.op !== kind || d.validator !== target || d.amount !== units || d.commissionBps !== commission || d.expiryHeight !== expiryHeight || d.chainId !== client.chainId) throw new Error('The signed transaction does not match your request. Nothing was sent.');
   const amounts = new Map(candidates.map(coin => [coin.nullifier, BigInt(coin.amount)]));
@@ -774,7 +1098,7 @@ export async function prepareStake({ client, from, kind, validator, amount, comm
       ['Bond returns to', `${from} (your own address)`], ['Network fee', nodusText(d.fee)], ['Change back to you', nodusText(d.change)],
       ['Important', 'The bond stays locked while you are a witness. This wallet has no way to unstake it: there is no leave-the-witness-set action here. An active witness is expected to take part in producing blocks; one that does not is retired automatically.']);
   }
-  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(tip, d.expiryHeight, ruleset), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
+  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(base, d.expiryHeight, ruleset), ...basis.rows(), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
   if (listing.truncated === true) review.push(['Coin list', 'Your coin list may be incomplete; only the coins listed are used.']);
   let used = false;
   const expiresAt = Date.now() + NODUS_REVIEW_MS;
@@ -788,7 +1112,7 @@ export async function prepareStake({ client, from, kind, validator, amount, comm
       if (Date.now() >= expiresAt) throw new Error('Review expired. Prepare it again.');
       // The record is durable before the envelope leaves the browser; its
       // inputs are held like a send's (lockedInputs) until it resolves.
-      await onBroadcast({ hash: d.intentId, expiryHeight: d.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...d.inputs], ...(d.wire ? { wire: d.wire } : {}) });
+      await onBroadcast(basis.details({ decoded: d, tip, coins, proofKind: kind }));
       await submitSigned(client, d.envelope, d.intentId, result => `The Nodus network did not accept this transaction. Its coins stay held until it expires.${refusalDetail(result)}`);
       return d.intentId;
     }
@@ -932,7 +1256,7 @@ function decodeHf6(built, kind) {
     envelope: built.envelope, intentId: built.intentId, owner: d.owner, nodeFp: d.nodeFp, validatorId: d.validatorId, chainId: d.chainId, inputs: [...d.inputs],
     bond: rawUnits(d.bond, 'bond'), commissionBps: rawUnits(d.commissionBps, 'commission'), fee: rawUnits(d.fee, 'network fee'),
     change: rawUnits(d.change, 'change amount'), expiryHeight: rawUnits(d.expiryHeight, 'expiry height'),
-    consentExpiry: noConsent ? null : rawUnits(d.consentExpiry, 'consent expiry'), ...builtWire(built)
+    consentExpiry: noConsent ? null : rawUnits(d.consentExpiry, 'consent expiry'), ...builtWire(built), ...builtCoins(built)
   };
 }
 // Builds and signs one HF-6 envelope for review, in the shape of
@@ -959,8 +1283,12 @@ function decodeHf6(built, kind) {
 // (UNSTAKE_STATUSES), checked here before anything is built. Its decoded
 // nodeFp is '' (the call carries no key) and no bond moves (fee only).
 export const UNSTAKE_STATUSES = Object.freeze(['active', 'eligible']);
-export async function prepareHf6({ client, from, kind, consent = '', validatorId = '', nodeFp = '', bond, commissionBps = '0', locked = new Set() } = {}) {
+export async function prepareHf6({ client, from, kind, consent = '', validatorId = '', nodeFp = '', bond, commissionBps = '0', locked = new Set(), heights = null, entryNode = true, unresolved = 0 } = {}) {
   hf6Ready(client, from);
+  // the expiry counts from the verified height and the build takes the proven price (senderBasis); the consent is still
+  // checked against the listing's tip, the one the module re-checks it with
+  const basis = senderBasis(client, { heights, entryNode, unresolved });
+  basis.refuseTooMany();
   if (!HF6_KINDS.includes(kind)) throw new Error('Unknown witness or storage action.');
   const rules = parseHf6Rules(client.hf6Rules);
   // The bonds in force (chain parameters 19 / 21, BUGS W-20), read now from
@@ -1003,14 +1331,15 @@ export async function prepareHf6({ client, from, kind, consent = '', validatorId
     if (row.status !== 'active') throw new Error(`This storage node cannot leave now (${row.statusText}): only a node that is storing can. Nothing was sent.`);
   }
   const { spendable } = parseBalance(await client.balance());
-  const listing = await client.list();
+  const listing = await basis.seen(() => client.list());
   const coins = parseCoins(listing);
   if (coins.length === 0 && spendable > 0n) throw new Error('Your coin list could not be read. Nothing was sent; try again later.');
   // HF-4: which rules the node runs; the HF-6 calls exist only from
   // hf6Rules.generation (design §3) — below it nothing is built.
-  const ruleset = parseRulesetInfo(await client.rulesetInfo());
+  const ruleset = parseRulesetInfo(await basis.seen(() => client.rulesetInfo()));
   if (ruleset.generation < rules.generation) throw new Error(HF6_NOT_YET_TEXT);
-  const tip = parseTip(listing.tip), expiryHeight = expiryHeightFor(tip, ruleset);
+  const tip = parseTip(listing.tip), base = await basis.height(tip), expiryHeight = expiryHeightFor(base, ruleset, tip);
+  await basis.price();
   // The consent against the listing's tip — the one the module re-checks
   // it with (nodus-send-wasm.c nsw_hf6_build). Its node key and expiry must
   // be what the signed bytes carry.
@@ -1025,10 +1354,11 @@ export async function prepareHf6({ client, from, kind, consent = '', validatorId
   if (candidates.length === 0) throw new Error(locked.size ? 'Your coins are held by a pending transaction. Wait for it to be included or to expire.' : 'Insufficient NODUS balance.');
   const available = candidates.reduce((sum, coin) => sum + BigInt(coin.amount), 0n);
   if (amount > available) throw new Error(`This needs ${nodusText(amount)} plus the network fee; ${nodusText(available)} is free to spend (${nodusText(amount - available)} short). Nothing was sent.`);
-  const d = decodeHf6(await client.hf6Build({
+  const d = decodeHf6(await basis.build(extra => client.hf6Build({
     op: kind, consent: noConsent ? '' : consent, validatorId: byWitness ? validatorId : '', nodeFp: kind === 'storageExit' ? nodeFp : '',
-    amount: amount.toString(), commissionBps: commission.toString(), expiryHeight: expiryHeight.toString(), coins: candidates
-  }), kind);
+    amount: amount.toString(), commissionBps: commission.toString(), expiryHeight: expiryHeight.toString(), coins: candidates, ...extra
+  })), kind);
+  basis.finish('transaction');
   // The signed envelope must be exactly what was requested, or nothing is shown.
   if (d.owner !== from || d.bond !== amount || d.commissionBps !== commission || d.expiryHeight !== expiryHeight || d.chainId !== client.chainId ||
       (byWitness && d.validatorId !== validatorId) || (kind === 'storageExit' && d.nodeFp !== nodeFp) || (kind === 'unstake' && d.nodeFp !== '') ||
@@ -1047,7 +1377,7 @@ export async function prepareHf6({ client, from, kind, consent = '', validatorId
   if (kind === 'stake') review.push(['Commission', RATE(Number(d.commissionBps))]);
   review.push(['Owner (this wallet)', d.owner], ['Network fee', nodusText(d.fee)], ['Change back to you', nodusText(d.change)], ['Balance after', nodusText(balanceAfter)]);
   if (d.consentExpiry !== null) review.push(['Consent valid until block', d.consentExpiry.toString()]);
-  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(tip, d.expiryHeight, ruleset), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
+  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(base, d.expiryHeight, ruleset), ...basis.rows(), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
   if (listing.truncated === true) review.push(['Coin list', 'Your coin list may be incomplete; only the coins listed are used.']);
   let used = false;
   const expiresAt = Date.now() + NODUS_REVIEW_MS;
@@ -1063,7 +1393,7 @@ export async function prepareHf6({ client, from, kind, consent = '', validatorId
       if (Date.now() >= expiresAt) throw new Error('Review expired. Prepare it again.');
       // The record is durable before the envelope leaves the browser; its
       // inputs are held like a send's (lockedInputs) until it resolves.
-      await onBroadcast({ hash: d.intentId, expiryHeight: d.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...d.inputs], ...(d.wire ? { wire: d.wire } : {}) });
+      await onBroadcast(basis.details({ decoded: d, tip, coins, proofKind: 'role' }));
       await submitSigned(client, d.envelope, d.intentId, result => `The Nodus network did not accept this transaction. Its coins stay held until it expires.${refusalDetail(result)}`);
       return d.intentId;
     }
@@ -1114,11 +1444,15 @@ function registerReady(client, from) {
   if (!client || client.state !== 'ready' || !client.nameable || !client.registrable) throw new Error('Registering a chain name is not available right now.');
   if (from !== client.fingerprint) throw new Error('Nodus address does not match the connected identity.');
 }
-// This wallet's own chain name: { found: false } or { found: true, name }.
-export async function ownChainName({ client, from, signal } = {}) {
+// This wallet's own chain name: { found: false } or { found: true, name }. The name is proven for this address
+// (src/nodus/proven-names.js); a name that could not be proven and does not come from an entry node is an error, never a name.
+// `onAnswer` (optional): see src/nodus/proven-names.js provenNameOf. The answer carries `reportedByOne: true` when only an entry node
+// says it (no proof could be had).
+export async function ownChainName({ client, from, signal, onAnswer } = {}) {
   if (!client || client.state !== 'ready' || !client.nameable) throw new Error('Chain names are not available right now.');
   if (from !== client.fingerprint) throw new Error('Nodus address does not match the connected identity.');
-  return parseNameOf(await client.nameOf({ owner: from }, { signal }));
+  const { committedHeight, ...answer } = await provenNameAnswer(client, from, { signal, onAnswer });
+  return answer;
 }
 // What the page shows before anything is built, for what the person typed:
 //   { status: 'has-name', ownName }        this ID already holds a name
@@ -1146,29 +1480,35 @@ function decodeName(built) {
   return {
     envelope: built.envelope, intentId: built.intentId, name: d.name, owner: d.owner, chainId: d.chainId, inputs: [...d.inputs],
     price: rawUnits(d.price, 'name price'), fee: rawUnits(d.fee, 'network fee'), change: rawUnits(d.change, 'change amount'),
-    expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built)
+    expiryHeight: rawUnits(d.expiryHeight, 'expiry height'), ...builtWire(built), ...builtCoins(built)
   };
 }
 // Builds and signs one registration of `name` for review, in the shape of
 // prepareStake (cancel(), confirm(onBroadcast) usable once, refused after
 // expiresAt). `locked`: coins of pending NODUS transactions (lockedInputs) —
 // never offered to the builder.
-export async function prepareName({ client, from, name: typed, locked = new Set() } = {}) {
+export async function prepareName({ client, from, name: typed, locked = new Set(), heights = null, entryNode = true, unresolved = 0 } = {}) {
   const quote = await nameQuote({ client, from, name: typed });
+  // the expiry counts from the verified height and the build takes the proven price of a gas unit (senderBasis); the price of
+  // the NAME stays the node's, checked against the quote
+  const basis = senderBasis(client, { heights, entryNode, unresolved });
+  basis.refuseTooMany();
   if (quote.status === 'has-name') throw new Error(`This wallet already has the chain name "${quote.ownName}". Each Nodus ID can hold one name.`);
   if (quote.status === 'taken') throw new Error(`The name "${quote.name}" is already registered. Try another name.`);
   const { name } = quote;
   const { spendable } = parseBalance(await client.balance());
-  const listing = await client.list();
+  const listing = await basis.seen(() => client.list());
   const coins = parseCoins(listing);
   if (coins.length === 0 && spendable > 0n) throw new Error('Your coin list could not be read. Nothing was sent; try again later.');
   // HF-4: which rules the node runs, then the expiry they allow.
-  const ruleset = parseRulesetInfo(await client.rulesetInfo());
+  const ruleset = parseRulesetInfo(await basis.seen(() => client.rulesetInfo()));
   if (ruleset.generation < 2n) throw new Error(ruleset.gen2Height > 0n ? `Chain names open at block ${ruleset.gen2Height}. Try again after that block.` : 'Chain names are not open on the Nodus network yet.');
-  const tip = parseTip(listing.tip), expiryHeight = expiryHeightFor(tip, ruleset);
+  const tip = parseTip(listing.tip), base = await basis.height(tip), expiryHeight = expiryHeightFor(base, ruleset, tip);
+  await basis.price();
   const candidates = coins.filter(coin => !locked.has(coin.nullifier));
   if (candidates.length === 0) throw new Error(locked.size ? 'Your coins are held by a pending transaction. Wait for it to be included or to expire.' : 'Insufficient NODUS balance.');
-  const d = decodeName(await client.nameBuild({ name, expiryHeight: expiryHeight.toString(), coins: candidates }));
+  const d = decodeName(await basis.build(extra => client.nameBuild({ name, expiryHeight: expiryHeight.toString(), coins: candidates, ...extra })));
+  basis.finish('registration');
   // The signed envelope must be exactly what was requested, or nothing is shown.
   if (d.name !== name || d.owner !== from || d.expiryHeight !== expiryHeight || d.chainId !== client.chainId) throw new Error('The signed transaction does not match your request. Nothing was sent.');
   if (d.price !== quote.price) throw new Error(`The price of this name changed while it was being prepared (now ${nodusText(d.price)}). Nothing was sent; prepare it again.`);
@@ -1190,7 +1530,7 @@ export async function prepareName({ client, from, name: typed, locked = new Set(
   ];
   const changing = quote.scheduled.filter(row => row.effective <= d.expiryHeight);
   if (changing.length) review.push(['Price change', `A name price change is scheduled at block ${changing.map(row => row.effective).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))[0]}. If it takes effect before this registration is included, the registration is refused and the price is not charged; prepare it again.`]);
-  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(tip, d.expiryHeight, ruleset), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
+  review.push(['Valid until block', d.expiryHeight.toString()], ...expiryCapRows(base, d.expiryHeight, ruleset), ...basis.rows(), ['Chain ID', d.chainId], ['Fee note', 'The network fee may be charged even if the transaction fails.']);
   if (listing.truncated === true) review.push(['Coin list', 'Your coin list may be incomplete; only the coins listed are used.']);
   let used = false;
   const expiresAt = Date.now() + NODUS_REVIEW_MS;
@@ -1204,7 +1544,7 @@ export async function prepareName({ client, from, name: typed, locked = new Set(
       if (Date.now() >= expiresAt) throw new Error('Review expired. Prepare it again.');
       // The record is durable before the envelope leaves the browser; its
       // inputs are held like a send's (lockedInputs) until it resolves.
-      await onBroadcast({ hash: d.intentId, expiryHeight: d.expiryHeight.toString(), fromHeight: (tip + 1n).toString(), inputs: [...d.inputs], ...(d.wire ? { wire: d.wire } : {}) });
+      await onBroadcast(basis.details({ decoded: d, tip, coins, proofKind: 'name' }));
       await submitSigned(client, d.envelope, d.intentId, result => `The Nodus network did not accept this registration. Its coins stay held until it expires.${refusalDetail(result)}`);
       return d.intentId;
     }

@@ -84,7 +84,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
   const notice = createTxNotice({ document });
   const noticeFollow = followInBackground({ notice, read: hash => ui.getNodusActivityStatus(hash) });
   const NOTICE_NAMES = { delegate: 'Delegation', undelegate: 'Undelegation', stake: 'Witness bond', name: 'Chain name registration', claim: 'Claim' };
-  let previousNetwork, previousTokens, previousAddress, walletScroll = 0, backgroundLog = { entries: [], running: [] };
+  let previousNetwork, previousTokens, previousAddress, lastProofRound, walletScroll = 0, backgroundLog = { entries: [], running: [] };
   const networkVersions = new Map(), endpointVersions = new Map(), logSubscriptions = [];
   let book, earn, names, claim, contracts, vaults;
   const isSolanaTron = chain => chain === 'solana' || chain === 'tron' || chain === 'algorand' || chain === 'soqucoin' || chain === 'splendor' || chain === 'asentum' || chain === 'qtc' || chain === 'ckb' || chain === 'ixios' || (chain === 'xion' && extensionCapabilitiesFor(chain, selectedNetwork(chain).id).send);
@@ -563,6 +563,10 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     for (const [chain] of networkChoices) $(`network-${chain}`).value = selectedNetwork(chain).id;
     if (evmSelect) evmSelect.value = state.evm.selectedChain;
     updateContractAvailability();
+    // A proof round of the listed coins ended with a change (src/background/nodus.js proofsEnded): the Activity page reads the
+    // account history again, so that a received line that was "being checked" shows what is proven now.
+    const proofRound = state.nodusProofRound ?? 0;
+    if (proofRound !== lastProofRound) { const first = lastProofRound === undefined; lastProofRound = proofRound; if (!first && shownPage === 'wallet-activity' && selected === 'nodus') void loadHistory(); }
     book.update(); earn.update(); names.update(); claim.update(); contracts.update(); vaults.update();
     if (shownPage && root.querySelector(`.wallet-page[data-page="${shownPage}"] .dashboard-panel`)?.hidden) navigate(null);
     renderSites(document, connections, state, origin => run(() => ui.revoke(origin)));

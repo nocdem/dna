@@ -46,6 +46,23 @@ export function keptChainName(entry) {
 // Held in memory only (messages.js chainTried) — never in a kept state.
 export const CHAIN_LOOKUP_SPACING_MS = 60000;
 
+// The names round of the sync (messages.js startNamesRound) runs BESIDE the sync round: a name is proven against a block, which can take
+// up to a minute (src/nodus/proven-names.js), and a lookup that never answers must not keep the message check from running. One round
+// at a time: `start(work)` returns at once with the round's promise, or with null when a round is still running (that one does the
+// work); `reset()` forgets a round of a page that was closed. `work` never makes `start` wait and its failure is not thrown out.
+export function createNamesRounds() {
+  let running = null;
+  return {
+    start(work) {
+      if (running) return null;
+      const round = running = (async () => { try { await work(); } catch { /* the round's own steps keep their failures */ } finally { if (running === round) running = null; } })();
+      return round;
+    },
+    get busy() { return running !== null; },
+    reset() { running = null; }
+  };
+}
+
 // Whether the spacing since the last lookup of an ID has passed.
 //   lastTry  the page clock (ms) when that ID was last looked up, or
 //            undefined (not looked up this session)

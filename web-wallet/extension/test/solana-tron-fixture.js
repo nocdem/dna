@@ -7,6 +7,7 @@ import { CHAINS } from '../../src/config.js';
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from '../../src/adapters/solana-token.js';
 import { ACTIVITY_KEY } from '../../src/vault.js';
 import { connectTrusted } from '../src/ui/trusted-port.js';
+import { ENTRY_FP } from '../../test/nodus-mock-module.js';
 
 // Node >=22.14; pinned dependencies and existing WASM fixtures. All network
 // requests are intercepted, unknown calls fail, storage is memory only. No skips.
@@ -41,6 +42,8 @@ export async function setup(t) {
       async unlock() { return { fingerprint: nodusAddress, chainId: '12'.repeat(32) }; },
       async identify() { return { fingerprint: nodusAddress, chainId: '12'.repeat(32) }; },
       async connectNetwork() {},
+      // at a built-in ENTRY node, as the real module reports it: a chain name no proof backs counts from an entry node only (package W2)
+      serverFingerprint() { return ENTRY_FP; },
       async tick() {}, cancel() {}, lock() {}, release() {},
       async balance() { return { total: '0', spendable: '0' }; },
       async list() { return { tip: '1', coins: [], truncated: false }; },

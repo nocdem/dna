@@ -36,7 +36,7 @@ import { scrubLogText } from '../src/session-log.js';
 import {
   keptChainName, chainLookupNeeded, chainLookupSpaced, CHAIN_LOOKUP_SPACING_MS, chainNameAfterLookup, shownOwnName, profileEntryText, PROFILE_ENTRY_TEXT,
   CHAIN_NO_NAME_RECHECK_SECONDS, chainNoNameFresh, chainNoNameAfterLookup,
-  resolveContactName, NAME_NOT_READY_TEXT, NAME_UNREGISTERED_TEXT, NAME_LOOKUP_FAILED_TEXT, NAME_CHECK_TEXT
+  resolveContactName, NAME_NOT_READY_TEXT, NAME_UNREGISTERED_TEXT, NAME_LOOKUP_FAILED_TEXT, NAME_CHECK_TEXT, createNamesRounds
 } from '../src/connect/ui/chain-names.js';
 import { NAME_CHECK_ROW } from '../src/adapters/nodus.js';
 import { newDiag, diagSalt, diagDay, errorText, diagText } from '../src/connect/ui/diag.js';
@@ -1294,4 +1294,25 @@ test('declined senders: one entry each, forgotten after 7 days, capped', async (
   assert.equal(many.length, DECLINE_MAX, 'at most DECLINE_MAX, the newest');
   assert.equal(many[0].fp, (50).toString(16).padStart(128, '0'));
   assert.ok(JSON.stringify(many).length < 40000, 'well inside the 64 KiB state record');
+});
+
+// Package W2 (plan section 9 row "Address to name"): the names round of the sync runs BESIDE the message check (messages.js
+// startNamesRound), because a name is proven against a block and can take up to a minute. What this pins is the part that can be
+// run without a page: the round never makes the caller wait, only one round runs at a time, a lookup that never answers keeps the
+// next step of the caller going, and a failed round does not throw into it. It does NOT run messages.js sync (a browser page; the
+// wiring is read in that file). It could pass falsely if startNamesRound did not use createNamesRounds; it does.
+test('a names round runs beside the sync: a lookup that never answers does not keep the next step from running', async () => {
+  const rounds = createNamesRounds(), log = [];
+  const never = new Promise(() => {});
+  const started = rounds.start(async () => { log.push('names started'); await never; log.push('names ended'); });
+  log.push('the message check runs');               // the caller did not wait for the round
+  assert.ok(started instanceof Promise); assert.equal(rounds.busy, true);
+  assert.equal(rounds.start(async () => log.push('a second round')), null, 'one round at a time');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(log, ['names started', 'the message check runs']);
+  rounds.reset();                                    // the page was closed: a new round may begin
+  assert.equal(rounds.busy, false);
+  let ran = false;
+  await rounds.start(async () => { ran = true; throw new Error('the round failed'); });
+  assert.equal(ran, true); assert.equal(rounds.busy, false, 'a failed round ends and frees the place');
 });

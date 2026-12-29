@@ -23,7 +23,7 @@ function pageSupported(chain, page) {
 import { getAddress } from 'ethers';
 import { VAULT_KEY, ACTIVITY_KEY, BALANCES_KEY, HISTORY_KEY, ADDRESS_BOOK_KEY, IDENTITY_KEY, parseVault, encryptVault, decryptVault, validateNewPassword } from './vault.js';
 import { deleteVaultHistory, HistoryDeleteBlocked } from './connect/store.js';
-import { serializeActivity, serializeWithoutQuarantined, parseActivity, requireSavedForEvm, activityKeyFor, sentRowsToShow, serializeBalances, parseBalances, balancesKeyFor, serializeHistory, parseHistory, historyKeyFor, serializeAddressBook, parseAddressBook, addressBookKeyFor, serializeIdentity, parseIdentity, identityKeyFor, IDENTITY_PEERS_MAX, reuseQuarantineLocks } from './activity-storage.js';
+import { serializeActivity, serializeWithoutQuarantined, parseActivity, requireSavedForEvm, activityKeyFor, sentRowsToShow, serializeBalances, parseBalances, balancesKeyFor, serializeHistory, parseHistory, historyKeyFor, NODUS_COINS_KEY, serializeAddressBook, parseAddressBook, addressBookKeyFor, serializeIdentity, parseIdentity, identityKeyFor, IDENTITY_PEERS_MAX, reuseQuarantineLocks } from './activity-storage.js';
 import { addAddress, updateAddress, removeAddress, addressesFor, findAddress, checkAddress } from './address-book.js';
 import { validateCellframeAddress } from './cpunk-protocol.js';
 import { readHistory, mergeHistory, historySupported, HISTORY_SOURCES, HISTORY_LIMIT } from './history.js';
@@ -47,13 +47,14 @@ const pqBalanceReaders = { qtc: readQtcBalances, soqucoin: readSoquBalances, spl
 import { setNetworkSelectOptions } from './network-groups.js';
 import { NODUS_ASSET, NODUS_TOKEN_ID, nodusNetworkFor } from './nodus/network.js';
 // null until package (c3) ships the module; see src/nodus/send-module.js.
-import { nodusSendModuleFactory } from './nodus/send-module.js';
+import { nodusSendModuleFactory, NODUS_BUILT_IN } from './nodus/send-module.js';
 import { createNodusClient, NODUS_CONNECT_BOUND_MS, isNodusBusy } from './nodus/client.js';
 import { nodusHistoryRow, nodusHistoryStatus, NODUS_HISTORY_LIMIT } from './nodus/history.js';
-import { parseNameOf } from './nodus/names.js';
+import { provenNameOf } from './nodus/proven-names.js';
 import { keepBusyEnvelope, canResubmit, dropSettledEnvelope, resubmitKept, busyReadyText } from './nodus/resubmit.js';
 import { updateNoticeOf, createUpdateNotice, updateNoticeOfNodeList, createNetworkNotice, NODE_TEXTS } from './nodus/update-notice.js';
 import { createNodeList, networkNotice, sendingWaits, mountNodesBox, deleteNodeStore } from './nodus/node-book.js';
+import { createCoinBook, createPaymentProofs, fromSavedCoins, markProvenIncoming } from './nodus/coin-proofs.js';
 import { parseRulesetCompat, pinnedTokens, faucetAvailable, claimTestnetCoins } from './adapters/nodus.js';
 import { netLevelFor, netStatusView } from './net-status.js';
 // The session log (memory only, cleared on lock; the Logs page).
@@ -120,6 +121,14 @@ let nodusClient;
 // The node list of the open wallet, its box in Device & settings, the banner of its states, and whether it
 // says sending waits (see THE NODE LIST below).
 let nodeList, nodeListFor, nodesBox, networkBanner, nodesHeld = false;
+// What the open wallet remembers of the coins it proved, and the part that asks for proofs about its payments
+// (src/nodus/coin-proofs.js, plan 9.1, 9.3). The book is saved inside the encrypted history record of a saved wallet;
+// a wallet that is not saved keeps it in memory only. nodusProofs is made for each NODUS client once it is ready.
+const coinBook = createCoinBook();
+let nodusProofs, resendTimer = 0;
+const RESEND_CHECK_MS = 30000;
+// The entry nodes the second session may dial to send a payment again (never the node the main session is at).
+const proofAlternates = () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin }));
 // Bumped whenever the claim offer must be re-read or withdrawn; a status read
 // started under an older value is dropped (refreshClaim).
 let claimCheck = 0;
@@ -196,7 +205,8 @@ async function reconcileQuarantine() {
   if (quarantineReadAt !== QUARANTINE_NEVER_READ && performance.now() - quarantineReadAt < QUARANTINE_READ_MS) { armQuarantineTimer(); return; }
   quarantineReading = true; quarantineReadAt = performance.now();
   try {
-    const view = await adapters.nodus.coinView({ client, from: source.addresses.nodus });
+    // a VERIFIED height only (plan 9.4): the connected node's tip is never the word that frees a coin
+    const view = await adapters.nodus.coinView({ client, from: source.addresses.nodus, nodeList });
     if (client !== nodusClient || source !== wallet || source.locked) return;
     for (const row of quarantinedRows) if (row.address === source.addresses.nodus && adapters.nodus.quarantineReleasable(row, view)) releasedQuarantine.add(row);
   } catch { /* unreadable: the locks stay */ }
@@ -502,6 +512,8 @@ function persistHistory() {
   const snapshot = Object.fromEntries(Object.entries(historyByChain).filter(([chain, h]) => historyAddressOk(chain, h, source)));
   // NODUS: the last page the node answered (nodusSaved), not the one shown — a failed read clears nodusHistory but not the saved page.
   if (nodusSaved && nodusSaved.address === source.addresses.nodus) snapshot[NODUS_ASSET.chain] = nodusSaved;
+  // the coins the wallet proved (plan 9.3), in the same encrypted record; a wallet that is not saved has no such record
+  if (coinBook.size > 0 && source.addresses.nodus) snapshot[NODUS_COINS_KEY] = { address: source.addresses.nodus, readAt: Date.now(), coins: coinBook.toSaved() }; if (coinBook.size > 0 && source.addresses.nodus) coinBook.markSaved();
   accountHistoryWrites = accountHistoryWrites.catch(() => {}).then(async () => {
     const encrypted = await serializeHistory(session.id, snapshot, session.historyKey);
     if (session !== activitySession || source !== wallet || source.locked || localStorage.getItem(VAULT_KEY) !== session.vault) return;
@@ -509,7 +521,7 @@ function persistHistory() {
   }).catch(() => { /* read again next time */ });
 }
 function clearHistory() {
-  historyJob?.controller.abort(); historyJob = null; historyByChain = {}; historyNote = {};
+  historyJob?.controller.abort(); historyJob = null; historyByChain = {}; historyNote = {}; coinBook.clear();
   nodusHistoryJob?.controller.abort(); nodusHistoryJob = null; nodusHistory = nodusSaved = null; nodusHistoryError = ''; nodusPeerNames.clear(); keptPeerNames.clear();
   renderHistory();
 }
@@ -555,12 +567,15 @@ function renderNodusHistory(list, status, button) {
     ? (client?.state === 'ready' ? 'Account history is not available in this wallet version. Your sends from this wallet are listed above.' : 'Account history is read from a Nodus node once the wallet is connected.')
     : nodusHistoryStatus({ page: kept?.page ?? null, error: nodusHistoryError, reading: !!nodusHistoryJob, readAt: kept ? historyTime(kept.readAt) : '', limit: NODUS_HISTORY_LIMIT });
   const el = (tag, className, text) => { const node = document.createElement(tag); node.className = className; if (text !== undefined) node.textContent = text; return node; };
-  list.replaceChildren(...(kept ? kept.page.entries : []).map(entry => {
-    const r = nodusHistoryRow(entry, { names: peerNamesShown(), tokens: nodusPins });
+  // a received line is "being checked" until a coin of its amount that this wallet proved is there for it (plan section 9,
+  // rows "New incoming coin" and "Account history"); every other line is what one node reported, as before
+  const lines = markProvenIncoming((kept ? kept.page.entries : []).map(entry => nodusHistoryRow(entry, { names: peerNamesShown(), tokens: nodusPins })), coinBook);
+  list.replaceChildren(...lines.map(r => {
     const div = el('div', `activity-row nodus-history-row${r.dir ? ` history-dir-${r.dir}` : ''}`), main = el('span', 'activity-main');
     main.append(el('strong', '', r.amount ? `${r.sign}${r.amount}` : r.title), el('small', '', [r.amount ? r.title : '', r.detail].filter(Boolean).join(' · ')));
-    const side = el('span', 'activity-side'), badge = el('span', 'status-badge', 'confirmed');
-    badge.dataset.status = 'confirmed';
+    const checking = r.proven === false;
+    const side = el('span', 'activity-side'), badge = el('span', 'status-badge', checking ? 'being checked' : 'confirmed');
+    badge.dataset.status = checking ? 'pending' : 'confirmed';
     const where = el('small', '', `Block ${r.height}`);
     if (r.time !== null) { const when = el('time', '', historyTime(r.time)); when.dateTime = new Date(r.time).toISOString(); where.append(' · ', when); }
     side.append(badge, where);
@@ -606,15 +621,20 @@ async function loadNodusHistory({ manual = false, force = false } = {}) {
 async function nameNodusPeers(page, source, client) {
   if (!client.nameable) return;
   const peers = [...new Set(page.entries.map(e => e.peer).filter(peer => peer && !nodusPeerNames.has(peer)))].slice(0, NODUS_NAME_LOOKUPS);
-  for (const peer of peers) {
+  // All the names are asked together, so their proofs make one round (src/nodus/proven-names.js). A name that is not proven
+  // (and not an entry node's word) is not an answer: it is shown as "no name yet" and asked again at the next read.
+  await Promise.all(peers.map(async peer => {
     try {
-      const found = parseNameOf(await client.nameOf({ owner: peer }));
-      if (wallet !== source || client !== nodusClient) return;
-      nodusPeerNames.set(peer, found.found ? found.name : '');
-      if ((keptPeerNames.get(peer) || '') !== (found.found ? found.name : '')) keepPeerName(peer, found.found ? found.name : '');
-    } catch { if (wallet !== source || client !== nodusClient) return; /* not an answer: asked again next read */ }
-  }
-  if (peers.length && wallet === source && $('chain').value === NODUS_ASSET.chain) renderHistory();
+      const found = await provenNameOf(client, peer);
+      if (wallet !== source || client !== nodusClient || found.kind === 'unknown') return;
+      // a name only an entry node reports is shown marked and is not kept on the device (plan section 1, rule 1)
+      const name = found.kind === 'none' ? '' : found.name;
+      nodusPeerNames.set(peer, found.kind === 'reported' ? `${name} (reported by one node)` : name);
+      if (found.kind !== 'reported' && (keptPeerNames.get(peer) || '') !== name) keepPeerName(peer, name);
+    } catch { /* not an answer: asked again next read */ }
+  }));
+  if (wallet !== source || client !== nodusClient) return;
+  if (peers.length && $('chain').value === NODUS_ASSET.chain) renderHistory();
 }
 $('history-refresh').onclick = () => void loadHistory($('chain').value, { manual: true });
 // The markup's "Sent from here" empty line (index.html), restored whenever
@@ -729,7 +749,9 @@ const checkRowStatus = async (row, options) => {
     }, 0);
     return update;
   }
-  const update = await adapters.nodus.checkNodusActivity(row, { ...options, client: nodusClient });
+  const update = await adapters.nodus.checkNodusActivity(row, { ...options, client: nodusClient, proofs: nodusProofs });
+  // a proof round changed what is remembered of the wallet's coins: kept with the history record (plan 9.3)
+  if (update.proofHeight !== undefined && coinBook.dirty) persistHistory();
   if (adapters.nodus.isClaimRow(row) && terminal(update.status) && !terminal(row.status)) setTimeout(() => {
     if (!wallet || !nodusClient) return;
     void refreshClaim();               // its balance: checkRow above
@@ -789,7 +811,7 @@ const portfolio = createPortfolio({
     : chain === 'cellframe'
     ? cellframeReader(address, endpoint, options)
     : chain === ixiosChain ? ixiosReader(address, endpoint, options)
-    : chain === NODUS_ASSET.chain ? adapters.nodus.balances(chain, address, endpoint, { ...options, client: nodusClient }).finally(syncNodusPins)
+    : chain === NODUS_ASSET.chain ? adapters.nodus.balances(chain, address, endpoint, { ...options, client: nodusClient, proofs: nodusProofs }).finally(() => { syncNodusPins(); if (coinBook.dirty) persistHistory(); })
     : adapters[chain].balances(chain, address, endpoint, options),
   // action 'send' / 'receive' (the row's buttons) also moves focus to that block
   // of the Send / Receive panel; 'select' (a click on the row itself) only
@@ -1043,7 +1065,7 @@ function followSubmission() {
   const text = submissionStatus(follow.record, follow);
   if (text === null || text === follow.shown) return;
   follow.shown = text; $('wallet-status').textContent = follow.link ? `${text} ` : text;
-  sessionLog.log(logCategoryFor(follow.record.kind), text, { error: ['failed', 'expired', 'replaced'].includes(follow.record.status) });
+  sessionLog.log(logCategoryFor(follow.record.kind), text, { error: ['failed', 'expired', 'replaced', 'unverified'].includes(follow.record.status) });
   if (follow.link) $('wallet-status').append(explorerLink(follow.record.chain, follow.record.hash));
   if (terminal(follow.record.status)) submissionFollow = null;
 }
@@ -1353,6 +1375,7 @@ function ensureNodeList(source) {
     // two signed histories: a connection that is, or may be redialled, at a learned node is closed; the new client
     // takes entry nodes only (its attempt reads the lock first)
     onLocked: ({ recycle }) => { if (nodeList === list && recycle) nodusClient?.lock(); },
+    onLeave: () => { if (nodeList === list) nodusClient?.lock(); },
   });
   void list.start();
 }
@@ -1368,6 +1391,7 @@ function stopNodusSend(options) {
   clearNodusRetry();
   faucetAbort?.abort();
   stopQuarantineTimer();
+  clearInterval(resendTimer); resendTimer = 0; nodusProofs = undefined;
   const client = nodusClient; nodusClient = undefined;
   // Extensions on this client (Messages) close first (design rev 5 §1.8).
   if (client) raise('nodusClosing', {});
@@ -1494,6 +1518,24 @@ async function startNodusSend(source, address) {
     setNodusReady(false);
   } });
   nodusClient = client; quarantineReadAt = QUARANTINE_NEVER_READ;
+  // Payments are ended by proof, never by the connected node's word (plan 9.1); the same client tells the send builder
+  // which height was verified and how many payments wait for their check (src/adapters/nodus.js prepare).
+  nodusProofs = createPaymentProofs({
+    client, get address() { return source.addresses.nodus; }, get nodeList() { return nodeList; }, book: coinBook, alternates: proofAlternates, markBad: pin => nodeList?.markBadNode(pin),
+    webNodes: () => nodeList?.webNodes() ?? proofAlternates(),
+    pendingInputs: () => adapters.nodus.lockedInputs(history.filter(row => !terminal(row.status))),
+    ownIntents: () => new Set(history.filter(row => row.chain === NODUS_ASSET.chain).map(row => row.hash)),
+    log: line => sessionLog.log('net', line)
+  });
+  client.setVerifier({
+    get proofs() { return nodusProofs; },
+    gasPrice: options => nodusProofs?.provenGasPrice(options) ?? null,
+    heights: async () => { const out = await nodeList?.withLight(light => light.newestVerified()); return out?.ok && out.value > 0 ? BigInt(out.value) : null; },
+    entryNode: () => !nodeList || nodeList.isEntry(client.serverFingerprint()),
+    isEntry: fp => !nodeList || nodeList.isEntry(fp),
+    isProven: coin => coinBook.matches(coin.nullifier, coin),
+    unresolved: () => history.filter(row => !terminal(row.status)).length + quarantinedRows.filter(row => !releasedQuarantine.has(row)).length
+  });
   const current = () => client === nodusClient && source === wallet && !source.locked;
   let seed;
   try {
@@ -1563,6 +1605,9 @@ async function connectNodus(source, address, client, markReady) {
     if (!current()) return;
     markReady(); nodusRetries = 0;
     source.nodusClient = client;
+    // A payment that a proof found complete and all of whose coins are still there is sent again to another validator
+    // after 6 verified blocks (plan 9.1 step 6). This timer is the only code that sends again; the tracker never does.
+    if (!resendTimer) resendTimer = setInterval(() => { if (nodusProofs && wallet && !wallet.locked) void nodusProofs.resendDue(history.filter(row => row.chain === NODUS_ASSET.chain)); }, RESEND_CHECK_MS);
     // The wallet is usable: now the light client may open (it checks the chain forward, reads the node list,
     // tests untested nodes) and the list is looked at again every 24 hours while the wallet stays open.
     void nodeList?.afterReady({ fingerprint: client.serverFingerprint() });
@@ -2076,9 +2121,10 @@ async function refreshName() {
     if (!current()) return;
     // The page header shows the name only as the reverse lookup confirmed it
     // (decision 2026-10-02-onchain-names; Nodus Connect: src/connect-main.js).
-    raise('ownName', { name: own.found ? own.name : '', confirmed: true });
+    // a name only an entry node reports (no proof) is not "confirmed" and says so beside it (plan section 1, rule 1)
+    raise('ownName', { name: own.found ? own.name : '', confirmed: own.reportedByOne !== true });
     if (own.found) {
-      $('own-name').textContent = `Your chain name is "${own.name}". People can send NODUS to you by typing this name instead of your address.`;
+      $('own-name').textContent = `Your chain name is "${own.name}"${own.reportedByOne ? ' (reported by one node)' : ''}. People can send NODUS to you by typing this name instead of your address.`;
       $('name-fields').hidden = true; $('quick-name').hidden = true; clearNameQuote();
       return;
     }
@@ -3049,7 +3095,8 @@ async function resubmitRow(row) {
   }
   busy = true; row._resubmitting = true; renderActivity(false);
   let result;
-  try { result = await resubmitKept(row, envelope => client.submit({ envelope })); }
+  // the module sends the bytes it kept when the user confirmed; only the intent id crosses (plan 6.4 point 5)
+  try { result = await resubmitKept(row, intentId => client.resend({ intentId, session: 0 })); }
   finally { busy = false; delete row._resubmitting; }
   // The row's new state is shown and saved while its wallet is open (the
   // tracker, already following every unresolved row, keeps checking it).
@@ -3182,6 +3229,10 @@ $('unlock-form').onsubmit = async event => {
     keptPeerNames.clear(); for (const [peer, name] of Object.entries(keptIdentity.peers || {})) keptPeerNames.set(peer, name);
     // NODUS keeps a page (shown at once, nodusHistoryFor checks the address); every other network keeps rows.
     nodusHistory = nodusSaved = keptHistory[NODUS_ASSET.chain] ?? null; delete keptHistory[NODUS_ASSET.chain];
+    // the proven coins of this wallet (plan 9.3): read back into the book, or none when the list was left out or unreadable
+    coinBook.clear();
+    if (keptHistory[NODUS_COINS_KEY]) { try { fromSavedCoins(keptHistory[NODUS_COINS_KEY].coins, coinBook); } catch { coinBook.clear(); } }
+    delete keptHistory[NODUS_COINS_KEY];
     historyByChain = keptHistory;
     addressBook = keptBook; addressBookNote = bookProblem; addressBookUnreadable = !!bookProblem;
     walletFresh = false; siteLock.start();

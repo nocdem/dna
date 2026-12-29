@@ -16,9 +16,10 @@ const seeded = name => async ({ values, id }) => { values[IDENTITY_KEY] = await 
 // Waits until every save queued before it has finished: the background's saves share one ordered chain, and a balances save
 // joins the end of it. (No fixed number of event-loop turns: the encryption takes real time.)
 const flushed = nodus => nodus.keepBalances({});
+// Only a PROVEN name is kept (package W2), so the tests in which a name is saved have a light client that proves it (`proves`).
 // Two lookups answering the same name at once: the second must not return before the record holds that name.
 test('a second answer with the same name returns only after the record is saved', async t => {
-  const { nodus, values, id } = await walletSession(t, { module: module(async () => ({ found: true, name: 'samename', committedHeight: '10' })) });
+  const { nodus, values, id } = await walletSession(t, { proves: true, module: module(async () => ({ found: true, name: 'samename', committedHeight: '10', registeredHeight: '5' })) });
   const first = nodus.getOwnName(), second = nodus.getOwnName();
   await second;
   assert.equal((await parseIdentity(values[IDENTITY_KEY], id, await identityKeyFor(phrase, id))).name, 'samename');
@@ -31,7 +32,7 @@ test('a second answer with the same name returns only after the record is saved'
 // from the lookup: the lookup is held closed until after the first assertions.
 test('the kept name is shown before the lookup answers and the answer replaces and saves it', async t => {
   let release; const gate = new Promise(resolve => { release = resolve; });
-  const { nodus, values, id } = await walletSession(t, { beforeOpen: seeded('keptname'), module: module(async () => { await gate; return { found: true, name: 'newname', committedHeight: '10' }; }) });
+  const { nodus, values, id } = await walletSession(t, { proves: true, beforeOpen: seeded('keptname'), module: module(async () => { await gate; return { found: true, name: 'newname', committedHeight: '10', registeredHeight: '5' }; }) });
   assert.equal(nodus.getState().keptOwnName, 'keptname');
   let answered = false; const reading = nodus.getOwnName().then(own => { answered = true; return own; });
   await turns(); assert.equal(answered, false, 'getOwnName waits for the network: the kept name is unconfirmed');

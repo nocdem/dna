@@ -534,7 +534,9 @@ test('swap methods are throttled through the engine after three rejected prompts
 // send that fails for another reason would also reject, so each "stays reserved" test also checks the hold itself is
 // still usable, and the freed case checks the send succeeds and the hold is gone.
 const sendThree = f => f.background.nodus.prepareSend({ to: foundationNodus, amount: '3', tokenId: NODUS_TOKEN_ID });
-const listReads = f => f.nodusMock.log.filter(entry => entry === 'list:start').length;
+// The read that frees an expired hold is the light client's VERIFIED height (package W2, plan 9.4); BEFORE it was a coin
+// listing of the connected node. Each such read is one 'verifiedHeight' entry (test/nodus-mock-module.js lightStandIn).
+const listReads = f => f.nodusMock.log.filter(entry => entry === 'verifiedHeight').length;
 
 // Proves an abandoned hold whose expiry height has passed no longer blocks the next send preparation: before the
 // expiry the 3.0 coin is reserved (the send is refused); once the tip reaches the expiry the hold is removed and the send
@@ -557,7 +559,8 @@ test('a tip read that fails or answers 0 keeps the hold reserved', async t => {
   const f = await setup(t), remote = f.site(), nodusAccount = await connectBoth(f, remote), { answer: held } = await hold(f, remote, nodusAccount);
   f.nodusMock.state.tip = '0'; await assert.rejects(sendThree(f));
   assert.equal(f.background.nodus.getHold(remote.origin, held.holdId).wireId, wireId, 'tip 0 keeps the hold');
-  f.nodusMock.state.tip = held.expiryHeight; f.nodusMock.state.busy.add('list'); await assert.rejects(sendThree(f));
+  // the read that frees a hold is the light client's verified height (package W2, plan 9.4); here that check does not end
+  f.nodusMock.state.tip = held.expiryHeight; f.nodusMock.state.heightBad = true; f.nodusMock.state.busy.add('list'); await assert.rejects(sendThree(f));
   assert.equal(f.background.nodus.getHold(remote.origin, held.holdId).wireId, wireId, 'a failed read keeps the hold');
 });
 
@@ -706,9 +709,10 @@ test('E6: the popup confirmation\'s tip read passes a waiting background call', 
   await new Promise(resolve => setImmediate(resolve)); // the tip read is queued behind the gated call before it opens
   open();
   await Promise.all([reading, marker, confirming]);
-  const listReadsAfterGate = log.slice(from).filter(entry => entry === 'list:start').length;
+  // the confirmation's height read is the light client's verified height now (not a module call): one read, made before the marker
+  const listReadsAfterGate = log.slice(from).filter(entry => entry === 'verifiedHeight').length;
   assert.equal(listReadsAfterGate, 1, 'exactly one tip read after the gate');
-  const readAt = log.indexOf('list:start', from);
+  const readAt = log.indexOf('verifiedHeight', from);
   assert.ok(readAt >= 0 && readAt < log.indexOf('E6-A'), 'the tip read ran before the marker');
   assert.equal(f.nodusMock.state.submissions.length, 1);
   assert.equal(f.nodusMock.state.overlap, false);

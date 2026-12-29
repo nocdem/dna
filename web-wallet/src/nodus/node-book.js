@@ -36,6 +36,7 @@
 import { NODUS_BUILT_IN, setNodusDialSource, nodusDialSource } from './send-module.js';
 import { Light, NETWORK_STATE } from './light.js';
 import { openLightStore, readStoredLock, deleteLightStore, carryAttackRecords } from './light-store.js';
+import { FRESH_SECONDS } from './coin-proofs.js';
 
 export const ATTEMPT_ADDRESSES = 3;          // plan 5.1 "Choosing": 2 at random, then 1 entry node
 export const MAX_LEARNED = 64;               // plan 5.1 "Remembering"
@@ -57,6 +58,17 @@ export const RETRY_DISAGREE_MINUTES = 30;                    // starting blocks 
 export const RETRY_LOCKED_MINUTES = 10;                      // locked and the record not saved: every 10 minutes
 export const OPENING_CHECK_AFTER_SECONDS = 3600;             // plan 6.5: on opening a check runs only if the newest trusted block is older
 const WEB_PORT = 443;
+// The chain setting that holds the price of one gas unit (dnac.h DNAC_CFG_GAS_PRICE_RAW_PER_UNIT = 5, the same number as
+// coin-proofs.js provenGasPrice reads it by).
+const GAS_PRICE_PARAM = 5;
+const PRICE_VALUE = /^(0|[1-9]\d{0,19})$/;
+// How long a remembered price counts as proven: 24 epochs of 720 blocks, about one list refresh (plan section 9: the settings
+// are read with the refresh of 24 hours). When refreshes fail for longer, the price is proven again before it is used, so that a
+// node that goes on naming a price from before a vote is not believed for days.
+export const PRICE_KEEP_BLOCKS = 24 * 720;
+// A remembered price, checked: a raw decimal text within uint64 and the height it was proven for. Anything else is no price.
+const priceOf = value => (value && typeof value === 'object' && typeof value.value === 'string' && PRICE_VALUE.test(value.value) && BigInt(value.value) < 2n ** 64n &&
+  Number.isSafeInteger(value.height) && value.height > 0 ? { value: value.value, height: value.height } : null);
 const HEX128 = /^[0-9a-f]{128}$/;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
@@ -107,6 +119,10 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   let failedKeys = new Map();
   let blockTime = 0;            // the newest block time the book has seen, seconds
   let refreshedAt = 0;          // block time of the last list refresh
+  // The price of one gas unit the chain had set, proven with a list refresh, and the height it was proven for ({ value, height }
+  // or null; plan section 9, row "Gas price"). A build compares the node's price with it and proves the settings again only
+  // when the two differ or none is known. It goes with the stored book and is checked when read (priceOf).
+  let price = null;
   let cycle = new Set();        // pins used by the attempts of this opening
   const sessionSkip = new Set(); // asked and found newer than we know: not asked again in this opening
   const failedAttempts = new Map(); // learned addresses of failed attempts, held when a later attempt connects
@@ -153,6 +169,20 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     isOurs(pin) { const n = learned.get(pin); return entryByPin.has(pin) || (!!n && n.owner !== null && ours.has(n.owner)); },
     get blockTime() { return blockTime; },
     get refreshedAt() { return refreshedAt; },
+
+    // The proven price of a gas unit of the last list refresh, with its height (plan section 9, row "Gas price").
+    // notePrice(value, height): value a BigInt or raw decimal text, height the block the settings were read for. A price
+    // for a lower height than the one kept is not taken (the book only moves forward). -> whether it is the price now.
+    notePrice(value, height) {
+      const next = priceOf({ value: typeof value === 'bigint' ? value.toString() : value, height });
+      if (!next) return false;
+      if (price && next.height < price.height) return false;
+      price = next;
+      return true;
+    },
+    // -> BigInt, or null when none is known. The kept value is read through priceOf again, so that nothing unchecked is used.
+    get price() { const kept = priceOf(price); return kept ? BigInt(kept.value) : null; },
+    get priceHeight() { return priceOf(price)?.height ?? 0; },
 
     // The newest block time the light client verified. Times only move forward.
     noteBlockTime(seconds) {
@@ -339,7 +369,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     },
 
     // The lock was cleared (plan 4.4): the list of learned nodes is emptied and learned again.
-    clearLearned() { learned = new Map(); refreshedAt = 0; cycle = new Set(); },
+    // The price goes too: it was read from the same history as the list.
+    clearLearned() { learned = new Map(); refreshedAt = 0; cycle = new Set(); price = null; },
 
     // Refresh: once in 24 hours of use, and when fewer than 4 good learned nodes are left (plan 5.1).
     needsRefresh() {
@@ -349,7 +380,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     // ── keeping it ──────────────────────────────────────────────────────
     serialize() {
       return {
-        v: 1, clearNumber: built.clearNumber, blockTime, refreshedAt, learned: [...learned.values()].map(n => structuredClone(n)),
+        v: 1, clearNumber: built.clearNumber, blockTime, refreshedAt, ...(priceOf(price) ? { price: { ...priceOf(price) } } : {}),
+        learned: [...learned.values()].map(n => structuredClone(n)),
         failedAddresses: [...failed].map(([host, until]) => ({ host, until })),
         failedKeys: [...failedKeys].map(([key, until]) => { const [host, pin] = key.split('|'); return { host, pin, until }; }),
       };
@@ -382,15 +414,19 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       for (const f of theirs.failedAddresses) keepUntil(failed, f.host, f.until);
       for (const f of theirs.failedKeys) keepUntil(failedKeys, `${f.host}|${f.pin}`, f.until);
       refreshedAt = Math.max(refreshedAt, other.refreshedAt);
+      // the price proven for the higher height
+      if (theirs.price) book.notePrice(theirs.price.value, theirs.price.height);
       expire();
       return true;
     },
     restore(value) {
-      learned = new Map(); failed = new Map(); failedKeys = new Map(); blockTime = 0; refreshedAt = 0;
+      learned = new Map(); failed = new Map(); failedKeys = new Map(); blockTime = 0; refreshedAt = 0; price = null;
       if (!value || value.v !== 1 || !Array.isArray(value.learned)) return false;
       // A list written before the lock was cleared may come from the false history: a build with a higher clear number
-      // (plan 4.4) never takes nodes from it, whatever tab wrote it and whenever the clear itself ran.
+      // (plan 4.4) never takes nodes from it, whatever tab wrote it and whenever the clear itself ran. The price is read
+      // below that check, so it never comes from such a list either.
       if (!Number.isSafeInteger(value.clearNumber) || value.clearNumber < built.clearNumber) return false;
+      price = priceOf(value.price);
       if (Number.isSafeInteger(value.blockTime) && value.blockTime > 0) blockTime = value.blockTime;
       if (Number.isSafeInteger(value.refreshedAt) && value.refreshedAt >= 0) refreshedAt = value.refreshedAt;
       for (const n of value.learned.slice(0, MAX_LEARNED)) {
@@ -452,6 +488,8 @@ export function deleteNodeStore({ built = NODUS_BUILT_IN } = {}) { return delete
 //   onLocked   called when the lock of case 7 is found, with { recycle: true } when the connection (or the list of
 //              addresses its client may redial) holds a learned node: the surface then makes a new client, whose
 //              attempt holds entry nodes only
+//   onLeave    called with { pin } when a proof showed that the node the session is at gave a false answer: the surface
+//              makes a new connection (never for a node the wallet came with)
 //   deps       for tests: { Light, openLightStore, readStoredLock, deleteLightStore }
 //   sessionsAtLearned  whether the wallet's own session may run at a learned node (default
 //              SESSIONS_AT_LEARNED_NODES, false until package W2)
@@ -459,7 +497,7 @@ export function deleteNodeStore({ built = NODUS_BUILT_IN } = {}) { return delete
 //              module's own redial through it
 //   setTimeout, clearTimeout  the timers of the retries after a round that did not end in "ok"
 //   onlineTarget  where the browser says "online" (default globalThis): a round starts at once then, if the last did not end in "ok"
-export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, randomInt = defaultRandomInt, deps = {}, onChange, onLocked, sessionsAtLearned = SESSIONS_AT_LEARNED_NODES, serverFingerprint, setInterval: every = globalThis.setInterval, clearInterval: stopEvery = globalThis.clearInterval, setTimeout: after = globalThis.setTimeout, clearTimeout: stopAfter = globalThis.clearTimeout, onlineTarget = globalThis } = {}) {
+export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, randomInt = defaultRandomInt, deps = {}, onChange, onLocked, onLeave, sessionsAtLearned = SESSIONS_AT_LEARNED_NODES, serverFingerprint, setInterval: every = globalThis.setInterval, clearInterval: stopEvery = globalThis.clearInterval, setTimeout: after = globalThis.setTimeout, clearTimeout: stopAfter = globalThis.clearTimeout, onlineTarget = globalThis } = {}) {
   if (typeof saved !== 'boolean') throw new Error('Say whether the wallet is saved on this device.');
   const D = { Light, openLightStore, readStoredLock, deleteLightStore, carryAttackRecords, ...deps };
   const book = createNodeBook({ built, randomInt });
@@ -558,6 +596,46 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     retryTimer = after(() => { retryTimer = undefined; void controller.check({ force: true }); }, minutes * 60_000);
   }
 
+  // One use of the light client at a time: a round of the list (check) and a question of the wallet (withLight) never
+  // overlap, so a round's release() never frees the module under a proof that is being read.
+  let lightTail = Promise.resolve();
+  function exclusive(work) {
+    const run = lightTail.then(work, work);
+    lightTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  function makeLight() {
+    return new D.Light({
+      chainId: built.chainId, entries: webEntries, build: { clearNumber: built.clearNumber, examinedHeight: built.examinedHeight },
+      saved, store,
+      // read by the light client when it picks its providers: the nodes that are good now
+      get learned() { return book.lightLearned(); },
+      onLocked: ev => setLocked(ev?.from ?? 'light'),
+      onCleared: () => { book.clearLearned(); locked = false; note('node list: the lock was cleared; the list is learned again'); void persist().then(emit); },
+      log: ev => {
+        note(`light ${ev.event}${ev.reason ? ` ${ev.reason}` : ''}`);
+        // a reader tab became the holder: a round starts (the other tab went away)
+        if (ev.event === 'promoted') void becameHolder().then(() => controller.check({ force: true }));
+      },
+    });
+  }
+
+  // The wallet's light client, made and opened once. null when the wallet ended or there is no device store.
+  async function openLight() {
+    await controller.start();
+    if (stopped || !storeOk) return null;
+    const mine = light ?? (light = makeLight());
+    if (!lightOpen) {
+      const st = await mine.open();
+      if (stopped) return null;
+      lightOpen = true;
+      if (st.role === 'holder') await becameHolder(); else role = 'reader';
+      trustedNow();
+    }
+    return mine;
+  }
+
   const controller = {
     book,
 
@@ -628,37 +706,16 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     check({ maxMs = 90_000, force = false } = {}) {
       if (stopped) return Promise.resolve(controller.status());
       if (running) return running;
-      running = (async () => {
-        let mine = light;             // the round works on its own reference: a stop() meanwhile never meets a null
-        // A store that could not be opened is opened again by controller.start() below (it forgets a failed opening) and
-        // the round is planned again on the same schedule as any round that did not end in ok.
+      // one use of the light client at a time: a round of the list, or a question of the wallet (withLight)
+      running = exclusive(async () => {
+        let mine = null;              // the round works on its own reference: a stop() meanwhile never meets a null
+        // A store that could not be opened is opened again by openLight() below (controller.start() forgets a failed
+        // opening) and the round is planned again on the same schedule as any round that did not end in ok.
         // Every way out of the round (its early returns too) is followed by persist() and scheduleRetry() below.
         const round = async () => {
-          await controller.start();
+          mine = await openLight();
           if (stopped) return;
-          if (!storeOk) { settled = false; return; }
-          if (!mine) {
-            mine = light = new D.Light({
-              chainId: built.chainId, entries: webEntries, build: { clearNumber: built.clearNumber, examinedHeight: built.examinedHeight },
-              saved, store,
-              // read by the light client when it picks its providers: the nodes that are good now
-              get learned() { return book.lightLearned(); },
-              onLocked: ev => setLocked(ev?.from ?? 'light'),
-              onCleared: () => { book.clearLearned(); locked = false; note('node list: the lock was cleared; the list is learned again'); void persist().then(emit); },
-              log: ev => {
-                note(`light ${ev.event}${ev.reason ? ` ${ev.reason}` : ''}`);
-                // a reader tab became the holder: a round starts (the other tab went away)
-                if (ev.event === 'promoted') void becameHolder().then(() => controller.check({ force: true }));
-              },
-            });
-          }
-          if (!lightOpen) {
-            const st = await mine.open();
-            if (stopped) return;
-            lightOpen = true;
-            if (st.role === 'holder') await becameHolder(); else role = 'reader';
-            trustedNow();
-          }
+          if (!mine) { settled = false; return; }
           // a reader tab does no round: it shows the stored state, and a round starts when it becomes the holder
           if (mine.status().role !== 'holder') { settled = true; emit(); return; }
           // A block younger than an hour is not asked again, but only when the list was read before: a first start ends
@@ -697,8 +754,80 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
         scheduleRetry();
         emit();
         return controller.status();
-      })();
+      });
       return running;
+    },
+
+    // withLight(use, { maxMs }): runs `use(facade)` with a light client that was moved forward in THIS occasion and frees
+    // it afterwards (plan 9.3; package W2). This is the one narrow way the wallet's own questions reach the light client:
+    // there is one light client for each wallet and no second one. The facade holds only what a question needs:
+    //   newestVerified()      the newest verified height, to be read BEFORE the question is asked
+    //   checkCoinsProof(..), checkNameProof(..), checkNamesProof(..)   light.js, a proof carried by the wallet's session
+    //   validators()          the key hashes of the validators of the newest trusted block
+    //   status()              a snapshot
+    // -> { ok: true, value } | { ok: false, reason }. `ok: false` decides nothing: the caller leaves the payment as it was
+    // shown and its coins held. The light client was moved forward when update() ended 'ok'; a reader tab (it has no
+    // update of its own) uses the newest block of the store while that is not older than the time of 30 blocks, never a
+    // node's word. The module is made again when a round freed it, and freed after the question, never while a wait is
+    // open (light.js release).
+    // `check` says whether the light client is moved forward first (plan 6.5, W2 round 2):
+    //   'always'    update() every time (the default)
+    //   'if-stale'  update() only when the newest verified block is older than 30 s: the first step of a proof, so that a
+    //               payment costs one update and not six
+    //   'never'     no update(): the second step of a proof, which fetches the header h + 1 itself; only the module is made
+    //               again when a release freed it
+    // `tolerate`: states of update() that still count as "moved forward" for this question. The release of held coins by a
+    // verified height passes ['update-required']: the chain has newer rules than this wallet knows, but its blocks can still be
+    // checked (plan 9.2, row "newer rules").
+    withLight(use, { maxMs = 90_000, check = 'always', tolerate = [] } = {}) {
+      return exclusive(async () => {
+        if (stopped) return { ok: false, reason: 'stopped' };
+        let mine = null;
+        try {
+          mine = await openLight();
+          if (!mine) return { ok: false, reason: 'no-store' };
+          let forward = false;
+          if (mine.status().role === 'holder') {
+            const stale = (mine.trustedAgeSeconds?.() ?? Infinity) > 30;
+            if (check === 'always' || (check === 'if-stale' && stale)) {
+              const r = await mine.update({ maxMs });
+              if (stopped) return { ok: false, reason: 'stopped' };
+              recordSaved = r.recordSaved === true;
+              trustedNow();
+              liveState();
+              forward = r.state === 'ok' || tolerate.includes(r.state);
+              if (!forward && r.state !== 'being-checked') return { ok: false, reason: r.state ?? 'could-not-check' };
+            } else {
+              const rc = await mine.ensureHolder();
+              if (rc) return { ok: false, reason: rc.reason ?? rc.state ?? 'could-not-check' };
+            }
+          } else {
+            // a reader: the module is made again from the stored rows (light.js ensureReader)
+            await mine.ensureReader();
+            trustedNow();
+          }
+          // the update of this occasion ended 'ok', or the newest verified block is not older than 30 blocks
+          const age = mine.trustedAgeSeconds?.() ?? null;
+          if (check !== 'never' && !forward && !(age !== null && age <= FRESH_SECONDS)) return { ok: false, reason: 'being-checked' };
+          if (mine.status().locked) return { ok: false, reason: 'locked' };
+          const facade = {
+            newestVerified: () => mine.newestVerified(),
+            checkCoinsProof: args => mine.checkCoinsProof(args),
+            checkNameProof: args => mine.checkNameProof(args),
+            checkNamesProof: args => mine.checkNamesProof(args),
+            validators: () => mine.validators(),
+            // the chain's settings, proven with the list refresh; the value in force at a height (a decimal text, null = no row)
+            refreshList: () => mine.refreshList(),
+            settingsAt: (param, height) => (mine.module ? mine.module.settingsAt(param, height) : Promise.resolve(null)),
+            status: () => mine.status()
+          };
+          return { ok: true, value: await use(facade) };
+        } catch (error) {
+          return { ok: false, reason: `${error?.code ?? error?.message ?? 'error'}` };
+        } finally {
+          try { await mine?.release?.(); } catch { /* the object is gone or busy */ }
+        }
+      });
     },
 
     // The list of the day: every 24 hours of use, while the wallet is open (plan 5.1 "Remembering"). The browser's
@@ -730,6 +859,43 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
 
     // Whether a key hash is a built-in entry node (the update notice and the checks that need an entry node's word).
     isEntry: pin => book.isEntry(pin),
+
+    // The proven price of a gas unit of the last list refresh (BigInt), or null when none is known (plan section 9, row "Gas
+    // price"). A build compares the node's price with it; src/nodus/coin-proofs.js provenGasPrice proves the settings again only
+    // when the two differ, and keeps what it proved here.
+    // Not in the states where plan 9.2 takes the price from an entry node instead (the lock of two signed histories, newer rules,
+    // a wrong clock, starting blocks that disagree or are missing): the price kept may come from a history that is now in doubt.
+    rememberedPrice() {
+      liveState();
+      if (locked || updateRequired || [NETWORK_STATE.LOCKED, NETWORK_STATE.UPDATE_REQUIRED, NETWORK_STATE.CLOCK_WRONG, NETWORK_STATE.STARTING_BLOCKS_DISAGREE, NETWORK_STATE.NO_STARTING_BLOCK].includes(network)) return null;
+      // too old, or no verified block to measure its age with: proven again
+      if (!trusted || trusted.height - book.priceHeight > PRICE_KEEP_BLOCKS) return null;
+      return book.price;
+    },
+    notePrice(value, height) {
+      if (!book.notePrice(value, height)) return false;
+      void persist();
+      return true;
+    },
+
+    // A node whose answer a PROOF showed to be false (plan 9, rows "A coin the wallet knew is missing" and 9.1): left out for 7
+    // days. A node the wallet came with is never marked. -> whether a mark was made.
+    markBadNode(pin) {
+      if (typeof pin !== 'string' || pin === '' || book.isEntry(pin)) return false;
+      book.markBad([pin]);
+      void persist();
+      emit();
+      // the session is at that node now: the surface leaves it, and the next attempt does not take it
+      if (serverFingerprint?.() === pin) { try { onLeave?.({ pin }); } catch { /* the surface's reaction never stops the list */ } }
+      return true;
+    },
+
+    // Every node a browser can reach that the wallet may dial now: the entry nodes and, unless two signed histories are known,
+    // the learned nodes that were tested good (plan 9.1 step 6 sends a payment again to one of them that is a validator).
+    webNodes() {
+      liveState();
+      return [...webEntries.map(e => ({ host: e.host, port: e.port, pin: e.pin })), ...(locked ? [] : book.lightLearned().map(n => ({ host: n.host, port: n.port, pin: n.pin })))];
+    },
 
     // ── ending ───────────────────────────────────────────────────────────
     // The wallet locks, is taken over by another tab, or closes: the light client, the Web Lock and the store go.
@@ -765,28 +931,31 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     async becomeSaved() {
       if (saved || stopped) return;
       try { await starting; } catch { /* a store that did not open: nothing to carry */ }
-      try { await running?.catch(() => {}); } catch { /* the round ended */ }
-      if (saved || stopped) return;
-      let device;
-      try {
-        device = await D.openLightStore({ chainId: built.chainId, saved: true, buildClearNumber: built.clearNumber });
-        liveState();
-        const old = light; light = null; lightOpen = false;
-        try { await old?.close(); } catch { /* the lock goes with the page anyway */ }
-        if (store) await D.carryAttackRecords(store, device);
-        // the wallet ended meanwhile: stop() closed the memory store, the device store is closed here
-        if (stopped) { device.close(); return; }
-      } catch (error) {
-        try { device?.close(); } catch { /* nothing left */ }
-        note(`node list: the node list could not be moved to the device (${error?.message ?? error})`, true);
-        if (!stopped) { settled = false; scheduleRetry(); }
-        return;
-      }
-      try { store?.close(); } catch { /* the memory store */ }
-      store = device; storeOk = true; saved = true; role = 'unknown'; dirty = true;
-      try { book.merge(await store.getList(BOOK_LIST)); } catch { /* an unreadable stored list: ours stays */ }
-      note('node list: the wallet is saved; the list and the lock live on the device now');
-      await controller.check({ force: true });
+      // no round and no question of the wallet uses the light client while it is made again
+      const moved = await exclusive(async () => {
+        if (saved || stopped) return false;
+        let device;
+        try {
+          device = await D.openLightStore({ chainId: built.chainId, saved: true, buildClearNumber: built.clearNumber });
+          liveState();
+          const old = light; light = null; lightOpen = false;
+          try { await old?.close(); } catch { /* the lock goes with the page anyway */ }
+          if (store) await D.carryAttackRecords(store, device);
+          // the wallet ended meanwhile: stop() closed the memory store, the device store is closed here
+          if (stopped) { device.close(); return false; }
+        } catch (error) {
+          try { device?.close(); } catch { /* nothing left */ }
+          note(`node list: the node list could not be moved to the device (${error?.message ?? error})`, true);
+          if (!stopped) { settled = false; scheduleRetry(); }
+          return false;
+        }
+        try { store?.close(); } catch { /* the memory store */ }
+        store = device; storeOk = true; saved = true; role = 'unknown'; dirty = true;
+        try { book.merge(await store.getList(BOOK_LIST)); } catch { /* an unreadable stored list: ours stays */ }
+        note('node list: the wallet is saved; the list and the lock live on the device now');
+        return true;
+      });
+      if (moved) await controller.check({ force: true });
     },
   };
 
@@ -814,6 +983,18 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     // nodes the check proved wrong are left out for 7 days, silently (the log only says it); after the ingest, so a
     // node that was just read in again is marked too
     if (out.bad?.length) { book.markBad(out.bad); note(`node list: ${out.bad.length} node(s) answered wrongly and are left out for 7 days`); }
+    if (out.ok) await rememberPrice(light);
+  }
+
+  // The chain's settings were proven as a whole with the refresh: the price of a gas unit in force at the next block is kept
+  // with its height (plan section 9, row "Gas price"; the same value src/nodus/coin-proofs.js provenGasPrice reads).
+  async function rememberPrice(mine) {
+    try {
+      if (typeof mine.newestVerified !== 'function' || typeof mine.module?.settingsAt !== 'function') return;
+      const height = mine.newestVerified() + 1;
+      const value = await mine.module.settingsAt(GAS_PRICE_PARAM, height);
+      controller.notePrice(value === null || value === undefined ? 0n : BigInt(value), height);
+    } catch (error) { note(`node list: the price of a gas unit could not be kept (${error?.message ?? error})`); }
   }
 
   async function testSome(light) {

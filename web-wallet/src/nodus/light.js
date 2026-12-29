@@ -17,7 +17,7 @@
 //   light.refreshList()            the validators, the storage members with
 //                                  owners, the settings, the addresses (5.1)
 //   light.testNodes(nodes)         the one test of an untested node (5.1 "Trying")
-//   light.checkCoinsProof(..), light.checkNameProof(..)   9.1, 9.3
+//   light.checkCoinsProof(..), light.checkNameProof(..), light.checkNamesProof(..)   9.1, 9.3
 //   light.newestVerified()         read BEFORE a question is asked (9.3)
 //   light.mayDialLearned()         the stored lock, read before EVERY dial of a
 //                                  learned node, a reconnect included (6.3, O4)
@@ -1077,6 +1077,43 @@ export class Light {
     this.#log('promoted');
   }
 
+  // ── a reader tab asked a question (6.3; package W2) ──────────────────────
+
+  // A tab that does not hold the lock has no update() of its own (it throws 'not-holder'). When the wallet asks it a
+  // question that needs a proof read (src/nodus/node-book.js withLight), it uses the newest trusted block of the
+  // store: the module is made again from the stored rows and its client built from the stored block, exactly as when
+  // this tab opened, and the page's newest trusted block is the store's. It takes no new starting block and asks
+  // nobody for one. Nothing is made when the module is there already. The caller frees the module after the question
+  // (release()); a reader that holds none costs nothing.
+  ensureReader() {
+    return this.#once('ensure-reader', async () => {
+      this.#need('reader');
+      if (this.#main && !this.#main.closed) return;
+      this.#loaded = await this.#store.load();
+      this.#alive();
+      this.#trusted = this.#loaded.summary ?? this.#trusted;
+      await this.#makeMain('reader');
+      await this.#main.setReadonly(true);
+      await this.#readerClient();
+    });
+  }
+
+  // The holder's module for a question that needs NO check forward (the second step of a proof: #proofRun fetches the
+  // header h + 1 itself, plan 6.5): made again from the stored rows when a release freed it, exactly as update() makes it,
+  // and nothing more. -> undefined, or an update()-shaped result when the client could not be made (the caller then has no
+  // proof).
+  ensureHolder() {
+    return this.#once('ensure-holder', async () => {
+      this.#need('holder');
+      if (this.#locked) return { state: NETWORK_STATE.LOCKED, reason: 'locked' };
+      if (!this.#main || this.#main.closed || !this.#order.length || (await this.#main.stat(5)) === 0) {
+        const rc = await this.#restartClient();
+        if (rc && rc.state !== NETWORK_STATE.BEING_CHECKED && rc.state !== NETWORK_STATE.OK) return rc;
+      }
+      return undefined;
+    });
+  }
+
   // ── the stored lock, before every dial of a learned node (6.3, O4) ───────
 
   async mayDialLearned() {
@@ -1414,14 +1451,32 @@ export class Light {
 
   // checkNameProof({ raw, name, ownerHex, registeredHeight, nodeGeneration, newestVerified })
   // -> { class, why, height, state: 'OWNED'|'OTHER'|'FREE' | null }
-  checkNameProof({ raw, name, ownerHex, registeredHeight, nodeGeneration = 0, newestVerified }) {
+  async checkNameProof({ raw, name, ownerHex, registeredHeight, nodeGeneration = 0, newestVerified }) {
+    const { states, ...out } = await this.checkNamesProof({ raw, items: [{ name, ownerHex, registeredHeight }], nodeGeneration, newestVerified });
+    return { ...out, state: states ? states[0] : null };
+  }
+
+  // checkNamesProof({ raw, items: [{ name, ownerHex, registeredHeight }], nodeGeneration, newestVerified })
+  //   ONE answer carries every name: the keys are the names of `items`, each name once, in the order they first appear (the caller
+  //   asks with the same keys, src/nodus/coin-proofs.js proveNames). Two items with the same name share a key and are judged each for
+  //   its own owner. At most 128 keys (one request, nodus.h).
+  // -> { class, why, height, states: ['OWNED'|'OTHER'|'FREE', ...] | null }, one state per item. A class other than RIGHT for any
+  //    key is the class of the whole answer: no state is handed out then.
+  checkNamesProof({ raw, items, nodeGeneration = 0, newestVerified }) {
     return this.#serial(async () => {
       this.#need();
-      if (typeof name !== 'string' || !HEX128.test(ownerHex)) return { class: PROOF_CLASS.CALLER };
-      const key = new TextEncoder().encode(name);
-      return this.#proofRun({ raw, keys: [key], leg: 4, nodeGeneration, newestVerified, finish: async inst => {
-        const out = await inst.proofName(0, name, ownerHex, registeredHeight);
-        return { cls: out.cls, why: out.why, state: out.state === null ? null : (NAME_STATE[out.state] ?? null) };
+      if (!Array.isArray(items) || items.length === 0 || items.some(item => typeof item?.name !== 'string' || !HEX128.test(item.ownerHex))) return { class: PROOF_CLASS.CALLER };
+      const names = [...new Set(items.map(item => item.name))];
+      if (names.length > 128) return { class: PROOF_CLASS.CALLER };
+      const keys = names.map(name => new TextEncoder().encode(name));
+      return this.#proofRun({ raw, keys, leg: 4, nodeGeneration, newestVerified, finish: async inst => {
+        const states = [];
+        for (const item of items) {
+          const out = await inst.proofName(names.indexOf(item.name), item.name, item.ownerHex, item.registeredHeight);
+          if (out.cls !== 0) return { cls: out.cls, why: out.why, states: null };
+          states.push(out.state === null ? null : (NAME_STATE[out.state] ?? null));
+        }
+        return { cls: 0, why: 0, states };
       } });
     });
   }

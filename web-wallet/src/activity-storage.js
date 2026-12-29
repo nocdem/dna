@@ -14,8 +14,9 @@ import { CHAINS } from './config.js';
 import { formatUnits } from './core.js';
 import { validateSplendorSignedPayload } from './pq/splendor-recovery.js';
 import { validateSoquSignedPayload } from './pq/soqu-signed-payload.js';
-import { validHash, validNodusPending, validSoquPending, validSplendorPending, validAsentumPending, terminal } from './activity.js';
+import { validHash, validNodusPending, validSoquPending, validSplendorPending, validAsentumPending, terminal, PROOF_KINDS, proofKindNote } from './activity.js';
 import { NODUS_ASSET } from './nodus/network.js';
+import { validCreated, fromSavedCoins } from './nodus/coin-proofs.js';
 import { historySupported, historyKept, checkHistoryRows } from './history.js';
 import { isPqChain, PQ_NETWORKS } from './pq/networks.js';
 import { checkAddressBook, ADDRESS_BOOK_MAX } from './address-book.js';
@@ -84,11 +85,21 @@ export const HISTORY_CONTEXT = 'nodus.wallet.history.v1';
 const HISTORY_MAX_PLAIN = 400000;
 export const historyKeyFor = (phrase, id) => activityKeyFor(phrase, id, HISTORY_CONTEXT);
 const networksOf = chain => chain === 'ixios' ? Object.keys(IXIOS_NETWORKS) : isPqChain(chain) ? PQ_NETWORKS[chain].networks.map(n => n.id) : [];
+// The coins the wallet proved (src/nodus/coin-proofs.js createCoinBook().toSaved(): about 200 bytes a coin, at most 1000 =
+// 200 000 bytes) ride in this record under a key of their own (plan 9.3, "History record"). When the record would become
+// too large that list is left out, not the history: the coins are then proven again.
+export const NODUS_COINS_KEY = 'nodus-coins';
 export async function serializeHistory(id, byChain, key) {
-  const value = Object.fromEntries(Object.entries(byChain).map(([chain, h]) => [chain, chain === NODUS_ASSET.chain
-    ? { address: h.address, readAt: h.readAt, page: nodusPageToSaved(h.page) }
-    : { address: h.address, readAt: h.readAt, rows: h.rows, ...(networksOf(chain).length && h.networkId !== undefined ? { networkId: h.networkId } : {}) }]));
-  return sealRecord(HISTORY_CONTEXT, id, value, key, HISTORY_MAX_PLAIN, 'history');
+  const build = withCoins => Object.fromEntries(Object.entries(byChain).filter(([chain]) => withCoins || chain !== NODUS_COINS_KEY).map(([chain, h]) => [chain, chain === NODUS_COINS_KEY
+    ? { address: h.address, readAt: h.readAt, coins: h.coins }
+    : chain === NODUS_ASSET.chain
+      ? { address: h.address, readAt: h.readAt, page: nodusPageToSaved(h.page) }
+      : { address: h.address, readAt: h.readAt, rows: h.rows, ...(networksOf(chain).length && h.networkId !== undefined ? { networkId: h.networkId } : {}) }]));
+  try { return await sealRecord(HISTORY_CONTEXT, id, build(true), key, HISTORY_MAX_PLAIN, 'history'); }
+  catch (error) {
+    if (byChain[NODUS_COINS_KEY] === undefined) throw error;
+    return sealRecord(HISTORY_CONTEXT, id, build(false), key, HISTORY_MAX_PLAIN, 'history');
+  }
 }
 export async function parseHistory(text, id, key, now = Date.now()) {
   if (!text) return {};
@@ -96,6 +107,11 @@ export async function parseHistory(text, id, key, now = Date.now()) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid saved history.');
   const out = {};
   for (const [chain, h] of Object.entries(value)) {
+    // the proven coins: an unreadable list is left out (the coins are proven again), never the whole history
+    if (chain === NODUS_COINS_KEY) {
+      if (h && typeof h.address === 'string' && h.address.length > 0 && h.address.length <= 128) { try { fromSavedCoins(h.coins); out[chain] = { address: h.address, readAt: h.readAt, coins: h.coins }; } catch { /* proven again */ } }
+      continue;
+    }
     const nodus = chain === NODUS_ASSET.chain;
     if (!(nodus || historyKept(chain)) || !h || typeof h.address !== 'string' || h.address.length === 0 || h.address.length > 128 ||
         !Number.isSafeInteger(h.readAt) || h.readAt <= 0 || h.readAt > now + 60000 || (h.networkId !== undefined && !networksOf(chain).includes(h.networkId))) throw new Error('Invalid saved history.');
@@ -310,6 +326,25 @@ function keptActivity(rows, reserved = 0) {
   }
   return rows.filter((_, i) => keep[i]);
 }
+// What a proof leaves in a NODUS record (plan 9.3 "What is remembered"; src/nodus/coin-proofs.js): the coins the payment
+// creates and its refund coin, the verified height its expiry counts from, the height each input was proven present at,
+// the inputs that are free, and `pf` (a proof ended the payment: it stays final across a restart). In the encrypted
+// activity record that exists today, with its limits (150 000 bytes, 100 rows): about 600 bytes more for each payment
+// that is not final. Only well-formed values are written, so a malformed one never makes the record unreadable.
+function nodusProofFields(row) {
+  const out = {};
+  if (validCreated(row.created)) {
+    out.created = row.created.map(c => ({ id: c.id, amount: c.amount, self: c.self, ...(c.index !== undefined ? { index: c.index } : {}), ...(c.token ? { token: c.token } : {}) }));
+    if (typeof row.refund === 'string' && /^[0-9a-f]{128}$/.test(row.refund)) out.refund = row.refund;
+  }
+  // the kind of transaction (activity.js PROOF_KINDS): the words of its end after a restart
+  if (PROOF_KINDS.includes(row.proofKind)) out.proofKind = row.proofKind;
+  if (typeof row.base === 'string' && /^(0|[1-9]\d{0,19})$/.test(row.base) && row.base !== '0') out.base = row.base;
+  if (Array.isArray(row.proven) && row.inputs && row.proven.length === row.inputs.length && row.proven.every(h => Number.isSafeInteger(h) && h >= 0) && row.proven.some(h => h > 0)) out.proven = row.proven;
+  if (Array.isArray(row.freed) && row.freed.length > 0 && row.freed.every(i => row.inputs?.includes(i))) out.freed = row.freed;
+  if (row.pf === true && ['confirmed', 'failed', 'expired', 'unverified'].includes(row.status)) out.pf = true;
+  return out;
+}
 // `quarantined`: the malformed-but-recoverable records parseActivity set
 // aside (its `quarantined` list); their raw rows are written back unchanged
 // after the kept rows, so their coin reservations survive every save.
@@ -322,7 +357,7 @@ export async function serializeActivity(id, rows, key, quarantined = rows.quaran
     const { chain, address, to, symbol, amount, hash, lastValidBlockHeight, expiration, nonce, createdAt, expiryHeight, fromHeight, inputs, tokenId, notSubmitted, networkId, amountAtoms, feeAtoms, submissionId, timestamp, signedPayload, gasLimit, gasPrice, maxFeePerGas, sequence, accountNumber, inputCapacities, timeoutHeight, executionWindowClosed, changeAtoms, maxBytes, snapshot, outpoints, funding } = row;
     // tokenId: a pinned token's NODUS send only (src/activity.js recordActivity);
     // absent (dropped by JSON) for every native row and every other network.
-    return { chain, address, to, symbol, amount, hash, lastValidBlockHeight, expiration, nonce, createdAt, status: savedForm(row), expiryHeight, fromHeight, inputs, tokenId, ...(chain === 'ixios' ? {networkId,amountAtoms,feeAtoms,gasLimit,gasPrice,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'tidecoin' ? {networkId,amountAtoms,feeAtoms,changeAtoms,maxBytes,snapshot,outpoints,funding,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'algorand' ? {...(submissionId!==undefined?{submissionId}:{})} : chain === 'xion' ? {networkId,amountAtoms,feeAtoms,gasLimit,sequence,accountNumber,submissionId,...(timeoutHeight!==undefined?{timeoutHeight}:{}),...(executionWindowClosed!==undefined?{executionWindowClosed}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'qtc' ? {networkId,amountAtoms,feeAtoms,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'ckb' ? {networkId,amountAtoms,feeAtoms,submissionId,...(inputCapacities!==undefined?{inputCapacities}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'asentum' ? {networkId,amountAtoms,gasLimit,maxFeePerGas,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'splendor' ? {networkId,amountAtoms,feeAtoms,submissionId,...(signedPayload!==undefined?{timestamp,signedPayload}:{})} : chain === 'soqucoin' ? {...(submissionId!==undefined?{submissionId}:{}),...(feeAtoms!==undefined?{feeAtoms}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : {}), ...((chain === 'algorand' || chain === 'soqucoin' || chain === 'splendor' || chain === 'asentum' || chain === 'xion' || chain === 'qtc' || chain === 'ckb' || chain === 'tidecoin' || chain === 'ixios') && notSubmitted === true ? { notSubmitted: true } : {}) };
+    return { chain, address, to, symbol, amount, hash, lastValidBlockHeight, expiration, nonce, createdAt, status: savedForm(row), expiryHeight, fromHeight, inputs, tokenId, ...(chain === NODUS_ASSET.chain ? nodusProofFields(row) : {}), ...(chain === 'ixios' ? {networkId,amountAtoms,feeAtoms,gasLimit,gasPrice,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'tidecoin' ? {networkId,amountAtoms,feeAtoms,changeAtoms,maxBytes,snapshot,outpoints,funding,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'algorand' ? {...(submissionId!==undefined?{submissionId}:{})} : chain === 'xion' ? {networkId,amountAtoms,feeAtoms,gasLimit,sequence,accountNumber,submissionId,...(timeoutHeight!==undefined?{timeoutHeight}:{}),...(executionWindowClosed!==undefined?{executionWindowClosed}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'qtc' ? {networkId,amountAtoms,feeAtoms,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'ckb' ? {networkId,amountAtoms,feeAtoms,submissionId,...(inputCapacities!==undefined?{inputCapacities}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'asentum' ? {networkId,amountAtoms,gasLimit,maxFeePerGas,submissionId,...(signedPayload!==undefined?{signedPayload}:{})} : chain === 'splendor' ? {networkId,amountAtoms,feeAtoms,submissionId,...(signedPayload!==undefined?{timestamp,signedPayload}:{})} : chain === 'soqucoin' ? {...(submissionId!==undefined?{submissionId}:{}),...(feeAtoms!==undefined?{feeAtoms}:{}),...(signedPayload!==undefined?{signedPayload}:{})} : {}), ...((chain === 'algorand' || chain === 'soqucoin' || chain === 'splendor' || chain === 'asentum' || chain === 'xion' || chain === 'qtc' || chain === 'ckb' || chain === 'tidecoin' || chain === 'ixios') && notSubmitted === true ? { notSubmitted: true } : {}) };
   });
   const bytes = encoder.encode(JSON.stringify([...selected, ...quarantined.map(held => held.raw)]));
   try {
@@ -422,6 +457,32 @@ export function reuseQuarantineLocks(previous, fresh, released) {
   for (const lock of [...released]) if (!next.includes(lock)) released.delete(lock);
   return next;
 }
+// The proof fields of a saved NODUS record, checked (nodusProofFields wrote them). A malformed field is left out, never
+// guessed: the record then has fewer ways to end by proof (steps 3 and 4 need `created` and `refund`) and none to free
+// a coin it does not list.
+function readNodusProof(row) {
+  const out = {};
+  if (row.created !== undefined && validCreated(row.created)) {
+    out.created = row.created.map(c => ({ id: c.id, amount: c.amount, self: c.self, ...(c.index !== undefined ? { index: c.index } : {}), ...(c.token ? { token: c.token } : {}) }));
+    if (typeof row.refund === 'string' && /^[0-9a-f]{128}$/.test(row.refund)) out.refund = row.refund;
+  }
+  if (PROOF_KINDS.includes(row.proofKind)) out.proofKind = row.proofKind;
+  if (typeof row.base === 'string' && /^[1-9]\d{0,19}$/.test(row.base)) out.base = row.base;
+  if (Array.isArray(row.proven) && row.proven.length === row.inputs.length && row.proven.every(h => Number.isSafeInteger(h) && h >= 0)) out.proven = [...row.proven];
+  if (Array.isArray(row.freed) && row.freed.every(i => typeof i === 'string' && row.inputs.includes(i))) out.freed = [...new Set(row.freed)];
+  return out;
+}
+// A saved NODUS record that stays final across a restart: one a proof ended (`pf`: confirmed, failed, expired or
+// unverified, its free coins listed in `freed`), and one an OLDER version saved as 'confirmed' (a node's report; its coins
+// are spent, so nothing is checked again for it and its inputs stay held as they were). Every other saved status is
+// checked again from the start: an 'expired' or 'failed' record from a node's word frees nothing until a proof says so.
+function nodusStaysFinal(row) {
+  if (row.pf === true) return ['confirmed', 'failed', 'expired', 'unverified'].includes(row.status);
+  return row.status === 'confirmed';
+}
+const nodusFinalNote = row => (row.pf === true
+  ? { confirmed: proofKindNote(row.proofKind, 'confirmed', 'Payment made: checked.'), failed: proofKindNote(row.proofKind, 'failed', 'This payment failed. The fee was taken, the rest came back.'), expired: 'Not carried out; its coins that were proven there are free again.', unverified: 'It could not be checked whether this payment was made.' }[row.status]
+  : 'Included in a block (reported by one Nodus node, before payments were checked by proof).');
 function readActivityRow(row, addresses) {
     // A NODUS row: its address is derived after unlock (src/app.js
     // showNodusAddress), so while addresses.nodus is still unknown any 128-hex
@@ -508,12 +569,12 @@ function readActivityRow(row, addresses) {
     if (nodus && (!(addresses.nodus === undefined ? /^[0-9a-f]{128}$/.test(row.address) : row.address === addresses.nodus)
         || (tokenRow ? typeof row.tokenId !== 'string' || !/^[0-9a-f]{128}$/.test(row.tokenId) || row.tokenId === '0'.repeat(128) || typeof row.symbol !== 'string' || !/^[A-Za-z0-9]{1,12}$/.test(row.symbol) : row.symbol !== NODUS_ASSET.symbol)
         || !/^[0-9a-f]{128}$/.test(row.to) || !validNodusPending(row) || row.lastValidBlockHeight !== undefined || row.expiration !== undefined || row.nonce !== undefined)) throw new Error('Invalid saved activity.');
-    if (!row || !(nodus || algo || Object.hasOwn(CHAINS, row.chain)) || (!nodus && !algo && row.address !== addresses[row.chain]) || !validHash(row.chain, row.hash) || typeof row.to !== 'string' || row.to.length > 128 || typeof row.symbol !== 'string' || row.symbol.length > 12 || typeof row.amount !== 'string' || !/^\d{1,78}(\.\d{1,18})?$/.test(row.amount) || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt)) || !(row.nonce === undefined || Number.isSafeInteger(row.nonce)) || !['pending','included','unknown','confirmed','failed','expired','replaced','abandoned'].includes(row.status)) throw new Error('Invalid saved activity.');
+    if (!row || !(nodus || algo || Object.hasOwn(CHAINS, row.chain)) || (!nodus && !algo && row.address !== addresses[row.chain]) || !validHash(row.chain, row.hash) || typeof row.to !== 'string' || row.to.length > 128 || typeof row.symbol !== 'string' || row.symbol.length > 12 || typeof row.amount !== 'string' || !/^\d{1,78}(\.\d{1,18})?$/.test(row.amount) || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt)) || !(row.nonce === undefined || Number.isSafeInteger(row.nonce)) || !['pending','included','unknown','confirmed','failed','expired','replaced','abandoned','unverified'].includes(row.status)) throw new Error('Invalid saved activity.');
     if (row.lastValidBlockHeight !== undefined && (!Number.isSafeInteger(row.lastValidBlockHeight) || row.lastValidBlockHeight < 0)) throw new Error('Invalid saved expiry.');
     if (row.expiration !== undefined && (!Number.isSafeInteger(row.expiration) || row.expiration < 0)) throw new Error('Invalid saved expiry.');
     // Every saved status is re-verified from the network (NODUS included: an
     // 'expired' row locks its coins again until a fresh scan says so). The
     // status it was saved with stays in memory as `savedStatus`, for
     // serializeActivity's retention and re-save only (keptActivity / savedForm).
-    return { ...(algo && row.submissionId !== undefined ? {submissionId:row.submissionId} : {}), ...(algo && row.notSubmitted === true ? { notSubmitted: true } : {}), savedStatus: row.status, chain: row.chain, address: row.address, to: row.to, symbol: row.symbol, amount: row.amount, endpoint: algo ? 'https://mainnet-api.algonode.cloud' : nodus ? undefined : CHAINS[row.chain].endpoint, hash: row.hash, createdAt: row.createdAt, lastValidBlockHeight: row.lastValidBlockHeight, expiration: row.expiration, nonce: row.nonce, ...(nodus ? { expiryHeight: row.expiryHeight, fromHeight: row.fromHeight, inputs: [...row.inputs], ...(tokenRow ? { tokenId: row.tokenId } : {}) } : {}), ...(row.status === 'abandoned' ? { status: 'abandoned', note: 'Marked abandoned by you; the network may still include it. Check the explorer.' } : { status: 'pending', note: 'Authenticated local record; verifying network status.' }) };
+    return { ...(algo && row.submissionId !== undefined ? {submissionId:row.submissionId} : {}), ...(algo && row.notSubmitted === true ? { notSubmitted: true } : {}), savedStatus: row.status, chain: row.chain, address: row.address, to: row.to, symbol: row.symbol, amount: row.amount, endpoint: algo ? 'https://mainnet-api.algonode.cloud' : nodus ? undefined : CHAINS[row.chain].endpoint, hash: row.hash, createdAt: row.createdAt, lastValidBlockHeight: row.lastValidBlockHeight, expiration: row.expiration, nonce: row.nonce, ...(nodus ? { expiryHeight: row.expiryHeight, fromHeight: row.fromHeight, inputs: [...row.inputs], ...(tokenRow ? { tokenId: row.tokenId } : {}), ...readNodusProof(row) } : {}), ...(row.status === 'abandoned' ? { status: 'abandoned', note: 'Marked abandoned by you; the network may still include it. Check the explorer.' } : nodus && nodusStaysFinal(row) ? { status: row.status, note: nodusFinalNote(row), ...(row.pf === true ? { pf: true } : {}) } : { status: 'pending', note: 'Authenticated local record; verifying network status.' }) };
 }

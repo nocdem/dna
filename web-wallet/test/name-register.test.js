@@ -91,7 +91,7 @@ test('quote: available with the node price, taken, this ID already named, not a 
   assert.deepEqual(await nameQuote({ client, from: FINGERPRINT, name: 'punk' }), { status: 'taken', name: 'punk' });
   mock.state.names.bios = FINGERPRINT;
   assert.deepEqual(await nameQuote({ client, from: FINGERPRINT, name: 'other' }), { status: 'has-name', ownName: 'bios' });
-  assert.deepEqual(await ownChainName({ client, from: FINGERPRINT }), { found: true, name: 'bios' });
+  assert.deepEqual(await ownChainName({ client, from: FINGERPRINT }), { found: true, name: 'bios', reportedByOne: true }, 'no light client here: the word of one node, marked');
   for (const bad of ['ab', 'a-b', 'deadbeef', 'p ınk', 'a'.repeat(37)]) await assert.rejects(nameQuote({ client, from: FINGERPRINT, name: bad }), /A chain name is 3 to 36/, bad);
   await assert.rejects(nameQuote({ client, from: RECIPIENT, name: 'punk' }), /does not match/);
 });

@@ -4,7 +4,11 @@
 // `decoded` is produced from the request (optionally tampered by a test).
 // It proves the wallet-side discipline (queue, lock order, G1 checks, expiry,
 // pending-send record) — nothing about the real module or the chain.
+import { bytesToHex } from '../src/nodus/coin-proofs.js';
 export const FINGERPRINT = 'ab'.repeat(64);
+// The key hash of the node the mock session is "at": an ENTRY node (the first built-in one), as the real module reports it
+// (nsw_server_fp). A test that wants a node the wallet did not come with sets `state.serverFp` to another value.
+export const ENTRY_FP = 'a7b23e52f02af2d2f526d58c741bb405825af8e31d753dc670b9c94cc01d2401fc7ecb8ddbdc1f33fe0bda0a365580e905d5f23c1be51d38c3d6055f5faa5ae6';
 export const RECIPIENT = 'cd'.repeat(64);
 export const CHAIN_ID = 'e'.repeat(64);
 export const INTENT_ID = '9'.repeat(128);
@@ -26,13 +30,13 @@ const SEED_AT = 4096;
 export const BUSY_TEXT = 'The network is busy right now. Try again in a few seconds.';
 export const busyError = () => Object.assign(new Error(BUSY_TEXT), { busy: true });
 
-export function createMockNodusModule() {
+export function createMockNodusModule(options = {}) {
   const log = [];
   const memory = new WebAssembly.Memory({ initial: 1 });
   const gates = {};
   let active = 0;
   const state = {
-    fingerprint: FINGERPRINT, chainId: CHAIN_ID, tip: '1000', total: '450000000', spendable: '450000000',
+    serverFp: ENTRY_FP, fingerprint: FINGERPRINT, chainId: CHAIN_ID, tip: '1000', total: '450000000', spendable: '450000000',
     coins: [coin(1, '100000000'), coin(2, '300000000'), coin(3, '50000000')], truncated: false,
     accepted: true, scan: { tip: '1000', found: false }, tamper: null, tickFails: false, lastBuild: null,
     overlap: false, seedAtLock: null, zeroAtRelease: null, failCancel: false,
@@ -194,11 +198,84 @@ export function createMockNodusModule() {
       const decoded = { name: request.name, price, owner: state.fingerprint, fee: FEE, change: (sum - need).toString(), expiryHeight: request.expiryHeight, chainId: state.chainId, inputs };
       return { envelope: Uint8Array.of(8, 8, 8), intentId: INTENT_ID, decoded: { ...decoded, ...(state.nameTamper || {}) } };
     }),
+    serverFingerprint() { return state.serverFp; },
     cancel() { log.push('cancel'); if (state.failCancel) throw new Error('cancel failed'); },
     lock() { log.push('lock'); state.seedAtLock = bytes().subarray(SEED_AT, SEED_AT + 32).some(b => b !== 0); },
     release() { log.push('release'); state.zeroAtRelease = bytes().every(b => b === 0); }
   };
+  // Package W2 (src/nodus/client.js PROOF_OPS): the proof, kept-bytes and second-session group, only when asked for. The
+  // module keeps the bytes of a payment it submitted under its intent id (`state.kept`, as nsw_kept_put); `state.proofAnswers`
+  // are the raw answers stateProof gives, in order (the last one repeats); `state.resends` lists every resend by intent id and
+  // session; `state.asked` every proof request ({ session, leg, keys }) — the count that shows a liar was asked.
+  if (options.proofs) {
+    Object.assign(state, { kept: new Set(), proofAnswers: [], proofError: null, asked: [], resends: [], seconds: [], keptDrops: [] });
+    const plainSubmit = module.submit;
+    module.submit = args => { const result = plainSubmit(args); state.kept.add(INTENT_ID); return result; };
+    module.stateProof = request => op('stateProof', async () => {
+      state.asked.push({ session: request.session, leg: request.leg, keys: request.keys.map(k => [...k]) });
+      if (state.proofError) throw state.proofError;
+      const answer = state.proofAnswers.length > 1 ? state.proofAnswers.shift() : state.proofAnswers[0];
+      return { raw: answer instanceof Uint8Array ? answer : Uint8Array.of(1), serverError: 0 };
+    });
+    module.resend = ({ intentId, session = 0 }) => op('resend', async () => {
+      state.resends.push({ intentId, session });
+      if (!state.kept.has(intentId)) throw new Error('These signed bytes are not kept any more. Nothing was sent.');
+      return { accepted: state.accepted };
+    });
+    module.keptHas = ({ intentId }) => op('keptHas', async () => state.kept.has(intentId));
+    module.keptDrop = ({ intentId }) => op('keptDrop', async () => { state.keptDrops.push(intentId); return state.kept.delete(intentId); });
+    module.secondOpen = ({ host, port, pin }) => op('secondOpen', async () => { state.seconds.push({ host, port, pin }); return { fingerprint: pin }; });
+    module.secondClose = () => op('secondClose', async () => { state.seconds.push('closed'); });
+  }
   // Holds the next call of `name` until the returned function is called.
   const gate = name => { let open; (gates[name] ||= []).push(new Promise(resolve => { open = resolve; })); return open; };
   return { module, factory: async () => module, log, state, gate };
+}
+
+// TEST-ONLY stand-in for the wallet's light client and the module's proof group (package W2, plan 6.4 and 9.1). A payment ends,
+// and a held coin is free, only by a PROOF read against a block the light client verified; no node's word does it. Shared by the
+// tests that build a session through createNodus (`createList: light.createList`, `...light.module` among the module's methods).
+//   light.present   the coin ids (128 hex) the proof finds with exactly the leaf it expected; every other asked coin is "absent,
+//                   never seen". A test may replace it with any object that has `has(id)`.
+//   light.waiting   coin ids for which the light client answers "the header is not verified yet" (no proof yet)
+//   light.module    stateProof / resend / keptHas / keptDrop / secondOpen / secondClose: the signed bytes are "kept", a resend is
+//                   recorded in `calls` as ['resend', intentId, session] and a proof request as ['stateProof', leg]
+//   the verified height follows `state.tip` (default 10); `state.heightWait` (a deferred, with `state.entered`) holds, and
+//   `state.heightBad` fails, the read of the verified height that frees a held coin (src/adapters/nodus.js coinView; counted
+//   as ['verifiedHeight'] in `calls`).
+// It proves the wallet's decisions on the answers it is given, not that the light module reads a real proof.
+export const CREATED_COIN = 'ee'.repeat(64);
+export function lightStandIn(state, calls = []) {
+  let stopHeld; const stopped = new Promise(resolve => { stopHeld = resolve; });
+  const light = { present: new Set(), waiting: new Set(), module: {
+    async stateProof(request) { calls.push(['stateProof', request.leg]); return { raw: Uint8Array.of(1), serverError: 0 }; },
+    async resend({ intentId, session = 0 }) { calls.push(['resend', intentId, session]); return { accepted: true }; },
+    async keptHas() { return true; }, async keptDrop() { return true; }, async secondOpen() { return {}; }, async secondClose() {}
+  } };
+  const verified = () => Number(state.tip ?? '10');
+  light.createList = () => ({
+    // a lock ends a read that is running, as the real controller does (node-book.js withLight: 'stopped')
+    start() { return Promise.resolve(); }, stop() { stopHeld(); return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); },
+    status: () => ({ network: 'ok' }), isEntry: fp => fp === ENTRY_FP, markBadNode() {},
+    withLight: async (use, options = {}) => {
+      if (options.tolerate) {
+        calls.push(['verifiedHeight']);
+        if (state.heightWait) {
+          state.entered.resolve();
+          if (await Promise.race([state.heightWait.promise.then(() => false), stopped.then(() => true)])) return { ok: false, reason: 'stopped' };
+        }
+        if (state.heightBad) return { ok: false, reason: 'being-checked' };
+      }
+      return { ok: true, value: await use({
+        newestVerified: verified,
+        checkCoinsProof: async ({ coins }) => (coins.some(coin => light.waiting.has(bytesToHex(coin.id)))
+          ? { class: 'NO_HEADER', height: verified() }
+          : { class: 'RIGHT', height: verified(), states: coins.map(coin => (light.present.has(bytesToHex(coin.id)) ? 'PRESENT' : 'ABSENT_NEVER_SEEN')) }),
+        // every name is "owned" by the owner asked (`light.nameState`: another state); `light.noHeader`: the header the proof needs is not verified yet
+        checkNamesProof: async ({ items }) => (light.noHeader ? { class: 'NO_HEADER', height: verified() } : { class: 'RIGHT', height: verified(), states: items.map(() => light.nameState ?? 'OWNED') }),
+        refreshList: async () => ({ ok: false })
+      }) };
+    }
+  });
+  return light;
 }

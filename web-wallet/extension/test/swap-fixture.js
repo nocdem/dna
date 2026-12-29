@@ -4,7 +4,7 @@ import { Duplex } from 'readable-stream';
 import { keccak256 } from 'ethers';
 import { Caip25EndowmentPermissionName, setEthAccounts, setPermittedEthChainIds } from '@metamask/chain-agnostic-permission';
 import log from 'loglevel';
-import { createMockNodusModule } from '../../test/nodus-mock-module.js';
+import { createMockNodusModule, lightStandIn } from '../../test/nodus-mock-module.js';
 import { deriveNodusAddress } from '../../src/nodus/derive.js';
 
 // Shared fixture of the swap and Sepolia extension tests (plan 2026-11-08-swap-bot-plan.nodus1.md section 19 line 666).
@@ -39,8 +39,12 @@ export async function setup(t) {
     identify: async args => ({ ...(await base.identify(args)), publicKey: nodusPublicKey }),
     siteSignMessage: async ({ origin, message }) => { signCalls.push({ origin, text: Buffer.from(message).toString('utf8') }); return Uint8Array.from(Buffer.from(nodusSignature, 'hex')); },
     submit: args => { events.push('nodus_submit'); return base.submit(args); } };
+  // The light client's stand-in (test/nodus-mock-module.js lightStandIn): an unsent hold stops reserving its coins only at a block
+  // height the light client VERIFIED (package W2, plan 9.4), which follows `nodusMock.state.tip`. Each read of it is one
+  // 'verifiedHeight' entry of the module's log.
+  const light = lightStandIn(nodusMock.state, { push: entry => nodusMock.log.push(entry[0]) });
   const fixture = {
-    nodusOptions: { factory: async () => nodusModule },
+    nodusOptions: { factory: async () => nodusModule, createList: light.createList },
     runtime: { id: 'swap-test', onConnect: event(), getManifest: () => ({ version: '0.1.132' }), getURL: path => `chrome-extension://swap-test/${path}` },
     storage: { async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, structuredClone(values[key])])); }, async set(items) { Object.assign(values, structuredClone(items)); } },
     alarms: { onAlarm: event(), async clear() {}, async create() {} },

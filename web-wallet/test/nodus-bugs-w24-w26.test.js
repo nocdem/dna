@@ -73,22 +73,30 @@ test('W-24: a record without a valid expiry stays locked whatever the view; so d
 test('W-24: an input absent from the listing never releases — complete, truncated or unflagged alike', async () => {
   const [held] = await quarantineOf([savedRow(1, { symbol: 'tUSDT' })]);   // native-shaped record, expiryHeight 1090
   const [noExpiry] = await quarantineOf([savedRow(2, { symbol: 'tUSDT', expiryHeight: undefined })]);
+  // package W2 (plan 9.4): the height is a VERIFIED one, from the light client (src/nodus/node-book.js withLight); the node's coin
+  // listing, truncated or not, plays no part in it
   const client = list => ({ state: 'ready', fingerprint: FINGERPRINT, balance: async () => ({ total: '5', spendable: '5' }), list: async () => list });
+  const nodeList = height => ({ withLight: async use => ({ ok: true, value: await use({ newestVerified: () => height }) }) });
   const page = truncated => ({ tip: '500', coins: [{ nullifier: hex128(9), amount: '5' }], ...(truncated === undefined ? {} : { truncated }) });
   for (const truncated of [false, true, undefined, 0, 'false', null]) {
-    const v = await coinView({ client: client(page(truncated)), from: FINGERPRINT });
-    assert.equal(quarantineReleasable(held, v), false, `truncated=${String(truncated)}: the tip is below the expiry`);
+    const v = await coinView({ client: client(page(truncated)), from: FINGERPRINT, nodeList: nodeList(500) });
+    assert.equal(quarantineReleasable(held, v), false, `truncated=${String(truncated)}: the verified height is below the expiry`);
     assert.equal(quarantineReleasable(noExpiry, v), false, `truncated=${String(truncated)}: no expiry, input absent`);
   }
 });
 
-test('W-24: coinView returns the strict tip — a failed read (tip 0) or a mismatched identity is an error', async () => {
-  const client = (list, state = 'ready') => ({ state, fingerprint: FINGERPRINT, balance: async () => ({ total: '0', spendable: '0' }), list: async () => list });
-  const ok = await coinView({ client: client({ tip: '500', coins: [{ nullifier: hex128(9), amount: '5' }] }), from: FINGERPRINT });
-  assert.deepEqual(ok, { tip: 500n });
-  await assert.rejects(coinView({ client: client({ tip: '0', coins: [] }), from: FINGERPRINT }), /could not be read/);
-  await assert.rejects(coinView({ client: client({ tip: '500', coins: [] }), from: hex128(1) }), /does not match/);
-  await assert.rejects(coinView({ client: client({ tip: '500', coins: [] }, 'closed'), from: FINGERPRINT }), /not ready/);
+test('W-24 / W-27: coinView returns a VERIFIED height only — none verified, a mismatched identity or a closed client is an error; the node\'s tip is never used', async () => {
+  const client = (list, state = 'ready') => ({ state, fingerprint: FINGERPRINT, balance: async () => ({ total: '0', spendable: '0' }), list: async () => { throw new Error('the node\'s own listing must not be read'); }, tip: list });
+  const nodeList = height => ({ withLight: async use => (height === null ? { ok: false, reason: 'being-checked' } : { ok: true, value: await use({ newestVerified: () => height }) }) });
+  assert.deepEqual(await coinView({ client: client(null), from: FINGERPRINT, nodeList: nodeList(500) }), { tip: 500n });
+  // the node says the tip is far past every expiry: not used
+  const lying = await coinView({ client: client(null), from: FINGERPRINT, nodeList: nodeList(300) });
+  assert.equal(lying.tip, 300n);
+  await assert.rejects(coinView({ client: client(null), from: FINGERPRINT, nodeList: nodeList(null) }), /could not be verified yet/);
+  await assert.rejects(coinView({ client: client(null), from: FINGERPRINT, nodeList: nodeList(0) }), /could not be verified yet/);
+  await assert.rejects(coinView({ client: client(null), from: FINGERPRINT }), /could not be verified/);
+  await assert.rejects(coinView({ client: client(null), from: hex128(1), nodeList: nodeList(500) }), /does not match/);
+  await assert.rejects(coinView({ client: client(null, 'closed'), from: FINGERPRINT, nodeList: nodeList(500) }), /not ready/);
 });
 
 test('W-24: two quarantined records with the same inputs are released one at a time', async () => {

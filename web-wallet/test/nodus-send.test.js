@@ -330,11 +330,11 @@ test('pending send: record is durable before submit, keeps intent_id / expiry / 
   client.lock();
 });
 
-test('resend rule: pending coins stay locked until a scan shows the send expired', async () => {
+test('resend rule: pending coins stay locked until a proof lists them as free (package W2: no status frees a coin)', async () => {
   const pending = { chain: 'nodus', status: 'pending', inputs: [coin(2, '1').nullifier], expiryHeight: '1090', fromHeight: '1001', hash: INTENT_ID };
   const other = { chain: 'ethereum', status: 'pending', inputs: [coin(5, '1').nullifier] };
-  for (const status of ['pending', 'unknown', 'included', 'abandoned', 'confirmed']) assert.deepEqual([...lockedInputs([{ ...pending, status }, other])], pending.inputs, status);
-  assert.deepEqual([...lockedInputs([{ ...pending, status: 'expired' }])], []);
+  for (const status of ['pending', 'unknown', 'included', 'abandoned', 'confirmed', 'expired', 'failed', 'unverified']) assert.deepEqual([...lockedInputs([{ ...pending, status }, other])], pending.inputs, status);
+  assert.deepEqual([...lockedInputs([{ ...pending, status: 'expired', freed: pending.inputs }])], []);
   assert.deepEqual(resendInputs(pending), pending.inputs);
   assert.equal(resendInputs({ ...pending, status: 'expired' }), null);
   assert.throws(() => resendInputs({ ...pending, status: 'confirmed' }), /already in the chain/);
@@ -351,17 +351,21 @@ test('resend rule: pending coins stay locked until a scan shows the send expired
   client.lock();
 });
 
-test('confirmation scan: included / still pending / expired past its expiry block', async () => {
+test('confirmation scan: one node\'s report makes the record "included", never final; no node\'s word expires it (package W2)', async () => {
   const { mock, client } = await readyClient();
   const row = { chain: 'nodus', hash: INTENT_ID, fromHeight: '1001', expiryHeight: '1090', status: 'pending' };
   mock.state.scan = { tip: '1005', found: true, height: '1003' };
   const included = await checkNodusActivity(row, { client });
-  assert.equal(included.status, 'confirmed'); assert.equal(included.block, '1003');
+  assert.equal(included.status, 'included'); assert.equal(included.block, '1003');
+  assert.match(included.note, /Seen in block 1003 \(reported by one node\), being checked/);
   assert.deepEqual(mock.state.lastScan, { intentId: INTENT_ID, fromHeight: '1001', toHeight: '1090' });
   mock.state.scan = { tip: '1090', found: false };
   assert.equal((await checkNodusActivity(row, { client })).status, 'pending');
+  // the node says the tip passed the expiry: without a proof nothing is called expired and nothing is freed
   mock.state.scan = { tip: '1091', found: false };
-  assert.equal((await checkNodusActivity(row, { client })).status, 'expired');
+  const late = await checkNodusActivity(row, { client });
+  assert.equal(late.status, 'pending'); assert.equal(late.freed, undefined);
+  assert.match(late.note, /could not be checked yet\. Its coins stay held until it can\./);
   mock.state.scan = { tip: '1200', found: true, height: '1091' };
   await assert.rejects(checkNodusActivity(row, { client }), /invalid status/);
   client.lock();
@@ -370,31 +374,39 @@ test('confirmation scan: included / still pending / expired past its expiry bloc
 
 // The status line after a submission (src/app.js followSubmission) is
 // submissionStatus() over the record the tracker updates: it stays on the
-// submission text while the scan finds nothing, says "confirmed at block N"
-// only after the scan reported the intent included, and says "expired" once
-// the tip passes the expiry block. The tracker stops checking a final record.
-test('status line after a submission follows the tracker: pending, then confirmed at block N, or expired', async () => {
+// submission text while nothing is proven, says "made: checked" only after a
+// PROOF found a coin the payment created (package W2: the scan's "included" is one
+// node's report and is not final), and says "expired" once a proof shows the
+// payment can no longer be carried out. The tracker stops checking a final record.
+// `proofs` is a stand-in that answers what the proof part would (its own tests are in
+// test/nodus-coin-proofs.test.js); `outcomes` says what each check of it finds.
+test('status line after a submission follows the tracker: pending, then made (by proof), or expired (by proof)', async () => {
   const { mock, client } = await readyClient();
-  const follow = async (scans) => {
-    const row = { chain: 'nodus', hash: INTENT_ID, fromHeight: '1001', expiryHeight: '1090', status: 'pending', note: 'Broadcast submitted; awaiting confirmation.' };
+  const follow = async (scans, outcomes) => {
+    let proofChecks = 0;
+    const proofs = { checkPayment: async () => outcomes[Math.min(proofChecks++, outcomes.length - 1)] };
+    const row = { chain: 'nodus', hash: INTENT_ID, fromHeight: '1001', expiryHeight: '1090', status: 'pending', note: 'Broadcast submitted; awaiting confirmation.', inputs: [coin(2, '1').nullifier] };
     const lines = []; let checks = 0, stop;
     await new Promise((resolve, reject) => {
       const deadline = setTimeout(() => { stop(); reject(new Error('the record never resolved')); }, 1000);
       stop = watchActivity(() => [row], () => {
         lines.push(submissionStatus(row, { what: 'Delegation', idLabel: 'Transaction ID' }));
         if (terminal(row.status)) { stop(); clearTimeout(deadline); resolve(); }
-      }, { interval: 1, check: (record, options) => { mock.state.scan = scans[Math.min(checks++, scans.length - 1)]; return checkNodusActivity(record, { ...options, client }); } });
+      }, { interval: 1, check: (record, options) => { mock.state.scan = scans[Math.min(checks++, scans.length - 1)]; return checkNodusActivity(record, { ...options, client, proofs }); } });
     });
     return { row, lines, checks };
   };
-  const done = await follow([{ tip: '1002', found: false }, { tip: '1003', found: false }, { tip: '1004', found: true, height: '1003' }]);
-  assert.deepEqual(done.lines.slice(0, 2), [null, null], 'no answer of inclusion: the submission text stays');
-  assert.equal(done.lines[2], `Delegation confirmed at block 1003 (reported by one Nodus node). Transaction ID ${INTENT_ID}.`);
+  const waiting = { status: 'pending', note: 'Waiting for inclusion; valid until block 1090.', proven: [0], proofHeight: '1002', resendDue: false, height: 1002, final: null };
+  const made = { status: 'confirmed', note: 'Payment made: checked.', proven: [0], proofHeight: '1005', resendDue: false, height: 1005, final: 'confirmed', free: [] };
+  const done = await follow([{ tip: '1002', found: false }, { tip: '1003', found: false }, { tip: '1004', found: true, height: '1003' }], [waiting, waiting, made]);
+  assert.deepEqual(done.lines.slice(0, 2), [null, null], 'nothing is proven: the submission text stays');
+  assert.equal(done.lines[2], `Delegation made: checked. Transaction ID ${INTENT_ID}.`);
   assert.equal(done.checks, 3, 'a final record is not checked again');
-  const gone = await follow([{ tip: '1050', found: false }, { tip: '1091', found: false }]);
+  const free = { status: 'expired', note: 'Not carried out before block 1090; its coins are free again.', proven: [1050], proofHeight: '1091', resendDue: false, height: 1091, final: 'expired', free: [0] };
+  const gone = await follow([{ tip: '1050', found: false }, { tip: '1091', found: false }], [waiting, free]);
   assert.equal(gone.lines[0], null);
-  assert.match(gone.lines[1], /^Delegation expired\. Not included before block 1090; it can no longer be included/);
-  assert.doesNotMatch(gone.lines.join(' '), /confirmed/);
+  assert.match(gone.lines[1], /^Delegation expired\. Not carried out before block 1090; its coins are free again\./);
+  assert.doesNotMatch(gone.lines.join(' '), /confirmed|made/);
   client.lock();
 });
 
@@ -833,7 +845,9 @@ test('delegate: the chain rules that need the listed state are checked first; th
   let details;
   mock.log.length = 0;
   assert.equal(await t.confirm(async d => { details = d; assert.ok(!mock.log.includes('submit:start')); }), INTENT_ID);
-  assert.deepEqual(details, { hash: INTENT_ID, expiryHeight: '1090', fromHeight: '1001', inputs: [coin(1, '1').nullifier] });
+  // a surface without a light client: no verified height ('0'), no coin the listing gave a leaf for, and the kind of the record
+  // (package W2: src/adapters/nodus.js senderBasis details)
+  assert.deepEqual(details, { hash: INTENT_ID, expiryHeight: '1090', fromHeight: '1001', inputs: [coin(1, '1').nullifier], base: '0', leaves: {}, proofKind: 'delegate' });
   assert.deepEqual([...mock.state.submitted], [7, 7]);
   await assert.rejects(t.confirm(async () => {}), /already closed/);
   // the record keeps its action for this tab, and holds its coins like a send

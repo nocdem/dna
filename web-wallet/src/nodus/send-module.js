@@ -384,6 +384,9 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
   const failure = () => {
     const error = new Error(str('nsw_error') || 'The Nodus send module failed.');
     if (num('nsw_error_busy') === 1) error.busy = true;
+    // the node reports another price of a gas unit than the one the page proved (nsw_gas_refused): the page proves the
+    // settings again once (src/adapters/nodus.js senderBasis)
+    if (num('nsw_error_gas') === 1) error.gasMismatch = true;
     return error;
   };
   const check = rc => { if (rc !== 0) throw failure(); };
@@ -456,6 +459,21 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     check(num('nsw_evm_set_decl', ['number', 'number'], [effects, effectBytes]));
     return code;
   };
+  // The coins the last build of any kind creates and the refund coin of a failed one, as the C side read them back from
+  // the signed bytes (plan 6.4 point 7): for each output its coin id, amount, token, whether it is this wallet's own
+  // change and the output NUMBER the chain writes for it (`index`), and the id of the refund coin that follows from the
+  // intent id (nsw_built_refund_id). A spend lists every output; a staking, HF-6, name or smart-contract envelope lists
+  // its change coin, when it has one.
+  const builtCoinsRead = () => {
+    const outputs = [];
+    for (let i = 0, n = num('nsw_built_n_out'); i < n; i++) {
+      outputs.push({
+        id: str('nsw_built_out_id', ['number'], [i]), amount: str('nsw_built_out_amount', ['number'], [i]), tokenId: str('nsw_built_out_token', ['number'], [i]),
+        self: num('nsw_built_out_self', ['number'], [i]) === 1, index: num('nsw_built_out_index', ['number'], [i])
+      });
+    }
+    return { refundId: str('nsw_built_refund_id'), outputs };
+  };
   // What the last EVM build signed, read back from its bytes by the C side.
   const evmBuilt = op => {
     const at = num('nsw_built_env'), length = num('nsw_built_env_len');
@@ -466,6 +484,7 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     return {
       envelope: M.HEAPU8.slice(at, at + length),
       intentId: str('nsw_built_intent'),
+      ...builtCoinsRead(),
       decoded: {
         op: opName, to: str('nsw_evm_built_to'), valueWei: str('nsw_evm_built_value'), gasLimit: str('nsw_evm_built_gas'),
         nonce: str('nsw_evm_built_nonce'), units: str('nsw_evm_built_units'), amount: str('nsw_evm_built_amount'),
@@ -501,12 +520,29 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       // the full-wire id (preflight wire_id) — what the node's address
       // history lists the transaction by (src/adapters/nodus.js builtWire)
       wireId: str('nsw_built_wire'),
+      // the coins the chain will create for this transaction and the refund coin of a failed one (plan 6.4 point 7)
+      ...builtCoinsRead(),
       decoded: {
         recipient: str('nsw_built_recipient'), amount: str('nsw_built_amount'), fee: str('nsw_built_fee'),
         change: str('nsw_built_change'), expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs,
         tokenId: str('nsw_built_token'), tokenChange: str('nsw_built_token_change')
       }
     };
+  };
+  // The height the expiry of the next build counts from, when the page has a verified one (plan 6.4 point 9): set
+  // before the build and cleared after it, so the module never keeps a height of the page's choosing.
+  // `gasPrice` (decimal text, optional): the price of a gas unit the page proved; the build refuses a node that reports another
+  // (plan section 9, row "Gas price"). Set before the build and cleared after it, as the height is.
+  const withExpiryBase = async (expiryBase, build, gasPrice) => {
+    if (expiryBase === undefined && gasPrice === undefined) return build();
+    if (expiryBase !== undefined) check(num('nsw_set_expiry_base', ['string'], [raw(expiryBase, 'block height')]));
+    try {
+      if (gasPrice !== undefined) check(num('nsw_set_gas_price_expected', ['string'], [raw(gasPrice, 'gas price')]));
+      return await build();
+    } finally {
+      if (expiryBase !== undefined) num('nsw_set_expiry_base', ['string'], ['0']);
+      if (gasPrice !== undefined) num('nsw_set_gas_price_expected', ['string'], ['']);
+    }
   };
   // Messages bridge (NC-4b): only nc_* entry points; the async form only
   // inside the queue (connect()), never from connectSync().
@@ -667,11 +703,19 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     async list() {
       check(await call('nsw_list'));
       const coins = [], tokenCoins = [], tokens = [];
+      // every field of a coin's leaf (plan 6.4 point 8): the transaction id, the output number and the unlock height
+      // come with the id and the amount, so that a proof can be compared with what the node listed
       for (let i = 0, n = num('nsw_list_count'); i < n; i++) {
-        coins.push({ nullifier: str('nsw_list_nul', ['number'], [i]), amount: str('nsw_list_amount', ['number'], [i]) });
+        coins.push({
+          nullifier: str('nsw_list_nul', ['number'], [i]), amount: str('nsw_list_amount', ['number'], [i]),
+          txHash: str('nsw_list_tx', ['number'], [i]), outputIndex: num('nsw_list_out_index', ['number'], [i]), unlockBlock: str('nsw_list_unlock', ['number'], [i])
+        });
       }
       for (let i = 0, n = num('nsw_list_tok_count'); i < n; i++) {
-        tokenCoins.push({ nullifier: str('nsw_list_tok_nul', ['number'], [i]), amount: str('nsw_list_tok_amount', ['number'], [i]), tokenId: str('nsw_list_tok_token', ['number'], [i]) });
+        tokenCoins.push({
+          nullifier: str('nsw_list_tok_nul', ['number'], [i]), amount: str('nsw_list_tok_amount', ['number'], [i]), tokenId: str('nsw_list_tok_token', ['number'], [i]),
+          txHash: str('nsw_list_tok_tx', ['number'], [i]), outputIndex: num('nsw_list_tok_out_index', ['number'], [i]), unlockBlock: str('nsw_list_tok_unlock', ['number'], [i])
+        });
       }
       for (let i = 0, n = num('nsw_pin_count'); i < n; i++) {
         tokens.push({ tokenId: str('nsw_pin_token', ['number'], [i]), listed: num('nsw_list_pin_listed', ['number'], [i]) === 1, truncated: num('nsw_list_pin_truncated', ['number'], [i]) === 1 });
@@ -693,26 +737,33 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // design.md §6 item 1). The id travels to the module's one token entry
     // point, which reads all zeros as NODUS and builds the unchanged native
     // envelope (nsw_token_build_and_sign).
-    async buildAndSign({ to, tokenId, amount, expiryHeight, coins } = {}) {
+    // `expiryBase` (optional, decimal text): the verified block height the expiry counts from instead of the
+    // listing's tip (plan 6.4 point 9); `expiryHeight` must then equal expiryBase + 90 (or the cap of a rule change).
+    // `gasPrice` (optional, decimal text): the price of a gas unit that was proven; a node reporting another is refused.
+    async buildAndSign({ to, tokenId, amount, expiryHeight, coins, expiryBase, gasPrice } = {}) {
       if (typeof to !== 'string' || !HEX128.test(to)) throw new Error('Enter a Nodus address: 128 characters, 0-9 and a-f.');
       if (tokenId !== NATIVE_TOKEN_ID) throw new Error('Invalid token.');
       raw(amount, 'amount'); raw(expiryHeight, 'validity height');
       loadCoins(coins);
-      check(await call('nsw_token_build_and_sign', ['string', 'string', 'string', 'string'], [to, tokenId, amount, expiryHeight]));
-      return spendBuilt();
+      return withExpiryBase(expiryBase, async () => {
+        check(await call('nsw_token_build_and_sign', ['string', 'string', 'string', 'string'], [to, tokenId, amount, expiryHeight]));
+        return spendBuilt();
+      }, gasPrice);
     },
     // A pinned token's send: `tokenId` (128 hex) must be a pinned id, `amount`
     // is in the token's raw units; `coins` are the candidates (native for
     // the fee + the token's) — each takes its kind from the module's last
     // listing, never from here. Resolves as buildAndSign does, with the
     // decoded token id and token change.
-    async tokenBuildAndSign({ to, tokenId, amount, expiryHeight, coins } = {}) {
+    async tokenBuildAndSign({ to, tokenId, amount, expiryHeight, coins, expiryBase, gasPrice } = {}) {
       if (typeof to !== 'string' || !HEX128.test(to)) throw new Error('Enter a Nodus address: 128 characters, 0-9 and a-f.');
       if (typeof tokenId !== 'string' || !HEX128.test(tokenId) || tokenId === NATIVE_TOKEN_ID) throw new Error('Invalid token.');
       raw(amount, 'amount'); raw(expiryHeight, 'validity height');
       loadCoins(coins, 2 * MAX_COINS);       // up to one answer of NODUS coins (the fee) + one of the token's
-      check(await call('nsw_token_build_and_sign', ['string', 'string', 'string', 'string'], [to, tokenId, amount, expiryHeight]));
-      return spendBuilt();
+      return withExpiryBase(expiryBase, async () => {
+        check(await call('nsw_token_build_and_sign', ['string', 'string', 'string', 'string'], [to, tokenId, amount, expiryHeight]));
+        return spendBuilt();
+      }, gasPrice);
     },
     async submit({ envelope } = {}) {
       if (!(envelope instanceof Uint8Array) || envelope.length === 0) throw new Error('Invalid transfer.');
@@ -730,6 +781,58 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       const tip = str('nsw_scan_tip');
       return num('nsw_scan_found') === 1 ? { tip, found: true, height: str('nsw_scan_height') } : { tip, found: false };
     },
+    // ── package W2 (plan 6.4 points 5 and 6, 6.8, 9.1, 9.3) ───────────────
+    // A proof carried, not read: dnac_state_proof over the main session (session 0) or the second one (1), the
+    // answer handed out exactly as received. `keys`: Uint8Array each (64 bytes for a coin id, the name's bytes for a
+    // name; at most 128 of them). -> { raw: Uint8Array, serverError }. The page gives it to the light module, which
+    // holds no key of the wallet, to be read and checked.
+    async stateProof({ session = 0, leg, keys } = {}) {
+      if (![0, 1].includes(session) || !Number.isInteger(leg) || leg < 1 || leg > 15 || !Array.isArray(keys) || keys.length < 1 || keys.length > 128 ||
+          !keys.every(k => k instanceof Uint8Array && k.length >= 1 && k.length <= 128)) throw new Error('Invalid proof request.');
+      const total = keys.reduce((sum, k) => sum + k.length, 0);
+      const at = num('nsw_proof_keys_alloc', ['number'], [total]);
+      if (!at) throw new Error('Out of memory.');
+      const lens = num('nsw_proof_lens');
+      let off = 0;
+      keys.forEach((k, i) => {
+        M.HEAPU8.set(k, at + off); off += k.length;
+        new DataView(M.HEAPU8.buffer).setUint32(lens + 4 * i, k.length, true);
+      });
+      try {
+        const rc = await call('nsw_state_proof', ['number', 'number', 'number'], [session, leg, keys.length]);
+        if (rc !== 0) { const error = failure(); error.serverError = num('nsw_proof_server_err'); throw error; }
+        const p = num('nsw_proof_raw'), n = num('nsw_proof_raw_len');
+        return { raw: M.HEAPU8.slice(p, p + n), serverError: 0 };
+      } finally { num('nsw_proof_release'); }
+    },
+    // The kept signed bytes of `intentId` sent again (plan 6.4 point 5): over the main session or the second one.
+    // Only the intent id crosses; the bytes never come back to the page. { accepted, message? }; a node that did not
+    // answer, or answered busy, throws (busy as isNodusBusy).
+    async resend({ intentId, session = 0 } = {}) {
+      if (typeof intentId !== 'string' || !HEX128.test(intentId) || ![0, 1].includes(session)) throw new Error('Invalid transfer id.');
+      const rc = await call('nsw_resend', ['string', 'number'], [intentId, session]);
+      if (rc === 0) return { accepted: true };
+      if (rc === 1) return { accepted: false, message: str('nsw_error') };
+      throw failure();
+    },
+    // 1 when the module still holds the signed bytes of this payment (they are in memory only: a restart loses them).
+    async keptHas({ intentId } = {}) {
+      if (typeof intentId !== 'string' || !HEX128.test(intentId)) throw new Error('Invalid transfer id.');
+      return num('nsw_kept_has', ['string'], [intentId]) === 1;
+    },
+    // The copy of a payment whose record is final is wiped.
+    async keptDrop({ intentId } = {}) {
+      if (typeof intentId !== 'string' || !HEX128.test(intentId)) throw new Error('Invalid transfer id.');
+      return num('nsw_kept_drop', ['string'], [intentId]) === 0;
+    },
+    // The second session (plan 6.8): one node, the one key given for its address. -> { fingerprint } (the key hash
+    // the module saw). A new open closes the one before.
+    async secondOpen({ host, port, pin } = {}) {
+      if (typeof host !== 'string' || !IPV4.test(host) || !Number.isInteger(port) || port < 1 || port > 65535 || typeof pin !== 'string' || !HEX128.test(pin)) throw new Error('Invalid node address.');
+      check(await call('nsw_second_open', ['string', 'number', 'string'], [host, port, pin]));
+      return { fingerprint: str('nsw_second_fp') };
+    },
+    async secondClose() { check(await call('nsw_second_close')); },
     // The keepalive. It is also what redials after a drop (nodus_client_tick), and
     // that redial may pick any address of this module's list. A learned address
     // is dialled only while the stored lock allows it (plan 6.3, O4): when the
@@ -834,13 +937,14 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       }
       return { prices: [0, 1, 2, 3].map(i => str('nsw_np_price', ['number'], [i])), scheduled };
     },
-    // nameBuild({ name (lower-case), expiryHeight, coins }) -> { envelope,
+    // nameBuild({ name (lower-case), expiryHeight, coins, expiryBase?, gasPrice? }) -> { envelope,
     // intentId, decoded: { name, price, owner, fee, change, expiryHeight,
     // chainId, inputs } }, `decoded` read back from the signed bytes by the
     // C side. NO price is passed in: the module reads it from the node on
     // this call (never a compiled or JS value), after checking that the
     // name is free and this ID holds none. Submitted with submit().
-    async nameBuild({ name, expiryHeight, coins } = {}) {
+    // `expiryBase` and `gasPrice` (optional, decimal text) as for buildAndSign.
+    async nameBuild({ name, expiryHeight, coins, expiryBase, gasPrice } = {}) {
       if (typeof name !== 'string' || num('nsw_name_ok', ['string'], [name]) !== 1) throw new Error('Not a chain name: 3 to 36 letters a-z and digits.');
       raw(expiryHeight, 'validity height');
       if (!Array.isArray(coins) || coins.length > MAX_COINS) throw new Error('Invalid coin list.');
@@ -849,19 +953,22 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
         if (!coin || typeof coin.nullifier !== 'string' || !HEX128.test(coin.nullifier)) throw new Error('Invalid coin list.');
         check(num('nsw_req_add_coin', ['string', 'string'], [coin.nullifier, raw(coin.amount, 'coin amount')]));
       }
-      check(await call('nsw_name_build', ['string', 'string'], [name, expiryHeight]));
-      const at = num('nsw_built_env'), length = num('nsw_built_env_len');
-      const inputs = [];
-      for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
-      return {
-        envelope: M.HEAPU8.slice(at, at + length),
-        intentId: str('nsw_built_intent'),
-        wireId: str('nsw_built_wire'),
-        decoded: {
-          name: str('nsw_built_name'), price: str('nsw_built_price'), owner: str('nsw_built_recipient'), fee: str('nsw_built_fee'),
-          change: str('nsw_built_change'), expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
-        }
-      };
+      return withExpiryBase(expiryBase, async () => {
+        check(await call('nsw_name_build', ['string', 'string'], [name, expiryHeight]));
+        const at = num('nsw_built_env'), length = num('nsw_built_env_len');
+        const inputs = [];
+        for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
+        return {
+          envelope: M.HEAPU8.slice(at, at + length),
+          intentId: str('nsw_built_intent'),
+          wireId: str('nsw_built_wire'),
+          ...builtCoinsRead(),
+          decoded: {
+            name: str('nsw_built_name'), price: str('nsw_built_price'), owner: str('nsw_built_recipient'), fee: str('nsw_built_fee'),
+            change: str('nsw_built_change'), expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
+          }
+        };
+      }, gasPrice);
     },
     // GENESIS CLAIM. claimStatus() -> { found: false } or { found: true,
     // amount (raw), tip, startHeight, endHeight, window: 'open' | 'not-open'
@@ -962,7 +1069,8 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // validator_id a generation-4 DELEGATE / UNDELEGATE call names — the
     // witness the chain credits (nodus-send-wasm.c nsw_stake_core, BUGS
     // W-19); '' below generation 4 and for stake. Submitted with submit().
-    async stakeBuild({ op, validator = '', amount, commissionBps = '0', expiryHeight, coins } = {}) {
+    // `expiryBase` and `gasPrice` (optional, decimal text) as for buildAndSign.
+    async stakeBuild({ op, validator = '', amount, commissionBps = '0', expiryHeight, coins, expiryBase, gasPrice } = {}) {
       const code = typeof op === 'string' && Object.hasOwn(STAKE_OPS, op) ? STAKE_OPS[op] : 0;
       if (!code) throw new Error('Unknown staking action.');
       if (op === 'stake' ? validator !== '' : typeof validator !== 'string' || !HEX128.test(validator)) throw new Error('Invalid witness.');
@@ -973,22 +1081,25 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
         if (!coin || typeof coin.nullifier !== 'string' || !HEX128.test(coin.nullifier)) throw new Error('Invalid coin list.');
         check(num('nsw_req_add_coin', ['string', 'string'], [coin.nullifier, raw(coin.amount, 'coin amount')]));
       }
-      check(await call('nsw_stake_build', ['number', 'string', 'string', 'string', 'string'], [code, validator, amount, commissionBps, expiryHeight]));
-      const at = num('nsw_built_env'), length = num('nsw_built_env_len');
-      const inputs = [];
-      for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
-      const opName = Object.keys(STAKE_OPS).find(name => STAKE_OPS[name] === num('nsw_built_op'));
-      return {
-        envelope: M.HEAPU8.slice(at, at + length),
-        intentId: str('nsw_built_intent'),
-        wireId: str('nsw_built_wire'),
-        decoded: {
-          op: opName, validator: str('nsw_built_recipient'),
-          validatorId: num('nsw_built_gen4') === 1 ? str('nsw_built_validator_id') : '', amount: str('nsw_built_amount'),
-          commissionBps: op === 'stake' ? str('nsw_built_commission') : '0', fee: str('nsw_built_fee'),
-          change: str('nsw_built_change'), expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
-        }
-      };
+      return withExpiryBase(expiryBase, async () => {
+        check(await call('nsw_stake_build', ['number', 'string', 'string', 'string', 'string'], [code, validator, amount, commissionBps, expiryHeight]));
+        const at = num('nsw_built_env'), length = num('nsw_built_env_len');
+        const inputs = [];
+        for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
+        const opName = Object.keys(STAKE_OPS).find(name => STAKE_OPS[name] === num('nsw_built_op'));
+        return {
+          envelope: M.HEAPU8.slice(at, at + length),
+          intentId: str('nsw_built_intent'),
+          wireId: str('nsw_built_wire'),
+          ...builtCoinsRead(),
+          decoded: {
+            op: opName, validator: str('nsw_built_recipient'),
+            validatorId: num('nsw_built_gen4') === 1 ? str('nsw_built_validator_id') : '', amount: str('nsw_built_amount'),
+            commissionBps: op === 'stake' ? str('nsw_built_commission') : '0', fee: str('nsw_built_fee'),
+            change: str('nsw_built_change'), expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
+          }
+        };
+      }, gasPrice);
     },
     // HF-6 — become a witness, become a storage node, change a witness's
     // node key, leave storage (nodus-send-wasm.c "HF-6: NODE CONSENT";
@@ -1086,8 +1197,9 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // names its owner: STAKE / STORAGE_REGISTER first, STORAGE_EXIT /
     // UNSTAKE after their 64-byte target (128-byte calls, Kurultay #18
     // "C2"); the module checks it is this wallet's fingerprint (`owner`).
-    // Submitted with submit().
-    async hf6Build({ op, consent = '', validatorId = '', nodeFp = '', amount = '0', commissionBps = '0', expiryHeight, coins } = {}) {
+    // Submitted with submit(). `expiryBase` and `gasPrice` (optional, decimal text) as for
+    // buildAndSign; the consent is still checked against the listing's tip.
+    async hf6Build({ op, consent = '', validatorId = '', nodeFp = '', amount = '0', commissionBps = '0', expiryHeight, coins, expiryBase, gasPrice } = {}) {
       const code = typeof op === 'string' && Object.hasOwn(HF6_OPS, op) ? HF6_OPS[op] : 0;
       if (!code) throw new Error('Unknown witness or storage action.');
       const byWitness = op === 'unstake', noConsent = op === 'storageExit' || op === 'unstake';
@@ -1097,23 +1209,26 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       const text = noConsent ? '' : consentText(consent);
       raw(amount, 'amount'); raw(commissionBps, 'commission'); raw(expiryHeight, 'validity height');
       loadCoins(coins);
-      check(await call('nsw_hf6_build', ['number', 'string', 'string', 'string', 'string', 'string'],
-        [code, text, byWitness ? validatorId : nodeFp, amount, commissionBps, expiryHeight]));
-      if (num('nsw_built_gen4') !== 1 || num('nsw_built_op') !== code) throw new Error('The built transaction does not match the request.');
-      const at = num('nsw_built_env'), length = num('nsw_built_env_len');
-      const inputs = [];
-      for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
-      return {
-        envelope: M.HEAPU8.slice(at, at + length),
-        intentId: str('nsw_built_intent'),
-        wireId: str('nsw_built_wire'),
-        decoded: {
-          op, owner: str('nsw_built_recipient'), nodeFp: str('nsw_built_node_fp'), validatorId: str('nsw_built_validator_id'),
-          bond: str('nsw_built_amount'), commissionBps: op === 'stake' ? str('nsw_built_commission') : '0',
-          consentExpiry: str('nsw_built_consent_expiry'), fee: str('nsw_built_fee'), change: str('nsw_built_change'),
-          expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
-        }
-      };
+      return withExpiryBase(expiryBase, async () => {
+        check(await call('nsw_hf6_build', ['number', 'string', 'string', 'string', 'string', 'string'],
+          [code, text, byWitness ? validatorId : nodeFp, amount, commissionBps, expiryHeight]));
+        if (num('nsw_built_gen4') !== 1 || num('nsw_built_op') !== code) throw new Error('The built transaction does not match the request.');
+        const at = num('nsw_built_env'), length = num('nsw_built_env_len');
+        const inputs = [];
+        for (let i = 0, n = num('nsw_built_n_in'); i < n; i++) inputs.push(str('nsw_built_in', ['number'], [i]));
+        return {
+          envelope: M.HEAPU8.slice(at, at + length),
+          intentId: str('nsw_built_intent'),
+          wireId: str('nsw_built_wire'),
+          ...builtCoinsRead(),
+          decoded: {
+            op, owner: str('nsw_built_recipient'), nodeFp: str('nsw_built_node_fp'), validatorId: str('nsw_built_validator_id'),
+            bond: str('nsw_built_amount'), commissionBps: op === 'stake' ? str('nsw_built_commission') : '0',
+            consentExpiry: str('nsw_built_consent_expiry'), fee: str('nsw_built_fee'), change: str('nsw_built_change'),
+            expiryHeight: str('nsw_built_expiry'), chainId: str('nsw_built_chain'), inputs
+          }
+        };
+      }, gasPrice);
     },
     // SHARED VAULTS — general multisig (nodus-send-wasm.c "VAULTS"; decision
     // 2026-09-29-general-multisig.md). Every operation names its vault by
@@ -1251,17 +1366,20 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // estimateUnits / estimateGas: the node's evm_estimate `ue` / `ge` for a
     // call / create built with units '0' — the module adds the read units
     // they imply to its own shape's minimum (client/nodus_v2_evm.h "UNITS").
-    async evmBuild({ op, to = '', valueWei = '0'.repeat(64), gasLimit = '0', nonce = '0', data = new Uint8Array(0), accessList = [], amount = '0', dest = '', ticketId = '', units = '0', estimateUnits = '0', estimateGas = '0', effects = 0, effectBytes = 0, expiryHeight, coins } = {}) {
+    // `expiryBase` and `gasPrice` (optional, decimal text) as for buildAndSign.
+    async evmBuild({ op, to = '', valueWei = '0'.repeat(64), gasLimit = '0', nonce = '0', data = new Uint8Array(0), accessList = [], amount = '0', dest = '', ticketId = '', units = '0', estimateUnits = '0', estimateGas = '0', effects = 0, effectBytes = 0, expiryHeight, coins, expiryBase, gasPrice } = {}) {
       evmReady();
       evmRequest({ op, to, valueWei, gasLimit, nonce, data, accessList, amount, dest, ticketId, units, estimateUnits, estimateGas, effects, effectBytes, expiryHeight, coins });
-      let rc;
-      if (op === 'call') rc = await call('nsw_evm_call', ['string', 'string', 'string', 'string', 'string', 'string'], [to, valueWei, gasLimit, nonce, units, expiryHeight]);
-      else if (op === 'create') rc = await call('nsw_evm_create', ['string', 'string', 'string', 'string', 'string'], [valueWei, gasLimit, nonce, units, expiryHeight]);
-      else if (op === 'deposit') rc = await call('nsw_evm_deposit', ['string', 'string', 'string', 'string'], [amount, nonce, units, expiryHeight]);
-      else if (op === 'withdraw') rc = await call('nsw_evm_withdraw', ['string', 'string', 'string', 'string', 'string'], [amount, nonce, dest, units, expiryHeight]);
-      else rc = await call('nsw_evm_redeem', ['string', 'string', 'string', 'string', 'string'], [ticketId, amount, dest, units, expiryHeight]);
-      check(rc);
-      return evmBuilt(op);
+      return withExpiryBase(expiryBase, async () => {
+        let rc;
+        if (op === 'call') rc = await call('nsw_evm_call', ['string', 'string', 'string', 'string', 'string', 'string'], [to, valueWei, gasLimit, nonce, units, expiryHeight]);
+        else if (op === 'create') rc = await call('nsw_evm_create', ['string', 'string', 'string', 'string', 'string'], [valueWei, gasLimit, nonce, units, expiryHeight]);
+        else if (op === 'deposit') rc = await call('nsw_evm_deposit', ['string', 'string', 'string', 'string'], [amount, nonce, units, expiryHeight]);
+        else if (op === 'withdraw') rc = await call('nsw_evm_withdraw', ['string', 'string', 'string', 'string', 'string'], [amount, nonce, dest, units, expiryHeight]);
+        else rc = await call('nsw_evm_redeem', ['string', 'string', 'string', 'string', 'string'], [ticketId, amount, dest, units, expiryHeight]);
+        check(rc);
+        return evmBuilt(op);
+      }, gasPrice);
     },
     // evmBuildOffline({ seed, generation, chainId, tip, gasPrice, ...the
     // evmBuild fields }) -> the evmBuild result. The OFFLINE build (0.1.64,

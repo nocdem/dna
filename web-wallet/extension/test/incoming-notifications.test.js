@@ -12,7 +12,9 @@ import { createIncomingNotifications, INCOMING_NOTIFICATIONS_ALARM, INCOMING_CHE
 async function fixture(t, { networks } = {}) {
   const ixiosArgs = [];
   const lockCoordinator = createLockCoordinator(), shown = [], scheduled = new Map(), listeners = new Set(), calls = [];
-  const pages = Object.fromEntries(['nodus', 'ethereum', 'solana', 'tron', 'cellframe'].map(chain => [chain, { rows: [] }]));
+  // NODUS is not a history page: the notice comes from the coins the wallet newly proved (src/background/nodus.js getIncomingCoins:
+  // [{ id, amount: '3.0 NODUS' }]), so its "page" is that list.
+  const pages = { nodus: [], ...Object.fromEntries(['ethereum', 'solana', 'tron', 'cellframe'].map(chain => [chain, { rows: [] }])) };
   const balances = { bsc: [{ symbol: 'BNB', balance: '10.0' }, { symbol: 'USDT', balance: '25.0' }], ixios: [{ symbol: 'IXIOS', balance: '1.0' }] };
   const selected = {}, gates = {}, failures = new Set();
   let clock = 1700000000000, refuse = false;
@@ -29,7 +31,7 @@ async function fixture(t, { networks } = {}) {
     notifications: { async create(id, value) { if (refuse) throw new Error('Notification fixture unavailable.'); shown.push({ id, ...value }); return id; } },
     runtime: { getURL: path => `chrome-extension://incoming-test/${path}` },
     networks: networks ?? { get: chain => chainNetwork(chain, selected[chain]) },
-    nodus: { getHistory: () => read('nodus'), getChainHistory: (chain, options) => read(chain, options), getIxiosBalance: networkId => { ixiosArgs.push(networkId); return read('ixios'); } },
+    nodus: { getIncomingCoins: () => read('nodus'), getChainHistory: (chain, options) => read(chain, options), getIxiosBalance: networkId => { ixiosArgs.push(networkId); return read('ixios'); } },
     evm: { getState: () => ({ endpoints: { bsc: 'https://bsc.example' } }), getBalances: chain => read(chain) },
     solana: { getHistory: options => read('solana', options) }, tron: { getHistory: options => read('tron', options) } };
   let notifier = await createIncomingNotifications(options);
@@ -51,11 +53,12 @@ const receipt = (chain, time, extra = {}) => ({ chain, hash: (chain === 'ethereu
 // exactly one native notification, including its checked amount and network.
 test('existing history is silent and a new incoming transfer notifies once on every history chain', async t => {
   const f = await fixture(t);
-  for (const chain of Object.keys(f.pages)) f.pages[chain].rows = [receipt(chain, f.time() - 1000,
-    chain === 'nodus' ? { key: '1:0:0', amount: '2.5 NODUS', status: undefined } : {})];
+  const history = Object.keys(f.pages).filter(chain => chain !== 'nodus');
+  for (const chain of history) f.pages[chain].rows = [receipt(chain, f.time() - 1000)];
   await f.open(); assert.deepEqual(f.shown, []);
-  for (const chain of Object.keys(f.pages)) f.pages[chain].rows.unshift(receipt(chain, f.time() + 1000,
-    chain === 'nodus' ? { key: '2:0:0', amount: '3.0 NODUS', status: undefined } : {}));
+  for (const chain of history) f.pages[chain].rows.unshift(receipt(chain, f.time() + 1000));
+  // BEFORE package W2 a NODUS line of the node's account history made the notice; now a coin the wallet newly proved does
+  f.pages.nodus = [{ id: '31'.repeat(64), amount: '3.0 NODUS' }];
   await f.tick(); await f.tick();
   assert.equal(f.shown.length, 5);
   assert.equal(new Set(f.shown.map(row => row.id)).size, 5);
@@ -219,7 +222,7 @@ test('background unlock starts incoming checks and manual/inactivity lock stops 
   t.after(() => background.destroy());
   let rows = [receipt('ethereum', clock - 1000)];
   for (const [handler, method, value] of [
-    [background.nodus, 'getHistory', () => ({ rows: [] })],
+    [background.nodus, 'getIncomingCoins', () => []],
     [background.nodus, 'getChainHistory', chain => ({ rows: chain === 'ethereum' ? rows : [] })],
     [background.nodus, 'getIxiosBalance', () => [{ symbol: 'IXIOS', balance: '0.0' }]],
     [background.evm, 'getBalances', () => [{ symbol: 'BNB', balance: '0.0' }]],
@@ -252,4 +255,17 @@ test('background unlock starts incoming checks and manual/inactivity lock stops 
     await background.unlock(password, unlockOptions); await background.incomingNotifications.check();
     await alarms.onAlarm.emit({ name: INCOMING_NOTIFICATIONS_ALARM }); assert.equal(shown.length, 1);
   }
+});
+
+// A NODUS notice comes from a coin the wallet newly proved (package W2, plan section 9 row "Notices of the extension"): one
+// notice for each coin however often the background returns it, and a line of the node's account history makes none. The
+// background's own decision which coins are new is in nodus-background.test.js.
+test('a NODUS coin is told once however often it is returned', async t => {
+  const f = await fixture(t); await f.open();
+  f.pages.nodus = [{ id: '41'.repeat(64), amount: '1.5 NODUS' }];
+  await f.tick(); await f.tick(); await f.tick();
+  assert.deepEqual(f.shown.map(row => row.message), ['1.5 NODUS\nNodus (Testnet)']);
+  f.pages.nodus = [...f.pages.nodus, { id: '42'.repeat(64), amount: '2.0 NODUS' }];
+  await f.tick();
+  assert.deepEqual(f.shown.map(row => row.message), ['1.5 NODUS\nNodus (Testnet)', '2.0 NODUS\nNodus (Testnet)']);
 });

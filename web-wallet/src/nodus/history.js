@@ -164,7 +164,9 @@ export function nodusHistoryRow(entry, { names = new Map(), tokens = [] } = {}) 
   return {
     key: `${entry.h}:${entry.i}:${entry.q}`, kind: entry.kind, title, sign, amount, detail: parts.join(' · '),
     height: entry.h.toString(), time: entry.ts > 0n && ms <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(ms) : null,
-    wire: entry.wire, dir
+    // `units` and `token`: what the line moved in raw units and the token's id (all zeros = NODUS), so that a received line
+    // can be matched with a coin the wallet proved (src/nodus/coin-proofs.js markProvenIncoming)
+    wire: entry.wire, dir, units: units.toString(), token: native ? NATIVE : entry.token
   };
 }
 
@@ -188,8 +190,10 @@ export function nodusHistoryStatus({ page = null, error = '', reading = false, r
 //   (a) the full-wire id: a record built in this tab keeps the signed
 //       envelope's wire id (`wire`, src/adapters/nodus.js builtWire, never
 //       saved) and the node's row carries the same id ("wire" = the
-//       preflight wire_id). Any status: a send still 'pending' here that the
-//       node already lists is shown once.
+//       preflight wire_id). Only a record that is final as made ('confirmed',
+//       by a proof): a send that is still pending or included here stays shown
+//       even when the node lists it, because the node's line never ends a
+//       record (plan section 9.1).
 //   (b) the block height: a record the tracker CONFIRMED carries the block
 //       its scan found it in (`block`, src/adapters/nodus.js
 //       checkNodusActivity); every applied transaction of this wallet
@@ -207,7 +211,10 @@ export function localRowsToShow(rows, page, { limit = NODUS_HISTORY_LIMIT } = {}
   const heights = new Set(page.entries.map(e => e.h));
   const full = page.entries.length >= limit, oldest = page.entries.length ? page.entries[page.entries.length - 1].h : null;
   return rows.filter(row => {
-    if (typeof row.wire === 'string' && HEX128.test(row.wire) && wires.has(row.wire)) return false;
+    // Only a payment whose own record is final as MADE leaves "Sent from here" for the node's row: a line of the
+    // node's page never ends a record (plan section 9 "Account history", 9.1) — a payment that is pending, included,
+    // failed, expired or unverified stays shown, whatever the page lists.
+    if (row.status === 'confirmed' && typeof row.wire === 'string' && HEX128.test(row.wire) && wires.has(row.wire)) return false;
     if (row.status === 'confirmed' && typeof row.block === 'string' && U64.test(row.block)) {
       const block = BigInt(row.block);
       if (heights.has(block) && (!full || block > oldest)) return false;

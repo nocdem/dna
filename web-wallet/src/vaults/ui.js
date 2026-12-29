@@ -32,7 +32,8 @@ import {
   requestState, blocksLeft, listedFor
 } from './core.js';
 import { amountUnits, formatUnits } from '../core.js';
-import { chainName, parseNameOf } from '../nodus/names.js';
+import { chainName } from '../nodus/names.js';
+import { provenNameOf } from '../nodus/proven-names.js';
 import { NODUS_ASSET } from '../nodus/network.js';
 import { nodusHistoryRow, NODUS_HISTORY_LIMIT } from '../nodus/history.js';
 // The session log (src/session-log.js, memory only, scrubbed).
@@ -300,15 +301,18 @@ async function loadVaults(gen) {
   for (const record of vaults.values()) await nameMembers(record, gen);
 }
 
+// The members' names are asked together, so their proofs make one round (src/nodus/proven-names.js). A name that is not proven
+// (and not an entry node's word) is shown as no name, as a failed read is.
 async function nameMembers(record, gen) {
-  for (const fp of record.members) {
-    if (names.has(fp) || gen !== generation || !client?.nameable) continue;
+  await Promise.all(record.members.map(async fp => {
+    if (names.has(fp) || gen !== generation || !client?.nameable) return;
     try {
-      const r = parseNameOf(await client.nameOf({ owner: fp }));
+      const r = await provenNameOf(client, fp);
       if (gen !== generation) return;
-      names.set(fp, r.found ? r.name : '');
+      // a name only an entry node reports is shown marked (plan section 1, rule 1)
+      names.set(fp, r.kind === 'proven' ? r.name : r.kind === 'reported' ? `${r.name} (reported by one node)` : '');
     } catch { names.set(fp, ''); }
-  }
+  }));
   if (gen === generation) render();
 }
 

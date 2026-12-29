@@ -11,6 +11,7 @@ import {validCkbPending} from './pq/ckb-pending.js';
 import {asentumTransferBody} from './pq/asentum-sign.js';
 import {validateAsentumSignedPayload} from './pq/asentum-recovery.js';
 import {observeAsentumSubmission} from './pq/asentum-transfer.js';
+import { validCreated } from './nodus/coin-proofs.js';
 import { CHAINS } from './config.js';
 import { rpc, request, endpointUrl, formatUnits } from './core.js';
 import { observeSplendorSubmission } from './pq/splendor-transfer.js';
@@ -19,11 +20,33 @@ import { validateSplendorSignedPayload } from './pq/splendor-recovery.js';
 import { validateSoquSignedPayload } from './pq/soqu-signed-payload.js';
 import { reconcileSoquSubmission } from './pq/soqu-transfer.js';
 import { observeAlgorandSubmission } from './pq/algorand-transfer.js';
-export const terminal = status => ['confirmed', 'failed', 'expired', 'replaced', 'abandoned'].includes(status);
+// 'unverified' (NODUS only, plan 9.1 steps 5 and 8): the payment can no longer be carried out or its coins were spent,
+// and the outcome could not be proven. It ends the tracking and frees no coin that a proof did not free.
+export const terminal = status => ['confirmed', 'failed', 'expired', 'replaced', 'abandoned', 'unverified'].includes(status);
 // NODUS (src/nodus/network.js NODUS_ASSET.chain): the record's `hash` is the
 // envelope's 64-byte intent_id (128 hex) — stable across the hedged signature,
 // unlike wire_id (design §2 D7).
 const NODUS_CHAIN = 'nodus', HEX128 = /^[0-9a-f]{128}$/, HEIGHT = /^[1-9]\d{0,19}$/;
+// The kinds of NODUS transaction whose end a proof words; a record that names none is a payment. The builder that makes the
+// record names its kind in the details it hands over (src/adapters/nodus.js: `proofKind`). A proof ends a transaction in two
+// ways whose words depend on the kind: it was made ("Payment made: checked." for a payment, src/nodus/coin-proofs.js
+// PROOF_TEXTS.made) or it failed and paid its fee (PROOF_TEXTS.failed). Every other ending says no noun.
+// A contract call that the network applied is "applied", not "made": a call that the contract rejects is still applied and
+// its fee paid (src/evm/contract.js, design 2026-10-04 §4); whether the contract accepted it is in its receipt.
+export const PROOF_KIND_WORDS = Object.freeze({
+  delegate: { made: 'Delegation made: checked.', failed: 'This delegation failed. The fee was taken, the rest came back.' },
+  undelegate: { made: 'Undelegation made: checked.', failed: 'This undelegation failed. The fee was taken, the rest came back.' },
+  stake: { made: 'Witness bond made: checked.', failed: 'This witness bond failed. The fee was taken, the rest came back.' },
+  name: { made: 'Name registration made: checked.', failed: 'This name registration failed. The fee was taken, the rest came back.' },
+  role: { made: 'Witness or storage action made: checked.', failed: 'This witness or storage action failed. The fee was taken, the rest came back.' },
+  evm: { made: 'Contract transaction applied: checked. Whether the contract accepted it is in its receipt.', failed: 'This contract transaction failed. The fee was taken, the rest came back.' }
+});
+export const PROOF_KINDS = Object.freeze(Object.keys(PROOF_KIND_WORDS));
+// The note of a record whose proof ended it as `status` ('confirmed' | 'failed'): the words of its kind, else `note` as it is.
+export function proofKindNote(kind, status, note) {
+  const words = Object.hasOwn(PROOF_KIND_WORDS, kind) ? PROOF_KIND_WORDS[kind] : null;
+  return words && status === 'confirmed' ? words.made : words && status === 'failed' ? words.failed : note;
+}
 export function validHash(chain, hash) {
   return typeof hash === 'string' && ((chain === 'splendor' || chain === 'xion' || chain === 'qtc' || chain === 'tidecoin') ? /^[0-9a-f]{64}$/.test(hash) : chain === 'algorand' ? /^[A-Z2-7]{52}$/.test(hash) : chain === NODUS_CHAIN ? HEX128.test(hash) : chain === 'solana' ? /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(hash) : (chain === 'tron' || chain === 'soqucoin') ? /^[0-9a-f]{64}$/i.test(hash) : /^0x[0-9a-f]{64}$/i.test(hash));
 }
@@ -119,6 +142,22 @@ export function recordActivity(transfer, details) {
   if (transfer.chain === NODUS_CHAIN) {
     if (!validNodusPending(details)) throw new Error('Invalid pending transfer record.');
     Object.assign(record, { expiryHeight: details.expiryHeight, fromHeight: details.fromHeight, inputs: [...details.inputs] });
+    // What a proof ends the payment by (plan 9.1, src/nodus/coin-proofs.js): the coins the chain creates for it and its
+    // refund coin, and the verified height its expiry counts from ('0' = the connected node's own). Saved with the
+    // record. `leaves`, the leaf each input had in the listing, is for this tab only (never saved).
+    // `created` lists a change coin only for a staking, HF-6, name or smart-contract record: that list may be empty while the
+    // refund coin is still known (a failed one, charged its fee, ends by it: plan 9.1 step 4). `index` is the output number the
+    // chain writes for the coin.
+    if (validCreated(details.created)) {
+      record.created = details.created.map(c => ({ id: c.id, amount: c.amount, self: c.self, ...(c.index !== undefined ? { index: c.index } : {}), ...(c.token ? { token: c.token } : {}) }));
+      if (typeof details.refund === 'string' && HEX128.test(details.refund)) record.refund = details.refund;
+    }
+    if (typeof details.base === 'string' && /^(0|[1-9]\d{0,19})$/.test(details.base)) record.base = details.base;
+    // the height each input was proven present at, from the coin book when the record is made (plan 9.3): known from the first check on
+    if (Array.isArray(details.proven) && details.proven.length === details.inputs.length && details.proven.every(h => Number.isSafeInteger(h) && h >= 0) && details.proven.some(h => h > 0)) record.proven = [...details.proven];
+    // which kind of transaction it is, for the words of its end ("Delegation made: checked."); kept with the saved record
+    if (PROOF_KINDS.includes(details.proofKind)) record.proofKind = details.proofKind;
+    if (details.leaves && typeof details.leaves === 'object') record.leaves = details.leaves;
     // A pinned token's send (design docs/plans/2026-10-22-connect-native-
     // tokens-design.md §6 item 7): the token id, kept with the saved row. A
     // NODUS send — the all-zero id, or none — carries no tokenId: the saved
@@ -278,12 +317,14 @@ export async function checkActivity(row, { signal, call = rpc, post = request, f
 // "confirmed" comes only from a check that reported the transaction
 // included (checkActivity / checkNodusActivity); this never infers it.
 // The final statuses other than 'confirmed' (terminal() above), as said in the line.
-const FINAL_NOT_CONFIRMED_TEXT = { failed: 'failed', expired: 'expired', replaced: 'was replaced', abandoned: 'was marked abandoned' };
+const FINAL_NOT_CONFIRMED_TEXT = { failed: 'failed', expired: 'expired', replaced: 'was replaced', abandoned: 'was marked abandoned', unverified: 'could not be checked' };
 export function submissionStatus(record, { what, idLabel = null }) {
   const id = idLabel ? ` ${idLabel} ${record.hash}.` : '', note = record.note ? ` ${record.note}` : '';
   if (record.status === 'confirmed') {
     // NODUS: the block the scan found it in (src/adapters/nodus.js); the
     // answer comes from one node, and the line says so.
+    // a NODUS payment ended by a proof (`pf`) says so; the block is what one node reported
+    if (record.pf === true) return `${what} made: checked.${id}`;
     if (record.block) return `${what} confirmed at block ${record.block}${record.chain === NODUS_CHAIN ? ' (reported by one Nodus node)' : ''}.${id}`;
     return `${what} confirmed.${note}${id}`;
   }

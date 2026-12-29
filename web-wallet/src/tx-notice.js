@@ -17,7 +17,7 @@ import { terminal } from './activity.js';
 // the ones the user must read.
 export const CONFIRMED_VISIBLE_MS = 10_000;
 
-const FINAL_NOT_CONFIRMED = { failed: 'failed', expired: 'expired', replaced: 'was replaced', abandoned: 'was marked abandoned' };
+const FINAL_NOT_CONFIRMED = { failed: 'failed', expired: 'expired', replaced: 'was replaced', abandoned: 'was marked abandoned', unverified: 'could not be checked' };
 
 // The notice for `row` (an Activity row or its public form: hash, status,
 // note) as { state, text, final }. `state` is 'pending', 'included',

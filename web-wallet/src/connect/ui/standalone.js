@@ -28,6 +28,7 @@ import { nodusSendModuleFactory } from '../../nodus/send-module.js';
 import { createNodusClient, NODUS_CONNECT_BOUND_MS } from '../../nodus/client.js';
 import { sessionLog, stepLog } from '../../session-log.js';
 import { createNodeList, networkNotice } from '../../nodus/node-book.js';
+import { createCoinBook, createPaymentProofs } from '../../nodus/coin-proofs.js';
 import { createNetworkNotice, NODE_TEXTS } from '../../nodus/update-notice.js';
 import { deriveNodusAddress, nodusSigningSeed } from '../../nodus/derive.js';
 import { mountMessages, openMessages, resetMessages, walletExtension } from './messages.js';
@@ -170,6 +171,13 @@ async function open(getPhrase, { persistent, isFresh }) {
           lock(why);
         }
       }
+    });
+    // The verifier the wallet gives its client (src/app.js connectNodus), for NAMES only: the names Messages shows are proven
+    // against the light client's blocks (src/nodus/proven-names.js). Payment cards and records are not part of it.
+    built.setVerifier({
+      proofs: createPaymentProofs({ client: built, get nodeList() { return list; }, book: createCoinBook(), log: line => sessionLog.log('net', line) }),
+      entryNode: () => list.isEntry(built.serverFingerprint()),
+      isEntry: fp => list.isEntry(fp)
     });
     seed = nodusSigningSeed(phrase);
     // LOCAL FIRST: the identity only (no session); Messages opens from what
