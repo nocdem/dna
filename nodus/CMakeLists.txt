@@ -4320,6 +4320,14 @@ if(NODUS_EVM_ENABLED)
     target_compile_options(bench_storage_limits PRIVATE -Wall -Wextra)
 endif()
 
+# M0 of the wallet node-list plan (docs/plans/2026-12-29-wallet-node-list-
+# plan.md 12): writes a file of signed light blocks for the trial module
+# web-wallet/crypto/nodus-light-wasm.c and runs the native light client on it
+# (the step count the module is compared with). A program, not a ctest entry.
+add_executable(gen_light_chain tests/gen_light_chain.c)
+target_link_libraries(gen_light_chain nodus dsa nodus crypto)
+target_compile_options(gen_light_chain PRIVATE -Wall -Wextra -Werror)
+
 # Storage reward v1, package B2b-2 — the archive segment FILE and the
 # channel 0x73 FETCH (src/witness/nodus_witness_storage_segment.c,
 # _fetch.c, _holder.c): export from a fixture block store holding a real

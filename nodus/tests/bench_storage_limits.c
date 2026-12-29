@@ -7,11 +7,59 @@
  * limits", "What a proof costs"), §10 row T5. The values the program runs with
  * are the ones of nodus_witness_handlers.h (-D overridable).
  *
- * ── TWO MODES ───────────────────────────────────────────────────────────
+ * ── THREE MODES ─────────────────────────────────────────────────────────
+ *  lightblock  M6 of docs/plans/2026-12-29-wallet-node-list-plan.md (6.6, 7.3):
+ *         the time to BUILD one dnac_light_block answer on a node that has a
+ *         block store, at 7, 32 and 128 validators. A private store (two
+ *         SQLite tables, the ones the node's cometbft stores use) is filled
+ *         through the production writers - nodus_cmt_ss_backfill_put and
+ *         nodus_cmt_bs_save_seen_commit - with blocks whose commits carry a
+ *         REAL ML-DSA-87 signature of every validator, and asked through
+ *         nodus_witness_light_block_build (the function the handler runs once
+ *         its admission lets a request in), with the client's own request
+ *         encoder: the answer is the handler's, not a copy of it. Three
+ *         questions per store, --repeat times each (min / median / max in
+ *         ms, and the size of the answer's frame in bytes):
+ *           newest_seen_commit        the newest height; the answer carries
+ *                                     the SEEN commit of the tip
+ *           newest_canonical_commit   the same height once the next block is
+ *                                     there; the answer carries the
+ *                                     canonical commit
+ *           lowest_held_height        the lowest height the store holds
+ *         The validator set a request loads is read from the row of its
+ *         height and, when that row holds no set, REPLAYED from the height
+ *         the set last changed (nodus_cmt_ss_load_validators: the proposer
+ *         priority is incremented once per block, at most 99 998 times: the
+ *         October measurement of nodus_witness_handlers.h:149-157 was this
+ *         replay from the farthest height). --replay lists the distances
+ *         (default 0 and 99998: 0 = every height holds the full set, nothing
+ *         to replay; 99998 = the set last changed 99 998 blocks below the
+ *         tip, the farthest a checkpoint rule allows); every line prints the
+ *         steps the replay really took (validator_replay_steps).
+ *         Options: --validators LIST (default 7,32,128), --replay LIST,
+ *         --repeat N (at most 1024; default 5).
+ *         Command (on deus-linux under /ai/nodus, Main runs it):
+ *           ./bench_storage_limits lightblock --validators 7,32,128 --replay 0,99998 --repeat 30
+ *         Measured: the build alone, on this program's monotonic clock.
+ *         NOT measured: the admission (nodus_witness_light_block_serve), the
+ *         send, the front-door charge, the witness loop beside it, a cold
+ *         cache (the store is read warm, the first of the repeats is the
+ *         coldest). The store has 3 to 4 blocks, not the node's hundreds of
+ *         thousands: only the replay distance and the validator count are
+ *         the real ones, and a store's size does not enter the answer. The
+ *         signatures are real but the blocks are not a chain a light client
+ *         verifies (no application hashes): the answer's bytes and its build
+ *         are those of a real block of N validators. The fixture can be
+ *         wrong in one way: the tip is 199 999 and the "deep" set row is at
+ *         100 001, so a change of NODUS_CMT_VALSET_CHECKPOINT_INTERVAL in
+ *         nodus_witness_cmt_store.h changes what 99998 means.
+ *         Leaves behind: /tmp/bench_lightblock_XXXXXX per store, removed at
+ *         the end of that store.
  *  legs   For each leg 1..15 the time of nodus_state_proof_build with 128
  *         ABSENT keys of the leg's key shape (a worst case of the proof's own
  *         work: every key walks a path to its absence), on a private read-only
- *         context, repeated --repeat times: min / median / max in ms. It needs
+ *         context, repeated --repeat times: min / median / max in ms, and the
+ *         size of the answer's frame for the 128 keys and for one key. It needs
  *         a generation-8 database (--db PATH, a COPY of a node's or of the
  *         harness's database: the program opens it read-only but a copy is
  *         the rule), because the legs 5 to 15 exist only there. With
@@ -78,7 +126,9 @@
  *  - A refresh asks for a light block too (plan §5.2), but this program has no
  *    consensus node: the handler answers NOT_FOUND before its admission, so the
  *    light block path and its admission are NOT measured; the count of such
- *    answers is printed. Measuring it needs a node with a block store.
+ *    answers is printed. Measuring it needs a node with a block store: the
+ *    build is measured by the lightblock mode above, its admission still is
+ *    not.
  *  - "legs" and "load --db" refuse to time anything unless a proof was really
  *    produced and verified (the build verifies the batch and the composition
  *    before it answers; the frame is then decoded and must carry one result per
@@ -107,6 +157,7 @@
  *
  * ── LEFT BEHIND ─────────────────────────────────────────────────────────
  *  load with a fixture: /tmp/bench_storage_limits_XXXXXX, removed at exit.
+ *  lightblock: /tmp/bench_lightblock_XXXXXX, one per store, removed after it.
  *  Nothing else is written; --grow-replay writes into the copy it is given.
  */
 
@@ -122,6 +173,8 @@
 #include "witness/nodus_witness_v2_produce.h"   /* nodus_witness_v2_tip_height */
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_cmt_node.h"      /* the node's wait clock, see bench_node */
+#include "witness/nodus_witness_cmt_store.h"     /* lightblock: the block store and state store */
+#include "witness/nodus_witness_ss_unit.h"       /* lightblock: nodus_cmt_ss_backfill_put */
 #include "nodus/nodus.h"
 #include "protocol/nodus_cbor.h"
 #include "protocol/nodus_tier2.h"
@@ -129,7 +182,13 @@
 
 #include "dnac/dnac.h"
 #include "dnac/ledger_roots_v2.h"
+#include "dnac/cmt_block.h"                      /* lightblock: headers, commits */
+#include "dnac/cmt_light_block.h"
+#include "dnac/cmt_pb_store.h"
+#include "dnac/cmt_validator_set.h"
+#include "dnac/cmt_vote.h"
 #include "crypto/hash/qgp_sha3.h"
+#include "crypto/sign/qgp_dilithium.h"           /* lightblock: the validators' real signatures */
 
 #include <dirent.h>
 #include <pthread.h>
@@ -193,6 +252,8 @@ typedef struct {
     unsigned outage;           /* seconds the loop does not serve, mid-run     */
     unsigned boundary_at;      /* second at which the member set changes (0 = never) */
     unsigned page_rows;        /* rows per page of tables 1..4 (0 = the byte ceiling) */
+    const char *validators;    /* lightblock: comma list of validator counts */
+    const char *replay;        /* lightblock: comma list of replay distances  */
 } opts_t;
 
 /* A whole decimal number of at least `min` (and at most `max`): anything else
@@ -224,6 +285,8 @@ static int parse(int argc, char **argv, opts_t *o) {
         if (!v) return -1;
         if (!strcmp(a, "--mode")) o->mode = v;
         else if (!strcmp(a, "--db")) o->db = v;
+        else if (!strcmp(a, "--validators")) o->validators = v;
+        else if (!strcmp(a, "--replay")) o->replay = v;
         else if (!strcmp(a, "--members")) { if (num(v, 1, 1024, &x)) return -1; o->members = (unsigned)x; }
         else if (!strcmp(a, "--active")) { if (num(v, 0, 4096, &x)) return -1; o->active = (unsigned)x; }
         else if (!strcmp(a, "--strangers")) { if (num(v, 0, 4096, &x)) return -1; o->strangers = (unsigned)x; }
@@ -333,13 +396,14 @@ static int run_legs(const opts_t *o) {
     nodus_witness_t *ctx = nodus_state_proof_ctx_open(o->db);
     if (!ctx) { fprintf(stderr, "cannot open %s read-only\n", o->db); return 2; }
     int failed = 0;
-    printf("%-4s %-9s %-9s %-9s %s\n", "leg", "min_ms", "median_ms", "max_ms", "result");
+    printf("%-4s %-9s %-9s %-9s %-11s %-9s %s\n", "leg", "min_ms", "median_ms", "max_ms",
+           "bytes_128", "bytes_1", "result");
     for (int leg = 1; leg <= NODUS_STATE_PROOF_LEGS; leg++) {
         nodus_state_proof_req_t *req = calloc(1, sizeof(*req));
         int64_t *t = calloc(o->repeat ? o->repeat : 1, sizeof(*t));
         int ec = 0;
         char em[96] = "";
-        size_t rc_ok = 0;
+        size_t rc_ok = 0, bytes_all = 0, bytes_one = 0;
         if (!req || !t) return 2;
         req->leg = leg;
         req->n_keys = NODUS_STATE_PROOF_MAX_KEYS;
@@ -370,13 +434,25 @@ static int run_legs(const opts_t *o) {
                     if (p.n_res == req->n_keys && p.n_cp >= 1) rc_ok++;
                     nodus_dnac_state_proof_free(&p);
                 }
+                bytes_all = flen;
             }
             free(frame);
         }
+        {   /* the answer's size for ONE key of the same leg (not timed) */
+            uint8_t *frame = NULL;
+            size_t flen = 0;
+            nodus_state_proof_stats_t st;
+            const size_t n = req->n_keys;
+            req->n_keys = 1;
+            if (nodus_state_proof_build(ctx, req, 1, &frame, &flen, &st, &ec, em,
+                                        sizeof(em)) == 0) bytes_one = flen;
+            free(frame);
+            req->n_keys = n;
+        }
         qsort(t, o->repeat, sizeof(*t), cmp_i64);
         if (rc_ok == o->repeat) {
-            printf("%-4d %-9.1f %-9.1f %-9.1f %s\n", leg, t[0] / 1e6,
-                   t[o->repeat / 2] / 1e6, t[o->repeat - 1] / 1e6, "ok");
+            printf("%-4d %-9.1f %-9.1f %-9.1f %-11zu %-9zu %s\n", leg, t[0] / 1e6,
+                   t[o->repeat / 2] / 1e6, t[o->repeat - 1] / 1e6, bytes_all, bytes_one, "ok");
         } else {
             printf("%-4d %-9s %-9s %-9s FAILED: %zu of %u builds produced a "
                    "verified proof (%s)\n", leg, "-", "-", "-", rc_ok, o->repeat,
@@ -1255,15 +1331,391 @@ static int run_load(const opts_t *o) {
     return 0;
 }
 
+/* ══ lightblock — the build of one dnac_light_block answer (M6) ═══════════
+ * Plan docs/plans/2026-12-29-wallet-node-list-plan.md 6.6 M6 and 7.3. A node
+ * with a REAL block store (the production writer nodus_cmt_ss_backfill_put
+ * and nodus_cmt_bs_save_seen_commit, over the same two SQLite tables the
+ * node uses) holding N validators with real ML-DSA-87 signatures, asked
+ * through nodus_witness_light_block_build — the function the handler runs
+ * after its admission, with the client's own request encoder, so the code
+ * path timed is the handler's. The validator set a request loads is
+ * replayed from the height it last changed (nodus_cmt_ss_load_validators:
+ * proposer priority incremented once per block since), so the cost depends
+ * on that distance: --replay is a list of those distances (0 = the store
+ * holds the full set at every height, nothing to replay). */
+
+#define LB_CHAIN "bench-lightblock"
+#define LB_T0    ((int64_t)1790000000)
+#define LB_TIP   ((int64_t)199999)     /* 1 below a checkpoint (every 100000): the longest replay */
+
+static uint8_t lb_pk[CMT_VALSET_MAX][QGP_DSA87_PUBLICKEYBYTES];
+static uint8_t lb_sk[CMT_VALSET_MAX][QGP_DSA87_SECRETKEYBYTES];
+static uint8_t lb_addr[CMT_VALSET_MAX][CMT_ADDRESS_SIZE];
+
+typedef struct {
+    cmt_validator_t       storage[CMT_VALSET_MAX];
+    cmt_validator_set_t   vs;
+} lb_set_t;
+
+typedef struct {
+    cmt_header_t     h;
+    cmt_commit_sig_t sigs[CMT_VALSET_MAX];
+    cmt_commit_t     c;
+} lb_blk_t;
+
+typedef struct {
+    char                   dir[64];
+    sqlite3               *db;
+    nodus_cmt_store_t      st;
+    int                    st_ok;
+    size_t                 n;
+    lb_set_t              *set;
+    lb_blk_t              *blk;
+    cmt_valset_scratch_t  *scratch;
+    uint8_t               *save;
+    size_t                 save_cap;
+    cmt_block_id_t         prev_bid;
+    uint8_t                prev_commit_hash[CMT_TMHASH_SIZE];
+} lb_fx_t;
+
+static void lb_pat(uint8_t *dst, size_t n, uint8_t seed) {
+    for (size_t i = 0; i < n; i++) dst[i] = (uint8_t)((seed + 7u * (unsigned)i) & 0xFFu);
+}
+
+static int lb_keys(void) {
+    static int done;
+    uint8_t seed[32];
+    if (done) return 0;
+    for (size_t i = 0; i < (size_t)CMT_VALSET_MAX; i++) {
+        memset(seed, (uint8_t)(0x61 + (i & 0xFF)), sizeof(seed));
+        seed[0] = (uint8_t)i;
+        seed[2] = 0x4D;                /* 'M': the M6 seed family */
+        if (qgp_dsa87_keypair_derand(lb_pk[i], lb_sk[i], seed) != 0 ||
+            cmt_pubkey_address(lb_pk[i], lb_addr[i]) != CMT_OK) return -1;
+    }
+    done = 1;
+    return 0;
+}
+
+static int lb_set_hash(lb_fx_t *f, uint8_t out[CMT_TMHASH_SIZE]) {
+    size_t cap = (size_t)CMT_VALSET_MAX * (size_t)CMT_VALIDATOR_BYTES_MAX;
+    uint8_t *scratch = malloc(cap);
+    cmt_merkle_item_t *items = malloc((size_t)CMT_VALSET_MAX * sizeof(*items));
+    int rc = -1;
+    if (scratch && items &&
+        cmt_validator_set_hash(&f->set->vs, scratch, cap, items, CMT_VALSET_MAX, out) == CMT_OK)
+        rc = 0;
+    free(items);
+    free(scratch);
+    return rc;
+}
+
+static int lb_exec(sqlite3 *db, const char *sql) {
+    char *e = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &e);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "lightblock: sql %s: %s\n", sql, e ? e : "?");
+        sqlite3_free(e);
+    }
+    return rc;
+}
+
+static void lb_close(lb_fx_t *f) {
+    if (f->st_ok) nodus_cmt_store_release(&f->st);
+    if (f->db) sqlite3_close(f->db);
+    free(f->set); free(f->blk); free(f->scratch); free(f->save);
+    if (f->dir[0]) rmrf(f->dir);
+    memset(f, 0, sizeof(*f));
+}
+
+/* An empty store of `n` validators (equal power 10, keys 0..n-1). */
+static int lb_open(lb_fx_t *f, size_t n) {
+    cmt_validator_t     list[CMT_VALSET_MAX];
+    cmt_pb_public_key_t pk;
+    char                path[96];
+
+    memset(f, 0, sizeof(*f));
+    f->n = n;
+    if (lb_keys() != 0) return -1;
+    snprintf(f->dir, sizeof(f->dir), "/tmp/bench_lightblock_XXXXXX");
+    if (!mkdtemp(f->dir)) { f->dir[0] = '\0'; return -1; }
+    snprintf(path, sizeof(path), "%s/db", f->dir);
+    if (sqlite3_open_v2(path, &f->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) return -1;
+    if (lb_exec(f->db, "PRAGMA synchronous=OFF") != SQLITE_OK ||
+        lb_exec(f->db, "CREATE TABLE cmt_blockstore (key BLOB PRIMARY KEY, value BLOB NOT NULL)") != SQLITE_OK ||
+        lb_exec(f->db, "CREATE TABLE cmt_state (key BLOB PRIMARY KEY, value BLOB NOT NULL)") != SQLITE_OK)
+        return -1;
+    f->set     = calloc(1, sizeof(*f->set));
+    f->blk     = calloc(1, sizeof(*f->blk));
+    f->scratch = calloc(1, sizeof(*f->scratch));
+    f->save_cap = (size_t)1u << 20;
+    f->save    = malloc(f->save_cap);
+    if (!f->set || !f->blk || !f->scratch || !f->save) return -1;
+    if (nodus_cmt_store_init(&f->st, f->db, false) != CMT_OK) return -1;
+    f->st_ok = 1;
+    for (size_t i = 0; i < n; i++) {
+        memset(&pk, 0, sizeof(pk));
+        pk.present = true;
+        memcpy(pk.key, lb_pk[i], QGP_DSA87_PUBLICKEYBYTES);
+        if (cmt_validator_new(&pk, 10, &list[i]) != CMT_OK) return -1;
+    }
+    if (cmt_validator_set_init(&f->set->vs, f->set->storage, CMT_VALSET_MAX) != CMT_OK ||
+        cmt_validator_set_new(&f->set->vs, list, n, f->scratch) != CMT_OK) return -1;
+    lb_pat(f->prev_commit_hash, CMT_TMHASH_SIZE, 0x03);
+    {
+        uint8_t z[CMT_TMHASH_SIZE];
+        lb_pat(z, sizeof(z), 0x01);
+        memset(&f->prev_bid, 0, sizeof(f->prev_bid));
+        memcpy(f->prev_bid.hash, z, CMT_TMHASH_SIZE);
+        f->prev_bid.hash_len = CMT_TMHASH_SIZE;
+        f->prev_bid.part_set_header.total = 1;
+        lb_pat(f->prev_bid.part_set_header.hash, CMT_TMHASH_SIZE, 0x02);
+        f->prev_bid.part_set_header.hash_len = CMT_TMHASH_SIZE;
+    }
+    return 0;
+}
+
+/* Height h: a header over the set, a commit signed by EVERY validator (real
+ * signatures over the commit's vote sign bytes), written through the
+ * production writer (H:h, C:h and a FULL validators row for h). */
+static int lb_put_height(lb_fx_t *f, int64_t h) {
+    cmt_header_t *hd = &f->blk->h;
+    cmt_commit_t *cm = &f->blk->c;
+    uint8_t vh[CMT_TMHASH_SIZE], hh[CMT_TMHASH_SIZE], cons[CMT_TMHASH_SIZE];
+
+    if (lb_set_hash(f, vh) != 0 ||
+        cmt_tmhash_sum((const uint8_t *)"lb-cons", 7, cons) != CMT_OK) return -1;
+    cmt_pb_header_init(hd);
+    hd->version.block = CMT_BLOCK_PROTOCOL;
+    memcpy(hd->chain_id, LB_CHAIN, strlen(LB_CHAIN));
+    hd->chain_id_len = strlen(LB_CHAIN);
+    hd->height = h;
+    hd->time.seconds = LB_T0 + h * 5;
+    hd->last_block_id = f->prev_bid;
+    memcpy(hd->last_commit_hash, f->prev_commit_hash, CMT_TMHASH_SIZE);
+    hd->last_commit_hash_len = CMT_TMHASH_SIZE;
+    lb_pat(hd->data_hash, CMT_TMHASH_SIZE, 0x10);
+    hd->data_hash_len = CMT_TMHASH_SIZE;
+    memcpy(hd->validators_hash, vh, CMT_TMHASH_SIZE);
+    hd->validators_hash_len = CMT_TMHASH_SIZE;
+    memcpy(hd->next_validators_hash, vh, CMT_TMHASH_SIZE);
+    hd->next_validators_hash_len = CMT_TMHASH_SIZE;
+    memcpy(hd->consensus_hash, cons, CMT_TMHASH_SIZE);
+    hd->consensus_hash_len = CMT_TMHASH_SIZE;
+    lb_pat(hd->app_hash, CMT_TMHASH_SIZE, (uint8_t)(0x40 + h));
+    hd->app_hash_len = CMT_TMHASH_SIZE;
+    lb_pat(hd->last_results_hash, CMT_TMHASH_SIZE, (uint8_t)(0x60 + h));
+    hd->last_results_hash_len = CMT_TMHASH_SIZE;
+    lb_pat(hd->evidence_hash, CMT_TMHASH_SIZE, 0x11);
+    hd->evidence_hash_len = CMT_TMHASH_SIZE;
+    memcpy(hd->proposer_address, f->set->vs.validators[0].address, CMT_ADDRESS_SIZE);
+    hd->proposer_address_len = CMT_ADDRESS_SIZE;
+    if (cmt_header_hash(hd, hh) != CMT_OK) return -1;
+
+    cmt_pb_commit_init(cm);
+    cm->signatures     = f->blk->sigs;
+    cm->signatures_cap = (size_t)CMT_VALSET_MAX;
+    cm->signatures_len = f->n;
+    cm->height         = h;
+    memset(&cm->block_id, 0, sizeof(cm->block_id));
+    memcpy(cm->block_id.hash, hh, CMT_TMHASH_SIZE);
+    cm->block_id.hash_len = CMT_TMHASH_SIZE;
+    cm->block_id.part_set_header.total = 1;
+    lb_pat(cm->block_id.part_set_header.hash, CMT_TMHASH_SIZE, (uint8_t)(0x70 + h));
+    cm->block_id.part_set_header.hash_len = CMT_TMHASH_SIZE;
+    for (size_t i = 0; i < f->n; i++) {
+        cmt_commit_sig_t *cs = &cm->signatures[i];
+        uint8_t sb[CMT_VOTE_SIGN_BYTES_MAX];
+        size_t sb_len = 0, siglen = 0;
+        size_t k;
+        memset(cs, 0, sizeof(*cs));
+        cs->block_id_flag = (int32_t)CMT_BLOCK_ID_FLAG_COMMIT;
+        memcpy(cs->validator_address, f->set->vs.validators[i].address, CMT_ADDRESS_SIZE);
+        cs->validator_address_len = CMT_ADDRESS_SIZE;
+        cs->timestamp.seconds = hd->time.seconds + 1;
+        for (k = 0; k < f->n; k++)
+            if (memcmp(lb_addr[k], cs->validator_address, CMT_ADDRESS_SIZE) == 0) break;
+        if (k == f->n ||
+            cmt_commit_vote_sign_bytes(cm, (const uint8_t *)LB_CHAIN, strlen(LB_CHAIN),
+                                       (int32_t)i, sb, sizeof(sb), &sb_len) != CMT_OK ||
+            qgp_dsa87_sign(cs->signature, &siglen, sb, sb_len, lb_sk[k]) != 0) return -1;
+        cs->signature_len = siglen;
+    }
+    f->prev_bid = cm->block_id;
+    if (cmt_commit_hash(cm, f->prev_commit_hash) != CMT_OK) return -1;
+    return nodus_cmt_ss_backfill_put(&f->st, h, &cm->block_id, hd, cm,
+                                     &f->set->vs) == CMT_OK ? 0 : -1;
+}
+
+/* The tip: its SEEN commit (the commit of the block put last) and the block
+ * store's base and height. The store object reads base and height once, when
+ * it is opened (nodus_cmt_store_init, store.go:67-76), and only its own block
+ * writer moves them on; the heights here are not written by that one, so the
+ * store is opened again, as a node does at its start. */
+static int lb_publish(lb_fx_t *f, int64_t base, int64_t tip) {
+    cmt_pb_block_store_state_t bss = { base, tip };
+    if (nodus_cmt_bs_save_seen_commit(&f->st, tip, &f->blk->c, f->save, f->save_cap) != CMT_OK)
+        return -1;
+    if (nodus_cmt_bs_save_block_store_state(&f->st, &bss) != CMT_OK) return -1;
+    nodus_cmt_store_release(&f->st);
+    f->st_ok = 0;
+    if (nodus_cmt_store_init(&f->st, f->db, false) != CMT_OK) return -1;
+    f->st_ok = 1;
+    return nodus_cmt_bs_height(&f->st) == tip ? 0 : -1;
+}
+
+/* Height h's validators row becomes "unchanged since `changed`": no set in
+ * it, so a reader replays from the row of `changed` (state/store.go:589-590). */
+static int lb_pointer_row(lb_fx_t *f, int64_t h, int64_t changed) {
+    cmt_pb_validators_info_t vi;
+    char key[NODUS_CMT_STORE_KEY_MAX];
+    size_t n = 0;
+    cmt_pb_store_validators_info_init(&vi);
+    vi.has_validator_set = false;
+    vi.last_height_changed = changed;
+    if (cmt_pb_store_validators_info_marshal(&vi, f->save, f->save_cap, &n) != CMT_OK) return -1;
+    snprintf(key, sizeof(key), "validatorsKey:%lld", (long long)h);
+    return nodus_cmt_store_set(&f->st, true, key, f->save, n) == CMT_OK ? 0 : -1;
+}
+
+/* `repeat` builds of the answer for height h; the answer's frame size, and
+ * the times in ns. Refuses to time anything but a real answer. */
+static int lb_time(lb_fx_t *f, uint64_t h, unsigned repeat, int64_t *ns, size_t *bytes) {
+    static const uint8_t token[NODUS_SESSION_TOKEN_LEN] = { 0x5A };
+    uint8_t req[512];
+    size_t  req_len = 0;
+    if (nodus_dnac_light_block_request_encode(7, token, h, req, sizeof(req), &req_len) != 0) return -1;
+    for (unsigned i = 0; i < repeat; i++) {
+        uint8_t *frame = NULL;
+        size_t   frame_len = 0;
+        int      ecode = 0;
+        char     emsg[128];
+        int64_t  t0 = now_ns();
+        int      rc = nodus_witness_light_block_build(&f->st, req, req_len, 7, &frame,
+                                                       &frame_len, &ecode, emsg, sizeof(emsg));
+        int64_t  t1 = now_ns();
+        if (rc != 0 || !frame || frame_len == 0) {
+            fprintf(stderr, "lightblock: the build for height %llu was refused (code %d: %s)\n",
+                    (unsigned long long)h, ecode, emsg);
+            free(frame);
+            return -1;
+        }
+        *bytes = frame_len;
+        ns[i] = t1 - t0;
+        free(frame);
+    }
+    return 0;
+}
+
+static void lb_report(size_t n, int64_t replay_since, const char *what, uint64_t h,
+                      int64_t ns_unsorted[], unsigned repeat, size_t bytes, int64_t changed) {
+    int64_t sorted[1024];
+    int64_t stored = nodus_cmt_last_stored_height_for((int64_t)h, changed);
+    memcpy(sorted, ns_unsorted, repeat * sizeof(sorted[0]));
+    qsort(sorted, repeat, sizeof(sorted[0]), cmp_i64);
+    printf("lightblock validators=%zu replay_setting=%lld what=%s height=%llu "
+           "validator_replay_steps=%lld answer_bytes=%zu repeat=%u "
+           "build_ms min=%.3f median=%.3f max=%.3f\n",
+           n, (long long)replay_since, what, (unsigned long long)h,
+           (long long)(changed == 0 ? 0 : (int64_t)h - stored), bytes, repeat,
+           sorted[0] / 1e6, sorted[repeat / 2] / 1e6, sorted[repeat - 1] / 1e6);
+    fflush(stdout);
+}
+
+/* One store of `n` validators whose set last changed `replay` blocks below the
+ * tip (0: every height holds the full set); three heights and the next block. */
+static int lb_one(size_t n, int64_t replay, unsigned repeat) {
+    lb_fx_t f;
+    int64_t base = LB_TIP - 2, ns[1024], changed = 0;
+    size_t  bytes = 0;
+    int     rc = -1;
+
+    if (lb_open(&f, n) != 0) { fprintf(stderr, "lightblock: store setup failed\n"); goto out; }
+    if (replay > 0) {
+        changed = LB_TIP - replay;                         /* the row that holds the set */
+        if (lb_put_height(&f, changed) != 0) goto fail;
+    }
+    for (int64_t h = base; h <= LB_TIP; h++) {
+        if (lb_put_height(&f, h) != 0) goto fail;
+        if (replay > 0 && lb_pointer_row(&f, h, changed) != 0) goto fail;
+    }
+    if (lb_publish(&f, base, LB_TIP) != 0) goto fail;
+    /* 1. the newest height: the SEEN commit */
+    if (lb_time(&f, (uint64_t)LB_TIP, repeat, ns, &bytes) != 0) goto out;
+    lb_report(n, replay, "newest_seen_commit", (uint64_t)LB_TIP, ns, repeat, bytes, changed);
+    /* 2. the next block is there: the same height now answers the CANONICAL commit */
+    if (lb_put_height(&f, LB_TIP + 1) != 0 || lb_publish(&f, base, LB_TIP + 1) != 0) goto fail;
+    if (lb_time(&f, (uint64_t)LB_TIP, repeat, ns, &bytes) != 0) goto out;
+    lb_report(n, replay, "newest_canonical_commit", (uint64_t)LB_TIP, ns, repeat, bytes, changed);
+    /* 3. the lowest height the store holds */
+    if (lb_time(&f, (uint64_t)base, repeat, ns, &bytes) != 0) goto out;
+    lb_report(n, replay, "lowest_held_height", (uint64_t)base, ns, repeat, bytes, changed);
+    rc = 0;
+    goto out;
+fail:
+    fprintf(stderr, "lightblock: writing the fixture failed (validators %zu, replay %lld)\n",
+            n, (long long)replay);
+out:
+    lb_close(&f);
+    return rc;
+}
+
+/* A comma list of whole numbers in [min, max] into out[]; the count, or -1. */
+static int lb_list(const char *s, uint64_t min, uint64_t max, uint64_t *out, size_t cap) {
+    size_t n = 0;
+    while (*s) {
+        char *end = NULL;
+        unsigned long long x;
+        if (*s == '-' || *s == '+' || n >= cap) return -1;
+        x = strtoull(s, &end, 10);
+        if (end == s || x < min || x > max || (*end != ',' && *end != '\0')) return -1;
+        out[n++] = x;
+        s = *end ? end + 1 : end;
+        if (!*s && end[0] == ',') return -1;
+    }
+    return n ? (int)n : -1;
+}
+
+static int run_lightblock(const opts_t *o) {
+    uint64_t counts[8], replays[8];
+    int nc, nr;
+
+    nc = lb_list(o->validators ? o->validators : "7,32,128", 1, CMT_VALSET_MAX, counts, 8);
+    nr = lb_list(o->replay ? o->replay : "0,99998", 0, (uint64_t)NODUS_CMT_VALSET_CHECKPOINT_INTERVAL - 2,
+                 replays, 8);
+    if (nc < 0 || nr < 0 || o->repeat > 1024) {
+        fprintf(stderr, "lightblock: --validators and --replay are comma lists of whole numbers "
+                "(validators 1..%d, replay 0 or 2..%d), --repeat at most 1024\n",
+                (int)CMT_VALSET_MAX, NODUS_CMT_VALSET_CHECKPOINT_INTERVAL - 2);
+        return 2;
+    }
+    for (int i = 0; i < nr; i++) {
+        if (replays[i] == 1) {
+            fprintf(stderr, "lightblock: --replay 1 is not a store (the set would change inside the held "
+                    "heights); use 0 or at least 2\n");
+            return 2;
+        }
+    }
+    printf("lightblock: tip %lld, repeat %u, wall clock of this program (monotonic), the handler's own "
+           "build without its admission and its send\n", (long long)LB_TIP, o->repeat);
+    for (int i = 0; i < nc; i++)
+        for (int j = 0; j < nr; j++)
+            if (lb_one((size_t)counts[i], (int64_t)replays[j], o->repeat) != 0) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     opts_t o;
-    if (parse(argc, argv, &o) != 0 || (strcmp(o.cmd, "legs") && strcmp(o.cmd, "load"))) {
+    if (parse(argc, argv, &o) != 0 ||
+        (strcmp(o.cmd, "legs") && strcmp(o.cmd, "load") && strcmp(o.cmd, "lightblock"))) {
         fprintf(stderr, "usage: %s legs --db PATH [--repeat N] [--grow-replay R]\n"
                 "       %s load [--mode split|combined] [--members N] [--active N] "
                 "[--strangers N] [--seconds T] [--db PATH] [--grow-replay R] "
-                "[--readers N] [--queue N] [--proof-readers N] [--proof-rate N] [--no-proofs]\n",
-                argv[0], argv[0]);
+                "[--readers N] [--queue N] [--proof-readers N] [--proof-rate N] [--no-proofs]\n"
+                "       %s lightblock [--validators 7,32,128] [--replay 0,99998] [--repeat N]\n",
+                argv[0], argv[0], argv[0]);
         return 2;
     }
+    if (strcmp(o.cmd, "lightblock") == 0) return run_lightblock(&o);
     return strcmp(o.cmd, "legs") == 0 ? run_legs(&o) : run_load(&o);
 }
