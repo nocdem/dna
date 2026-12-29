@@ -87,31 +87,53 @@ const VAULT_CODE = /^4e44532e4d5349472e7631(00){5}[0-9a-f]{4}([0-9a-f]{5184}){2,
 // nodes run the WebSocket entry (Caddy TLS on 443 with an IP certificate ->
 // ws_port 4005, nodus/docs/DEPLOY_RUNBOOK.md §2.4); all seven validator keys
 // are pinned.
+// >>> generated from shared/networks/nodus-testnet.json by scripts/gen-networks.mjs; do not edit by hand
 export const NODUS_SEND_NETWORK = {
   chainId: 'a48d1a785500a1cdecd739ecd53ef0e95b1dc4a7a300f49176a7fa25ae176114',
   scheme: 'wss',
-  // Tried round-robin from a random start each time the module is created
-  // (rotateNodusEndpoints; nodus_client then goes in list order). Each runs Caddy TLS on 443 -> the node's
-  // WebSocket entry (runbook §2.4). EU-6 has none: its 443 serves the
-  // websites and this wallet (nginx).
+  // The entries that run the WebSocket entry (Caddy TLS on 443). Each attempt
+  // takes three addresses with their own keys out of these and out of the
+  // learned nodes (src/nodus/node-book.js); this list is the built-in part.
   endpoints: [
     { host: '164.68.116.180', port: 443 },   // EU-5
     { host: '154.38.182.161', port: 443 },   // US-1
-    { host: '161.97.85.25', port: 443 },     // EU-1
-    { host: '156.67.24.125', port: 443 },    // EU-2
-    { host: '156.67.25.251', port: 443 },    // EU-3
+    { host: '161.97.85.25', port: 443 },   // EU-1
+    { host: '156.67.24.125', port: 443 },   // EU-2
+    { host: '156.67.25.251', port: 443 },   // EU-3
     { host: '164.68.105.227', port: 443 },   // EU-4
   ],
   pins: [
+    'a7b23e52f02af2d2f526d58c741bb405825af8e31d753dc670b9c94cc01d2401fc7ecb8ddbdc1f33fe0bda0a365580e905d5f23c1be51d38c3d6055f5faa5ae6', // EU-5
     '03499d1fae35f9e9aaf60a1c3f18d8c7d1ffa49f2c65bd4b6a531bdf8ef92c21c90bf5e64f29fb0b9f689ac20e7dc9df418784c788ffc43c735c9b38253038e0', // US-1
     'fd429639366cbc41d98db7603d51166ed5542d2d161cf69ff1ab6dbe80176197dca892177f95cdb4757073531588bf63c7d3b91f6f016e0035272068de74b35c', // EU-1
     '16af3eaa620ab5d239ca63abd01943c7b1a8580a3c0204ec8a093bf7992c79df073b8ac0cacb4f01d6155fff97ef85a908dae4a044f70c1d523da1f43ce09dd7', // EU-2
     '04cdf00b3c37782b7df02fc0f71ba3b74893a60cbb800369d9ee6e97c46dd3edaf31ddf6cb29798c6e8e603d4c0dbb18e24f9d8f30c7adaeefad078f2225a659', // EU-3
     '681c12a60cae6956d1c7a1b8c75b08594961888e0d8319882fee4c94ce77b55fd7c1daee065caaacee6c28fb4f69226d1bca716a7be34e831604c88c4cbc6298', // EU-4
-    'a7b23e52f02af2d2f526d58c741bb405825af8e31d753dc670b9c94cc01d2401fc7ecb8ddbdc1f33fe0bda0a365580e905d5f23c1be51d38c3d6055f5faa5ae6', // EU-5
     '6573f74c177c9d97ba784e9607b487125f973f71026931e522051d9ba6fe713a3dcadce98d4ad2e6eb854c56f6717918fbc1691b39b7adb15cc577b138213466', // EU-6
   ],
 };
+
+// The built-in nodes as the node book reads them: every entry with its label,
+// address, port, key and whether it runs a browser entry (port 443 for those that
+// do; 4001, the client port, for the one that does not and is never dialled by a
+// browser); the chain id; the clear number and examined height of the lock (plan
+// 4.4); our owner addresses.
+export const NODUS_BUILT_IN = Object.freeze({
+  chainId: 'a48d1a785500a1cdecd739ecd53ef0e95b1dc4a7a300f49176a7fa25ae176114',
+  clearNumber: 0,
+  examinedHeight: 0,
+  ownerAddresses: Object.freeze(['8eff7f418ab7a4432118ff99e21f2c3d1baf186200c148a3bba7d274499386ac970e267a9c9b3bbc05bfff1c62a72d63f72a555db780feeaaad4fb49ba9f7b89', '7a145ade5e99b16fbf04f23e590928a6cd21d1d38c39a8719924ec381b9d1b2123d999b4a7c6f459fe631f1595ae50a49c67918a870829b972eb2d95287ed2fd']),
+  entries: Object.freeze([
+    Object.freeze({ label: 'EU-5', host: '164.68.116.180', port: 443, pin: 'a7b23e52f02af2d2f526d58c741bb405825af8e31d753dc670b9c94cc01d2401fc7ecb8ddbdc1f33fe0bda0a365580e905d5f23c1be51d38c3d6055f5faa5ae6', web: true }),
+    Object.freeze({ label: 'US-1', host: '154.38.182.161', port: 443, pin: '03499d1fae35f9e9aaf60a1c3f18d8c7d1ffa49f2c65bd4b6a531bdf8ef92c21c90bf5e64f29fb0b9f689ac20e7dc9df418784c788ffc43c735c9b38253038e0', web: true }),
+    Object.freeze({ label: 'EU-1', host: '161.97.85.25', port: 443, pin: 'fd429639366cbc41d98db7603d51166ed5542d2d161cf69ff1ab6dbe80176197dca892177f95cdb4757073531588bf63c7d3b91f6f016e0035272068de74b35c', web: true }),
+    Object.freeze({ label: 'EU-2', host: '156.67.24.125', port: 443, pin: '16af3eaa620ab5d239ca63abd01943c7b1a8580a3c0204ec8a093bf7992c79df073b8ac0cacb4f01d6155fff97ef85a908dae4a044f70c1d523da1f43ce09dd7', web: true }),
+    Object.freeze({ label: 'EU-3', host: '156.67.25.251', port: 443, pin: '04cdf00b3c37782b7df02fc0f71ba3b74893a60cbb800369d9ee6e97c46dd3edaf31ddf6cb29798c6e8e603d4c0dbb18e24f9d8f30c7adaeefad078f2225a659', web: true }),
+    Object.freeze({ label: 'EU-4', host: '164.68.105.227', port: 443, pin: '681c12a60cae6956d1c7a1b8c75b08594961888e0d8319882fee4c94ce77b55fd7c1daee065caaacee6c28fb4f69226d1bca716a7be34e831604c88c4cbc6298', web: true }),
+    Object.freeze({ label: 'EU-6', host: '75.119.141.51', port: 4001, pin: '6573f74c177c9d97ba784e9607b487125f973f71026931e522051d9ba6fe713a3dcadce98d4ad2e6eb854c56f6717918fbc1691b39b7adb15cc577b138213466', web: false }),
+  ]),
+});
+// <<< end of generated block
 
 // GENESIS CLAIM DATA (0.1.26) — the allocation list the chain was born
 // with, so the wallet can claim this wallet's allocation (nodus-cli
@@ -256,14 +278,59 @@ function raw(value, what) {
   return value;
 }
 
+// The text of the keepalive that refuses to redial a learned node while the stored lock forbids it.
+export const NODUS_LEARNED_LOCKED_TEXT = 'Nodes learned from the chain may not be used right now.';
+
+// The addresses of one attempt, checked: 1..NODUS_SEND_MAX_ENDPOINTS of them, each an IPv4 address, a port and the
+// ONE key accepted there, none twice. Returns frozen copies.
+export function checkDialAddresses(addresses) {
+  const bad = what => new Error(`Nodus addresses: ${what}.`);
+  if (!Array.isArray(addresses) || addresses.length < 1 || addresses.length > NODUS_SEND_MAX_ENDPOINTS) throw bad(`1 to ${NODUS_SEND_MAX_ENDPOINTS} addresses are required`);
+  const seen = new Set();
+  return addresses.map(a => {
+    if (!a || typeof a.host !== 'string' || !IPV4.test(a.host) || !Number.isInteger(a.port) || a.port < 1 || a.port > 65535) throw bad('an address is not { host: IPv4, port }');
+    if (typeof a.pin !== 'string' || !HEX128.test(a.pin)) throw bad('a key is 128 lowercase hex characters');
+    const key = `${a.host}:${a.port}`;
+    if (seen.has(key)) throw bad('an address is listed twice');
+    seen.add(key);
+    return Object.freeze({ host: a.host, port: a.port, pin: a.pin, entry: a.entry === true });
+  });
+}
+
+// WHERE THE ADDRESSES OF AN ATTEMPT COME FROM. The node book (src/nodus/node-book.js) registers itself here once a
+// wallet is open; without it the attempt is made of the built-in browser entries alone, each with its own key (never
+// every key at every address), in a random order, as the wallet always opened.
+let dialSource = null;
+export function setNodusDialSource(source) { dialSource = source ?? null; }
+export function nodusDialSource() { return dialSource; }
+// Three of the built-in browser entries at random: the load is spread, and three silent addresses cost 24 s of the
+// 30 s of one attempt (4 s each for the connection and the handshake).
+export function builtInAddresses(random = Math.random, count = 3) {
+  const list = NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin, entry: true }));
+  for (let i = list.length - 1; i > 0; i--) { const j = Math.min(i, Math.floor(random() * (i + 1))); [list[i], list[j]] = [list[j], list[i]]; }
+  return list.slice(0, count);
+}
+const builtInSource = Object.freeze({ attempt: async () => builtInAddresses() });
+
 // Instantiates the module and returns the object ./client.js expects.
 // `loadGlue` exists for tests (a node build of the same C, see
 // test/nodus-send-wasm.test.js); the wallet always uses ./send.js.
 // `startIndex` too: the endpoint the rotated list starts at (default: a
 // random one, randomNodusEndpointStart).
-export async function createNodusSendModule(network, { claim = null, evm = null, loadGlue = () => import('./send.js'), startIndex = null } = {}) {
+//
+// `dial` (the wallet's way, src/nodus/node-book.js): the addresses of ONE
+// connection attempt, each with the only key accepted there —
+//   { addresses: [{ host, port, pin, entry }], source }
+// `source` (optional) is what the node book gives: attempt() the addresses of
+// the next attempt, noted({ addresses, connected }) what came of one, gate()
+// whether learned nodes may be dialled now (the stored lock). Without `dial`
+// the module is made as before: the endpoints of `network` in a rotation, and
+// every key of `network.pins` accepted at every address (the SDK, the local
+// harness).
+export async function createNodusSendModule(network, { claim = null, evm = null, loadGlue = () => import('./send.js'), startIndex = null, dial = null } = {}) {
   const net = validateNodusSendNetwork(network);
-  const endpoints = rotateNodusEndpoints(net.endpoints, startIndex === null ? randomNodusEndpointStart(net.endpoints.length) : startIndex);
+  const endpoints = dial ? [] : rotateNodusEndpoints(net.endpoints, startIndex === null ? randomNodusEndpointStart(net.endpoints.length) : startIndex);
+  let dialled = dial ? checkDialAddresses(dial.addresses) : [];
   // Smart-contract settings refused by the shape check leave smart
   // contracts off (evmError) and change nothing else.
   let evmNet = null, evmError = evm ? null : 'Smart contracts are not available on this network yet.';
@@ -282,7 +349,8 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
   // Debug log: the module's sockets are opened through the global WebSocket (its glue takes only a url and a
   // subprotocol), so the connection and frame sizes of the configured endpoints are logged through a thin subclass
   // (debug-log.js logWebSocketsFor), never the frames' content.
-  logWebSocketsFor(endpoints.map(endpoint => `${net.scheme}://${endpoint.host}:${endpoint.port}/`));
+  const logSockets = list => logWebSocketsFor(list.map(endpoint => `${net.scheme}://${endpoint.host}:${endpoint.port}/`));
+  logSockets(dial ? dialled : endpoints);
   const M = await createNodusSendWasm({ websocket: { url: `${net.scheme}://`, subprotocol: 'binary' }, printErr: text => console.log(text) });
   // Every module call is one debug line: its nsw_* name, its kind and duration, and the failure (the module's own
   // error text is not logged: only whether it was the busy refusal). Arguments and results never are.
@@ -314,8 +382,25 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
 
   check(num('nsw_net_reset'));
   check(num('nsw_net_set_chain', ['string'], [net.chainId]));
-  for (const endpoint of endpoints) check(num('nsw_net_add_endpoint', ['string', 'number'], [endpoint.host, endpoint.port]));
-  for (const pin of net.pins) check(num('nsw_net_add_pin', ['string'], [pin]));
+  // Hands the module the addresses of one attempt, each with ITS key only
+  // (nsw_net_add_server): an address that a stranger names cannot be answered
+  // by a node whose key was given for another address. Only while no client
+  // exists (the module refuses otherwise).
+  const setAddresses = list => {
+    check(num('nsw_net_replace'));
+    for (const a of list) check(num('nsw_net_add_server', ['string', 'number', 'string'], [a.host, a.port, a.pin]));
+    dialled = list;
+  };
+  if (dial) {
+    for (const a of dialled) check(num('nsw_net_add_server', ['string', 'number', 'string'], [a.host, a.port, a.pin]));
+  } else {
+    for (const endpoint of endpoints) check(num('nsw_net_add_endpoint', ['string', 'number'], [endpoint.host, endpoint.port]));
+    for (const pin of net.pins) check(num('nsw_net_add_pin', ['string'], [pin]));
+  }
+  let attemptNumber = 0;
+  // What came of one attempt, told to the node book: the addresses tried and the
+  // key hash of the node that answered ('' when none did).
+  const noteAttempt = connected => { try { dial?.source?.noted?.({ addresses: dialled, connected }); } catch { /* the book only records */ } };
   if (claimData) {
     try {
       check(num('nsw_claim_reset'));
@@ -514,7 +599,8 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       // The C side wipes this copy on every path (nsw_unlock); the caller
       // wipes its own (./client.js unlock).
       M.HEAPU8.set(seed, num('nsw_seed_buf'));
-      check(await call('nsw_unlock'));
+      try { check(await call('nsw_unlock')); } catch (error) { noteAttempt(''); throw error; }
+      noteAttempt(str('nsw_server_fp'));
       const pk = num('nsw_site_public_key');
       if (!pk) throw new Error('The Nodus identity is not available.');
       return { fingerprint: str('nsw_fingerprint'), chainId: str('nsw_chain_hex'),
@@ -536,8 +622,15 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // connectNetwork(): the pinned session + the chain check (nsw_connect).
     // A failure may be tried again, except one marked `final` (the node
     // serves another chain: the module refuses to connect from then on).
+    //
+    // Every attempt after the first takes the next addresses the node book gives
+    // (plan 5.1 "Choosing"): the old client is gone by then (a failed attempt
+    // closes its client), so the module accepts the new list.
     async connectNetwork() {
+      if (attemptNumber++ > 0 && dial?.source?.attempt) setAddresses(checkDialAddresses(await dial.source.attempt()));
+      logSockets(dialled);
       const rc = await call('nsw_connect');
+      noteAttempt(rc === 0 ? str('nsw_server_fp') : '');
       if (rc === 0) return;
       const error = failure();
       if (rc === -2) error.final = true;
@@ -629,9 +722,20 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       const tip = str('nsw_scan_tip');
       return num('nsw_scan_found') === 1 ? { tip, found: true, height: str('nsw_scan_height') } : { tip, found: false };
     },
+    // The keepalive. It is also what redials after a drop (nodus_client_tick), and
+    // that redial may pick any address of this module's list. A learned address
+    // is dialled only while the stored lock allows it (plan 6.3, O4): when the
+    // list holds one and the lock forbids it, the keepalive fails and the page
+    // makes a new client, whose list holds entry nodes only.
     async tick() {
+      if (dial?.source?.gate && dialled.some(a => !a.entry) && !(await dial.source.gate())) {
+        throw new Error(NODUS_LEARNED_LOCKED_TEXT);
+      }
       check(await call('nsw_tick'));
     },
+    // The key hash (128 hex) of the node this session is connected to now, ''
+    // when no session is open: the page tells an entry node from a learned one.
+    serverFingerprint() { return str('nsw_server_fp'); },
     // HF-4 (design docs/plans/2026-10-02-onchain-names-design.md rev 4
     // §1.6). rulesetInfo() -> { tip, generation, gen2Height }: the pinned
     // rule-set generation whose tuple equals the node's dnac_ruleset_info
@@ -1241,4 +1345,11 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
 
 // Registration point read by src/app.js: null while the network settings
 // above are null (NODUS stays receive-only, src/nodus/network.js).
-export const nodusSendModuleFactory = NODUS_SEND_NETWORK ? () => createNodusSendModule(NODUS_SEND_NETWORK, { claim: NODUS_CLAIM_DATA, evm: NODUS_EVM_NETWORK }) : null;
+// Each call is one connection attempt of a new client: it takes the addresses of the node book when one is
+// registered (and answers at once with the built-in nodes when the book has nothing learned yet), else the
+// built-in browser entries.
+export const nodusSendModuleFactory = NODUS_SEND_NETWORK ? async () => {
+  const source = dialSource ?? builtInSource;
+  const addresses = await source.attempt();
+  return createNodusSendModule(NODUS_SEND_NETWORK, { claim: NODUS_CLAIM_DATA, evm: NODUS_EVM_NETWORK, dial: { addresses, source } });
+} : null;

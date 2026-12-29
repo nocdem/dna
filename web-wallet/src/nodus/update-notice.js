@@ -24,6 +24,8 @@
 // false notice or hide a true one (§3); a hidden one costs only what a
 // build refused after the switch costs today (G2).
 
+import { NODUS_NO_START_TEXT } from './network.js';
+
 // compat: parseRulesetCompat's result (src/adapters/nodus.js). Returns null
 // (nothing to show) or { level: 'required' | 'upcoming', text, details,
 // dismissible, key }.
@@ -97,6 +99,141 @@ export function createUpdateNotice({ doc = globalThis.document, reload = () => g
     box.append(text, details, actions);
     doc.body.prepend(box);
     banner = box;
+  }
+  return { show, clear };
+}
+
+// ── the node list's notices (docs/plans/approved/2026-12-29-wallet-node-list.md 4.1, 5.2) ──
+
+// The states of the light client that a notice is made of: the same strings as light.js NETWORK_STATE (pinned by
+// test/node-book.test.js), written here so that a page that only SHOWS the notices loads no light client.
+const STATE = Object.freeze({
+  LOCKED: 'locked', NO_STARTING_BLOCK: 'no-starting-block', STARTING_BLOCKS_DISAGREE: 'starting-blocks-disagree',
+  CLOCK_WRONG: 'clock-wrong', COULD_NOT_CHECK: 'could-not-check',
+});
+export const NODE_STATE_STRINGS = STATE;
+
+// "Update your wallet": shown only when an ENTRY node names rules newer than this version (a learned node alone
+// cannot cause it, src/nodus/node-book.js sets updateRequired by that rule).
+export const UPDATE_WALLET_TEXT = 'Update your wallet. The network now uses rules this version does not know.';
+
+// The texts of plan 4.1 and 5.2. Short, plain, for people who know nothing technical.
+export const NODE_TEXTS = Object.freeze({
+  // case 5: no entry node answers and there is no usable stored block (the same sentence as network.js)
+  noStartingBlock: NODUS_NO_START_TEXT,
+  // case 6: two entry nodes give different starting blocks
+  startingBlocksDisagree: 'The nodes this wallet came with disagree about the chain. The wallet does not learn new nodes until this is solved.',
+  // case 7: two signed histories
+  locked: 'The wallet found two different signed histories of the chain. Until this is solved it uses only the nodes it came with, and held coins stay held.',
+  clockWrong: 'This device\u2019s clock is wrong. Turn on automatic time.',
+  couldNotCheck: 'The network could not be checked right now.',
+  noNodeAnswers: 'No Nodus node answers right now. The wallet tries others by itself.',
+  updateWallet: UPDATE_WALLET_TEXT,
+});
+
+// The notice a surface shows for a status of the node list (node-book.js status()): { level, text } or null.
+// Case 7 is the strongest, then the others in the order of what they stop. 'update' needs an ENTRY node's word too
+// (plan 5.2): the controller sets updateRequired only then.
+export function networkNotice(status) {
+  if (!status) return null;
+  if (status.locked || status.network === STATE.LOCKED) return { level: 'locked', text: NODE_TEXTS.locked };
+  if (status.updateRequired) return { level: 'update', text: NODE_TEXTS.updateWallet };
+  switch (status.network) {
+    case STATE.NO_STARTING_BLOCK: return { level: 'no-start', text: NODE_TEXTS.noStartingBlock };
+    case STATE.STARTING_BLOCKS_DISAGREE: return { level: 'disagree', text: NODE_TEXTS.startingBlocksDisagree };
+    case STATE.CLOCK_WRONG: return { level: 'clock', text: NODE_TEXTS.clockWrong };
+    case STATE.COULD_NOT_CHECK: return { level: 'could-not-check', text: NODE_TEXTS.couldNotCheck };
+    default: return status.noNodeAnswers ? { level: 'no-node', text: NODE_TEXTS.noNodeAnswers } : null;
+  }
+}
+
+// Whether sending waits because of the node list (plan 4.1 case 5: "Sending and everything that needs a check
+// waits"). The surfaces keep the send fields closed with the text of the notice.
+export function sendingWaits(status) { return !!status && status.network === STATE.NO_STARTING_BLOCK; }
+
+const blockTimeText = seconds => `${new Date(seconds * 1000).toISOString().replace('T', ' ').slice(0, 16)} UTC`;
+
+// The box "Nodus nodes" of Device & settings (plan 5.2): the node in use, how many are known, the last checked
+// block and its time (the block's, not the device's). Returns [[label, value]].
+export function nodesBoxRows(status) {
+  const rows = [];
+  const use = status?.inUse;
+  rows.push(['Node in use', use ? `${use.host} (${use.origin === 'learned' ? 'learned from the chain' : 'came with the wallet'})` : 'none right now']);
+  rows.push(['Nodes known', String(status?.known ?? 0)]);
+  const t = status?.trusted;
+  rows.push(['Last checked block', t ? `${t.height}, ${blockTimeText(t.time)}` : 'not checked yet']);
+  return rows;
+}
+
+// The box "Nodus nodes" in Device & settings, built from nodesBoxRows and the notice of the status. `root` is the
+// panel it is appended to. Text only (textContent): nothing a node says is ever put in as markup. update(status)
+// redraws; remove() takes it away.
+export function mountNodesBox({ doc = globalThis.document, root } = {}) {
+  if (!root) throw new Error('The box needs the panel it belongs to.');
+  const box = doc.createElement('section');
+  box.id = 'nodus-nodes-box';
+  box.className = 'nodus-nodes-box';
+  box.setAttribute('aria-labelledby', 'nodus-nodes-title');
+  const title = doc.createElement('h4');
+  title.id = 'nodus-nodes-title';
+  title.textContent = 'Nodus nodes';
+  const list = doc.createElement('dl');
+  list.className = 'nodus-nodes-rows';
+  const notice = doc.createElement('p');
+  notice.className = 'hint nodus-nodes-notice';
+  notice.setAttribute('role', 'status');
+  notice.setAttribute('aria-live', 'polite');
+  box.append(title, list, notice);
+  root.append(box);
+  return {
+    element: box,
+    update(status) {
+      const rows = nodesBoxRows(status);
+      list.replaceChildren(...rows.flatMap(([label, value]) => {
+        const dt = doc.createElement('dt'); dt.textContent = label;
+        const dd = doc.createElement('dd'); dd.textContent = value;
+        return [dt, dd];
+      }));
+      const n = networkNotice(status);
+      notice.textContent = n ? n.text : '';
+      notice.dataset.level = n ? n.level : '';
+    },
+    remove() { box.remove(); },
+  };
+}
+
+// status: the node list's status (node-book.js status()). Returns a notice in the shape createUpdateNotice shows,
+// or null. Same banner and Reload button as the notice above: the page is updated server-side.
+export function updateNoticeOfNodeList(status) {
+  if (!status?.updateRequired) return null;
+  return {
+    level: 'required',
+    text: UPDATE_WALLET_TEXT,
+    details: 'A node this wallet came with names rules that are newer than this version.',
+    dismissible: false,
+    key: 'node-list-update'
+  };
+}
+
+// The banner for the other states of the node list (cases 5, 6 and 7 of 4.1, a wrong clock, a check that could not
+// be made, no node answering). notice: { level, text } from networkNotice (node-book.js) or null. Nothing to click.
+export function createNetworkNotice({ doc = globalThis.document } = {}) {
+  let box = null;
+  function clear() { box?.remove(); box = null; }
+  function show(notice) {
+    if (box && notice && box.dataset.level === notice.level && box.firstChild?.textContent === notice.text) return;
+    clear();
+    if (!notice) return;
+    box = doc.createElement('div');
+    box.id = 'nodus-network-notice';
+    box.className = 'update-notice';
+    box.dataset.level = notice.level;
+    box.setAttribute('role', notice.level === 'locked' || notice.level === 'no-start' ? 'alert' : 'status');
+    const text = doc.createElement('p');
+    text.className = 'update-notice-text';
+    text.textContent = notice.text;
+    box.append(text);
+    doc.body.prepend(box);
   }
   return { show, clear };
 }

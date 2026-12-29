@@ -15,6 +15,7 @@ import { autoLockBarText } from '../../../src/auto-lock.js';
 import { WALLET_MARKUP, PRIVACY_NOTICE, PRIVACY_POLICY_URL } from './wallet-markup.js';
 import { sessionLog, logPageErrors } from '../../../src/session-log.js';
 import { startView } from './start-view.js';
+import { mountNodesBox, networkNotice, createNetworkNotice } from '../../../src/nodus/update-notice.js';
 
 // Approved plan §3.2/§3.6/§7: all three trusted pages use the same web-wallet UI modules.
 export async function mountWalletPage({ document = globalThis.document, window = globalThis.window, client = connectTrusted(), renderOpenWallet, renderEntry, closeWhenNothingPending } = {}) {
@@ -74,10 +75,24 @@ export async function mountWalletPage({ document = globalThis.document, window =
       void refresh().catch(showError);
     }, Math.max(0, Math.min(...deadlines) - now));
   }
+  // The node list (src/nodus/node-book.js, run by the background): the box "Nodus nodes" in Device & settings and
+  // the notice of its state (two signed histories, no starting block, ...). The background gives the status in the
+  // state of its Nodus part; nothing a node says is put in as markup.
+  let nodesBox, nodesBanner;
+  function showNodes(state) {
+    const status = state?.isUnlocked ? state.nodus?.nodes ?? null : null;
+    const panel = document.getElementById('device-panel');
+    if (!status || !panel) { nodesBox?.remove(); nodesBox = undefined; nodesBanner?.clear(); return; }
+    if (!nodesBox?.element.isConnected) nodesBox = mountNodesBox({ doc: document, root: panel });
+    nodesBox.update(status);
+    nodesBanner ??= createNetworkNotice({ doc: document });
+    nodesBanner.show(networkNotice(status));
+  }
   async function refresh() {
     const previousNetworks = ui.state?.networks;
     let state = await ui.refresh();
     if (disposed) return;
+    showNodes(state);
     if (state.isUnlocked && page === 'chain-history' && previousNetworks &&
       previousNetworks[receiveNetwork] !== state.networks?.[receiveNetwork]) {
       await ui.loadSolanaTronHistory(receiveNetwork); state = ui.state;
@@ -283,6 +298,7 @@ export async function mountWalletPage({ document = globalThis.document, window =
           }, { renderAfter: false });
         },
       });
+      showNodes(ui.state);
       return;
     }
     openScreen?.dispose(); openScreen = undefined;

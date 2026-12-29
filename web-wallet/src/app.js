@@ -52,7 +52,8 @@ import { createNodusClient, NODUS_CONNECT_BOUND_MS, isNodusBusy } from './nodus/
 import { nodusHistoryRow, nodusHistoryStatus, NODUS_HISTORY_LIMIT } from './nodus/history.js';
 import { parseNameOf } from './nodus/names.js';
 import { keepBusyEnvelope, canResubmit, dropSettledEnvelope, resubmitKept, busyReadyText } from './nodus/resubmit.js';
-import { updateNoticeOf, createUpdateNotice } from './nodus/update-notice.js';
+import { updateNoticeOf, createUpdateNotice, updateNoticeOfNodeList, createNetworkNotice } from './nodus/update-notice.js';
+import { createNodeList, networkNotice, sendingWaits, mountNodesBox, deleteNodeStore } from './nodus/node-book.js';
 import { parseRulesetCompat, pinnedTokens, faucetAvailable, claimTestnetCoins } from './adapters/nodus.js';
 import { netLevelFor, netStatusView } from './net-status.js';
 // The session log (memory only, cleared on lock; the Logs page).
@@ -116,6 +117,9 @@ let cellframeDerivation, cellframeReader, nodusDerivation;
 // The NODUS send module's client for the open wallet (src/nodus/client.js);
 // only ever set when nodusSendModuleFactory is not null.
 let nodusClient;
+// The node list of the open wallet, its box in Device & settings, the banner of its states, and whether it
+// says sending waits (see THE NODE LIST below).
+let nodeList, nodeListFor, nodesBox, networkBanner, nodesHeld = false;
 // Bumped whenever the claim offer must be re-read or withdrawn; a status read
 // started under an older value is dropped (refreshClaim).
 let claimCheck = 0;
@@ -1302,7 +1306,7 @@ let nodusPins = [], nodusPinsKnown = false;
 function setNodusReady(ready, { reselect = true, keepRead = false } = {}) {
   nodusPins = ready ? pinnedTokens(nodusClient) : [];
   nodusPinsKnown = ready && nodusClient?.tokenable === true;
-  const network = nodusNetworkFor(ready, { module: NODUS_HAS_MODULE, tokens: nodusPins });
+  const network = nodusNetworkFor(ready, { module: NODUS_HAS_MODULE, tokens: nodusPins, holdSending: nodeList ? sendingWaits(nodeList.status()) : false });
   if (receiveOnlyNetworks[NODUS_ASSET.chain] === network) return;
   receiveOnlyNetworks[NODUS_ASSET.chain] = network;
   // Messages (Connect site) shows "Send NODUS" in a chat only while NODUS can send; the web wallet page has no listener.
@@ -1311,6 +1315,45 @@ function setNodusReady(ready, { reselect = true, keepRead = false } = {}) {
   if (!ready) { claimCheck++; portfolio.setAction(NODUS_ASSET.chain, undefined); portfolio.setAction(NODUS_ASSET.chain, undefined, 'faucet'); hideStaking(); hideName(); }
   portfolio.setNetwork(NODUS_ASSET.chain, network, { keepRead });
   if (reselect && wallet && $('chain').value === NODUS_ASSET.chain) selectChain();
+}
+// THE NODE LIST (docs/plans/approved/2026-12-29-wallet-node-list.md, src/nodus/node-book.js): the nodes this wallet
+// learned from the chain, which of them it connects to, what it shows about it. One list for each open wallet; it is
+// made when the first connection of that wallet starts and ends with the lock. The light client behind it is opened
+// only after the wallet is connected (connectNodus), never before the first screen.
+function renderNodeList() {
+  const status = nodeList?.status() ?? null;
+  networkBanner ??= createNetworkNotice();
+  const notice = status ? networkNotice(status) : null;
+  // "Update your wallet" is the update banner's (Reload button); every other state has the plain banner
+  networkBanner.show(notice && notice.level !== 'update' ? notice : null);
+  if (status?.updateRequired) updateNotice.show(updateNoticeOfNodeList(status));
+  const panel = $('device-panel');
+  if (panel && nodusSendModuleFactory) { nodesBox ??= mountNodesBox({ root: panel }); nodesBox.update(status); }
+  // case 5: sending waits (the send fields close with the text of the case)
+  const hold = status ? sendingWaits(status) : false;
+  if (hold !== nodesHeld) { nodesHeld = hold; if (nodusClient?.state === 'ready') setNodusReady(true, { keepRead: true }); }
+}
+function ensureNodeList(source) {
+  if (nodeList && nodeListFor === source) return;
+  void nodeList?.stop();
+  nodeListFor = source;
+  // A wallet that is not saved on this device keeps the list in memory only (decision 2026-10-02).
+  const list = nodeList = createNodeList({
+    saved: activitySession !== null,
+    serverFingerprint: () => nodusClient?.serverFingerprint() ?? '',
+    log: (line, options) => sessionLog.log('net', line, options),
+    onChange: () => { if (nodeList === list) renderNodeList(); },
+    // two signed histories: a connection that is, or may be redialled, at a learned node is closed; the new client
+    // takes entry nodes only (its attempt reads the lock first)
+    onLocked: ({ recycle }) => { if (nodeList === list && recycle) nodusClient?.lock(); },
+  });
+  void list.start();
+}
+function endNodeList() {
+  const list = nodeList; nodeList = undefined; nodeListFor = undefined; nodesHeld = false;
+  void list?.stop();
+  nodesBox?.remove(); nodesBox = undefined;
+  networkBanner?.clear();
 }
 // Lock order lives in the client (src/nodus/client.js lock): stop the queue ->
 // C cancel flag -> close the WebSocket -> zero module memory -> release.
@@ -1405,6 +1448,9 @@ window.addEventListener('online', () => { if (!expireIdle()) resumeCheck('networ
 // itself) or a lost ready connection end the client.
 async function startNodusSend(source, address) {
   stopNodusSend();
+  // The list is read from the device in the background: this connection takes whatever it holds at the time
+  // (built-in nodes alone until it is read) and never waits for it.
+  ensureNodeList(source);
   let wasReady = false;
   // Each connection step of this client goes to the session log as
   // "attempt N · <step> <ms> ok|failed|timed out" (N = retries since the
@@ -1483,6 +1529,8 @@ async function startNodusSend(source, address) {
 const updateNotice = createUpdateNotice();
 async function refreshUpdateNotice(client) {
   if (!client.compatReadable) return;
+  // A learned node alone cannot cause the notice (plan 5.2): the answer counts only from a node the wallet came with.
+  if (nodeList && !nodeList.isEntry(client.serverFingerprint())) return;
   let notice;
   try {
     notice = updateNoticeOf(parseRulesetCompat(await client.rulesetCompat()));
@@ -1508,6 +1556,10 @@ async function connectNodus(source, address, client, markReady) {
     if (!current()) return;
     markReady(); nodusRetries = 0;
     source.nodusClient = client;
+    // The wallet is usable: now the light client may open (it checks the chain forward, reads the node list,
+    // tests untested nodes) and the list is looked at again every 24 hours while the wallet stays open.
+    void nodeList?.afterReady({ fingerprint: client.serverFingerprint() });
+    nodeList?.watch();
     setNetStatus('connected');
     $('nodus-address-status').textContent = '';
     setNodusReady(true);
@@ -2089,6 +2141,8 @@ function lock(event) {
   // Extensions close before the NODUS client (stopNodusSend raises
   // nodusClosing first), then the cross-site mark is dropped.
   stopNodusSend({ reselect: false }); nodusRetries = 0;
+  // the light client, its Web Lock and its store go with the wallet
+  endNodeList();
   siteLock.stop(); walletFresh = false; ownIdentity = { addresses: {} };
   portfolio.clear();
   phraseFields.clear(); clearReveal();
@@ -3272,6 +3326,11 @@ $('vault-delete').onclick = async () => {
     // An extension holding that history open in THIS tab (Messages on the
     // Nodus Connect page) closes it first, so the delete is not blocked.
     if (previous) raise('vaultDeleting');
+    // The light store of this site (the chain's blocks and the node list) goes with the saved wallet (plan 6.3).
+    // The open wallet's own light client lets go of it first; a store held by another tab is deleted when that
+    // tab lets go, as the message history is.
+    const ending = nodeList; endNodeList();
+    await (ending ? ending.forgetDevice() : deleteNodeStore()).catch(() => {});
     const messages = await withActivityLock(async () => {
       if (localStorage.getItem(VAULT_KEY) !== previous) throw new Error('Saved wallet changed before deletion.');
       localStorage.removeItem(VAULT_KEY); localStorage.removeItem(ACTIVITY_KEY); localStorage.removeItem(BALANCES_KEY); localStorage.removeItem(HISTORY_KEY); localStorage.removeItem(ADDRESS_BOOK_KEY); localStorage.removeItem(IDENTITY_KEY); localStorage.removeItem(SESSION_OWNER_KEY);

@@ -990,11 +990,20 @@ export class Light {
     this.#loaded = await this.#store.load();
     this.#trusted = this.#loaded.summary ?? this.#trusted;
     this.#alive();
-    // a reader never has a wait or an unsaved record (it writes nothing), so the
-    // object is freed without force like everywhere but close()
-    await this.#main.clientFree(false);
-    await this.#loadRows(this.#main);
-    await this.#readerClient({ sticky });
+    if (!this.#main || this.#main.closed) {
+      // the module was freed by release(): the lock is read from the store's
+      // rows alone, no module is made for it
+      const storeLocked = (await this.#store.readLock()).uncleared > 0;
+      this.#alive();
+      this.#locked = sticky ? (storeLocked || this.#locked) : storeLocked;
+      this.#state = this.#locked ? NETWORK_STATE.LOCKED : NETWORK_STATE.BEING_CHECKED;
+    } else {
+      // a reader never has a wait or an unsaved record (it writes nothing), so the
+      // object is freed without force like everywhere but close()
+      await this.#main.clientFree(false);
+      await this.#loadRows(this.#main);
+      await this.#readerClient({ sticky });
+    }
     // the holder cleared: the page empties its list of learned nodes (4.4)
     if (!sticky && !this.#locked) this.#opts.onCleared?.({ number: this.#loaded.clearNumber ?? 0 });
   }
@@ -1289,6 +1298,11 @@ export class Light {
   // the header h + 1 raises it, so a caller that reads it afterwards would make
   // "too old" unreachable.
   newestVerified() { return this.#trusted ? this.#trusted.height : 0; }
+
+  // Seconds between the newest trusted block's time and the clock of this object (the one place the clock is read,
+  // #now); null while no block is trusted. Negative when the block is ahead of the clock. The wallet checks on
+  // opening only when this is an hour or more (plan 6.5); the node book itself reads no clock.
+  trustedAgeSeconds() { return this.#trusted ? this.#now().seconds - this.#trusted.time : null; }
 
   status() {
     return {

@@ -47,6 +47,8 @@ const ENTRY_POINTS = [
   'nsw_offline_build', 'nsw_built_env', 'nsw_built_env_len', 'nsw_built_intent', 'nsw_built_wire', 'nsw_built_chain',
   'nsw_built_recipient', 'nsw_built_amount', 'nsw_built_fee', 'nsw_built_change', 'nsw_built_expiry', 'nsw_built_n_in',
   'nsw_built_in', 'nsw_net_reset', 'nsw_net_set_chain', 'nsw_net_add_endpoint', 'nsw_net_add_pin', 'nsw_unlock',
+  // one key per address, replaceable between two attempts, and the key hash of the connected node (W1)
+  'nsw_net_add_server', 'nsw_net_replace', 'nsw_server_fp',
   // the split unlock: identify (local) and connect (network)
   'nsw_identify', 'nsw_connect',
   'nsw_site_message_alloc', 'nsw_site_sign_message', 'nsw_site_signature', 'nsw_site_public_key',

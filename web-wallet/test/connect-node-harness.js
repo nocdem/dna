@@ -46,6 +46,12 @@ const PRODUCTION_MARKER_PIN = '03499d1fae35f9e9aaf60a1c3f18d8c7d1ffa49f2c65bd4b6
 const NETWORK_OBJECT = new RegExp(
   `chainId\\s*:\\s*(["'\`])${PRODUCTION_CHAIN_ID}\\1\\s*,\\s*scheme\\s*:\\s*(["'\`])wss\\2\\s*,\\s*endpoints\\s*:\\s*\\[[^\\]]*\\]\\s*,\\s*pins\\s*:\\s*\\[[^\\]]*\\]`, 'g');
 
+// The built-in nodes as the node book reads them (src/nodus/send-module.js NODUS_BUILT_IN, generated from
+// shared/networks/nodus-testnet.json): every attempt of the shipped page takes its addresses from THIS object, so
+// it is replaced as well, by the one local node.
+const BUILT_IN_OBJECT = new RegExp(
+  `chainId\\s*:\\s*(["'\`])${PRODUCTION_CHAIN_ID}\\1\\s*,\\s*clearNumber\\s*:\\s*\\d+\\s*,\\s*examinedHeight\\s*:\\s*\\d+\\s*,\\s*ownerAddresses\\s*:\\s*Object\\.freeze\\(\\[[^\\]]*\\]\\)\\s*,\\s*entries\\s*:\\s*Object\\.freeze\\(\\[[^\\]]*\\]\\)`, 'g');
+
 export function nodeEnvOrExit() {
   const read = (name, file) => process.env[name] || (process.env[file] ? readFileSync(process.env[file], 'utf8').trim() : null);
   const wsPort = Number(process.env.NODUS_TEST_WS_PORT), nodeFp = read('NODUS_TEST_NODE_FP', 'NODUS_TEST_NODE_FP_FILE'), chainId = read('NODUS_TEST_CHAIN_ID', 'NODUS_TEST_CHAIN_ID_FILE');
@@ -85,13 +91,16 @@ function walk(directory) {
 // Returns the list of patched files.
 export function patchNetwork(directory, env) {
   const replacement = `chainId:${JSON.stringify(env.chainId)},scheme:"wss",endpoints:[{host:"127.0.0.1",port:${env.caddyPort}}],pins:[${JSON.stringify(env.nodeFp)}]`;
+  const builtIn = `chainId:${JSON.stringify(env.chainId)},clearNumber:0,examinedHeight:0,ownerAddresses:Object.freeze([]),entries:Object.freeze([Object.freeze({label:"LOCAL",host:"127.0.0.1",port:${env.caddyPort},pin:${JSON.stringify(env.nodeFp)},web:!0})])`;
   const patched = [];
   for (const path of walk(directory).filter(file => /\.m?js$/.test(file))) {
     const text = readFileSync(path, 'utf8');
     const found = [...text.matchAll(NETWORK_OBJECT)].length;
-    if (found === 0) continue;
-    if (found !== 1) throw new Error(`Network replacement: ${found} network objects in ${path}, expected exactly one.`);
-    writeFileSync(path, text.replace(NETWORK_OBJECT, () => replacement));
+    const foundBuiltIn = [...text.matchAll(BUILT_IN_OBJECT)].length;
+    if (found === 0 && foundBuiltIn === 0) continue;
+    if (found > 1) throw new Error(`Network replacement: ${found} network objects in ${path}, expected exactly one.`);
+    if (foundBuiltIn > 1) throw new Error(`Network replacement: ${foundBuiltIn} built-in node lists in ${path}, expected exactly one.`);
+    writeFileSync(path, text.replace(NETWORK_OBJECT, () => replacement).replace(BUILT_IN_OBJECT, () => builtIn));
     patched.push(path);
   }
   if (patched.length === 0) throw new Error('Network replacement: the shipped network object (chain id, scheme "wss", endpoints, pins) was found in no file; the module source changed or the build is not the shipped one.');

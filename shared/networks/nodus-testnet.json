@@ -1,0 +1,20 @@
+{
+  "name": "nodus-testnet",
+  "chainId": "a48d1a785500a1cdecd739ecd53ef0e95b1dc4a7a300f49176a7fa25ae176114",
+  "clearNumber": 0,
+  "examinedHeight": 0,
+  "ownerAddresses": [
+    "8eff7f418ab7a4432118ff99e21f2c3d1baf186200c148a3bba7d274499386ac970e267a9c9b3bbc05bfff1c62a72d63f72a555db780feeaaad4fb49ba9f7b89",
+    "7a145ade5e99b16fbf04f23e590928a6cd21d1d38c39a8719924ec381b9d1b2123d999b4a7c6f459fe631f1595ae50a49c67918a870829b972eb2d95287ed2fd"
+  ],
+  "ownerAddressesNote": "Read from the live chain by main on 2026-12-29 (validator list asked of 75.119.141.51, explorer tip 1513187; tasks/node-list/owners-1513187.md): the first owns the validators of EU-1 to EU-5, US-1 and EU-6, the second an active validator and, by its prefix, the storage owner of plan 2.4.",
+  "entries": [
+    { "label": "EU-5", "host": "164.68.116.180", "pin": "a7b23e52f02af2d2f526d58c741bb405825af8e31d753dc670b9c94cc01d2401fc7ecb8ddbdc1f33fe0bda0a365580e905d5f23c1be51d38c3d6055f5faa5ae6", "web": true },
+    { "label": "US-1", "host": "154.38.182.161", "pin": "03499d1fae35f9e9aaf60a1c3f18d8c7d1ffa49f2c65bd4b6a531bdf8ef92c21c90bf5e64f29fb0b9f689ac20e7dc9df418784c788ffc43c735c9b38253038e0", "web": true },
+    { "label": "EU-1", "host": "161.97.85.25", "pin": "fd429639366cbc41d98db7603d51166ed5542d2d161cf69ff1ab6dbe80176197dca892177f95cdb4757073531588bf63c7d3b91f6f016e0035272068de74b35c", "web": true },
+    { "label": "EU-2", "host": "156.67.24.125", "pin": "16af3eaa620ab5d239ca63abd01943c7b1a8580a3c0204ec8a093bf7992c79df073b8ac0cacb4f01d6155fff97ef85a908dae4a044f70c1d523da1f43ce09dd7", "web": true },
+    { "label": "EU-3", "host": "156.67.25.251", "pin": "04cdf00b3c37782b7df02fc0f71ba3b74893a60cbb800369d9ee6e97c46dd3edaf31ddf6cb29798c6e8e603d4c0dbb18e24f9d8f30c7adaeefad078f2225a659", "web": true },
+    { "label": "EU-4", "host": "164.68.105.227", "pin": "681c12a60cae6956d1c7a1b8c75b08594961888e0d8319882fee4c94ce77b55fd7c1daee065caaacee6c28fb4f69226d1bca716a7be34e831604c88c4cbc6298", "web": true },
+    { "label": "EU-6", "host": "75.119.141.51", "pin": "6573f74c177c9d97ba784e9607b487125f973f71026931e522051d9ba6fe713a3dcadce98d4ad2e6eb854c56f6717918fbc1691b39b7adb15cc577b138213466", "web": false }
+  ]
+}

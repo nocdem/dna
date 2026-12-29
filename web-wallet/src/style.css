@@ -994,6 +994,16 @@ textarea.roles-paste { font-family: var(--mono); font-size: 11px; line-height: 1
 .update-notice-details { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 .update-notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
 .update-notice-actions button { margin: 0; padding: 9px 14px; }
+/* The node list (src/nodus/node-book.js): the banner for its states uses the update notice above (the same page
+   position, no buttons); two signed histories and a missing starting block are red like a page that cannot build. */
+.update-notice[data-level="locked"], .update-notice[data-level="no-start"] { border-bottom-color: var(--red); }
+/* The box "Nodus nodes" in Device & settings: the node in use, how many are known, the last checked block. */
+.nodus-nodes-box { margin: 18px 0 0; padding: 12px 0 0; border-top: 1px solid var(--line, #33372e); }
+.nodus-nodes-box h4 { margin: 0 0 8px; }
+.nodus-nodes-rows { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
+.nodus-nodes-rows dt { color: var(--muted); }
+.nodus-nodes-rows dd { margin: 0; overflow-wrap: anywhere; }
+.nodus-nodes-notice:empty { display: none; }
 
 /* Network choices share profile groups; amounts and asset rows stay separate. */
 .portfolio-networks, .portfolio-filters { display: flex; flex-direction: column; align-items: stretch; }

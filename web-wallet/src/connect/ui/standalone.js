@@ -27,6 +27,8 @@ import { normalizePhrase, validateNodusPhrase } from '../../recovery.js';
 import { nodusSendModuleFactory } from '../../nodus/send-module.js';
 import { createNodusClient, NODUS_CONNECT_BOUND_MS } from '../../nodus/client.js';
 import { sessionLog, stepLog } from '../../session-log.js';
+import { createNodeList, networkNotice } from '../../nodus/node-book.js';
+import { createNetworkNotice, NODE_TEXTS } from '../../nodus/update-notice.js';
 import { deriveNodusAddress, nodusSigningSeed } from '../../nodus/derive.js';
 import { mountMessages, openMessages, resetMessages, walletExtension } from './messages.js';
 import { el } from './dom.js';
@@ -36,6 +38,20 @@ const IDLE_MS = 10 * 60 * 1000;          // src/app.js idle lock
 const SCREENS = ['nc-start', 'nc-unlock-form', 'nc-words-form', 'nc-create-form', 'nc-open'];
 
 let client, opening = 0, sessionRelease, idleTimer, idleDeadline = 0, newPhraseText;
+// The node list of the open page (src/nodus/node-book.js): made when the page opens, ended with the lock. Its states
+// (two signed histories, no starting block, ...) show in one banner at the top of the page.
+let nodeList, networkBanner, endedByHistories = false;
+function renderNodeList() {
+  networkBanner ??= createNetworkNotice();
+  const status = nodeList?.status();
+  const notice = status ? networkNotice(status) : null;
+  networkBanner.show(notice);
+}
+function endNodeList() {
+  const list = nodeList; nodeList = undefined;
+  void list?.stop();
+  networkBanner?.clear();
+}
 // The connection attempt the session log's step lines carry (connectLoop).
 let connectAttempt = 1;
 
@@ -67,6 +83,7 @@ function lock(reason = 'Messages locked.') {
   resetMessages();
   const c = client; client = undefined;
   try { c?.lock(); } catch { /* the rest of the lock must still run */ }
+  endNodeList();
   newPhraseText = undefined;
   for (const id of ['nc-password', 'nc-words', 'nc-new-words-check']) $(id).value = '';
   $('nc-new-words').replaceChildren();
@@ -104,6 +121,7 @@ async function open(getPhrase, { persistent, isFresh }) {
   resetMessages();
   try { leftClient?.lock(); } catch { /* nothing left to do */ }
   const run = ++opening;
+  endedByHistories = false;
   status('Opening Messages…');
   let seed, built;
   const superseded = () => {
@@ -122,6 +140,18 @@ async function open(getPhrase, { persistent, isFresh }) {
     const address = await deriveNodusAddress(phrase);
     if (superseded()) return;
     connectAttempt = 1;
+    // The node list: its book is read from the device in the background; the connection takes the built-in nodes
+    // until it is read and never waits for it. A page that opened with typed or new words keeps nothing.
+    endNodeList();
+    const list = nodeList = createNodeList({
+      saved: persistent,
+      log: (line, options) => sessionLog.log('net', line, options),
+      onChange: () => { if (nodeList === list) renderNodeList(); },
+      // two signed histories: a connection that is, or may be redialled, at a learned node ends the page's client
+      serverFingerprint: () => client?.serverFingerprint() ?? '',
+      onLocked: ({ recycle }) => { if (nodeList === list && recycle) { endedByHistories = true; built?.lock(); } },
+    });
+    void list.start();
     built = createNodusClient({
       factory: nodusSendModuleFactory,
       // Connection steps -> the session log ("attempt N · connect …").
@@ -133,7 +163,13 @@ async function open(getPhrase, { persistent, isFresh }) {
       // An attempt past the CONNECT WATCHDOG bound (src/nodus/client.js
       // NODUS_CONNECT_BOUND_MS) locks the client too, so it ends the page as
       // well: this page keeps no recovery words to make a new client from.
-      onState: next => { if (built === client && (next === 'error' || next === 'locked')) lock('The connection to the network was lost. Unlock again to continue.'); }
+      onState: next => {
+        if (built === client && (next === 'error' || next === 'locked')) {
+          // two signed histories ended the connection: say that, not "lost"
+          const why = endedByHistories ? `${NODE_TEXTS.locked} Unlock again to continue.` : 'The connection to the network was lost. Unlock again to continue.';
+          lock(why);
+        }
+      }
     });
     seed = nodusSigningSeed(phrase);
     // LOCAL FIRST: the identity only (no session); Messages opens from what
@@ -167,7 +203,12 @@ async function connectLoop(run, built) {
     connectAttempt = attempt + 1;
     try {
       await built.connectNetwork();
-      if (run === opening && built === client) walletExtension.nodusReady({ client: built });
+      if (run === opening && built === client) {
+        walletExtension.nodusReady({ client: built });
+        // the page is usable: now the light client may open and the list is learned
+        void nodeList?.afterReady({ fingerprint: built.serverFingerprint() });
+        nodeList?.watch();
+      }
       return;
     } catch {
       if (run !== opening || built !== client || !built.identified) return;

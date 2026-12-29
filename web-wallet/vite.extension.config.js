@@ -28,6 +28,7 @@ const wasm = [
   ['src/pq/soqu-sign.js', './mldsa44-sign.wasm', 'src/pq/mldsa44-sign.wasm'],
   ['src/pq/algorand-sign.js', './algorand-sign.wasm', 'src/pq/algorand-sign.wasm'],
   ['src/nodus/send.js', 'send.wasm', 'src/nodus/send.wasm'],
+  ['src/nodus/light-module.js', 'light.wasm', 'src/nodus/light.wasm'],
   ['src/nodus/derive.js', './mldsa87.wasm', 'src/nodus/mldsa87.wasm'],
   ['src/pq/sign.js', './mldsa87-sign.wasm', 'src/pq/mldsa87-sign.wasm'],
   ['src/pq/ixios/verify.js', './mldsa87-verify.wasm', 'src/pq/ixios/mldsa87-verify.wasm'],

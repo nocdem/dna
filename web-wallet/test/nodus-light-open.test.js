@@ -212,6 +212,33 @@ test('a reader tab: the lock is sticky after locked and advanced, the store deci
   await holder.light.close();
 });
 
+// The page frees the module after each round (node-book.js); a reader that has none must go on following the lock.
+// BEFORE: the message handler called the freed module and failed, so 'cleared' never lifted the lock.
+test('a reader tab whose module was released follows advanced and cleared from the store alone', opts, async () => {
+  const store = await newStore();
+  const t = tabs();
+  const holder = await makeLight({ store, saved: true, ...t }, { tip: { '*': 20 } });
+  await holder.light.open();
+  const cleared = [];
+  const reader = await makeLight({ store, saved: true, onCleared: i => cleared.push(i.number), ...t }, { tip: { '*': 20 } });
+  await reader.light.open();
+  assert.equal((await reader.light.release()).released, true);
+  const peer = new t.BroadcastChannel(`nodus.light.${CHAIN}`);
+  peer.postMessage({ type: 'locked' });
+  await sleep0();
+  peer.postMessage({ type: 'advanced', height: 18 });
+  await sleep0();
+  assert.equal(reader.light.status().locked, true, 'still sticky');
+  assert.equal(reader.light.status().liveInstances, 0, 'no module was made for it');
+  peer.postMessage({ type: 'cleared' });
+  await sleep0();
+  assert.equal(reader.light.status().locked, false);
+  assert.equal(cleared.length, 1);
+  peer.close();
+  await reader.light.close();
+  await holder.light.close();
+});
+
 test('a wallet that is not saved takes no Web Lock and still hears the locked message', opts, async () => {
   const t = tabs();
   const a = await makeLight({ saved: false, ...t }, { tip: { '*': 20 } });

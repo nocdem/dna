@@ -6,6 +6,7 @@ import { CHAINS, CELLFRAME } from '../../../src/config.js';
 import { endpointUrl } from '../../../src/rpc-transport.js';
 import { CPUNK_ASSET } from '../../../src/portfolio.js';
 import { NODUS_TOKEN_ID, NODUS_ASSET, nodusNetworkFor } from '../../../src/nodus/network.js';
+import { sendingWaits } from '../../../src/nodus/update-notice.js';
 import { IXIOS_NETWORK, IXIOS_ASSET } from '../../../src/pq/ixios/network.js';
 import { PQ_NETWORKS, PQ_ENTRIES, PQ_NATIVE_WORD_CHAINS, isPqChain } from '../../../src/pq/networks.js';
 import { setNetworkSelectOptions } from '../../../src/network-groups.js';
@@ -102,7 +103,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     page.append(back, panel); $('wallet-open').append(page);
   }
   const message = text => { status.textContent = text; status.className = 'result'; sessionLog.log('wallet', text); };
-  const networkDefinitions = () => ({ nodus: nodusNetworkFor(ui.state.nodus?.state === 'ready', { module: true, tokens: ui.state.nodus?.tokens }), ...CHAINS, cellframe: CELLFRAME,
+  const networkDefinitions = () => ({ nodus: nodusNetworkFor(ui.state.nodus?.state === 'ready', { module: true, tokens: ui.state.nodus?.tokens, holdSending: sendingWaits(ui.state.nodus?.nodes) }), ...CHAINS, cellframe: CELLFRAME,
     // Ethereum and BNB Smart Chain on a test network: that network's coin, chain id, endpoint and explorer, no tokens.
     ...Object.fromEntries(EVM_FAMILIES.map(chain => {
       const test = EVM_NETWORKS[evmKey(chain, selectedNetwork(chain).id)];

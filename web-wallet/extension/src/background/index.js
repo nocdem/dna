@@ -435,6 +435,9 @@ export async function createBackground({ storage = chrome.storage.local, alarms 
       // A queued sealed write must land before the delete removes the record, never after it.
       await connectedSites.flush().catch(() => {}); await connectedSites.forgetRevocations();
       await vaultStore.deleteVault(); permissions.controller.clearState(); permissions.setAccounts([]); await store.flush();
+      // The light store (the chain's blocks and the node list) goes with the saved wallet (plan 6.3), after the Nodus
+      // session ended; a failure is logged and never stops the deletion of the wallet.
+      await nodus.forgetLightStore?.();
     },
     setLocked: () => lockCoordinator.lock(),
     submitPasswordOrEncryptionKey: async ({ password }) => {

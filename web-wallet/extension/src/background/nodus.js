@@ -5,6 +5,7 @@ import { debugLog, errorFields, stopwatch } from '../../../src/debug-log.js';
 import { createChainHistory } from './chain-history.js';
 import { createSharedVaults } from './shared-vaults.js';
 import { nodusSendModuleFactory } from '../../../src/nodus/send-module.js';
+import { createNodeList, deleteNodeStore } from '../../../src/nodus/node-book.js';
 import { deriveNodusAddress } from '../../../src/nodus/derive.js';
 import * as adapter from '../../../src/adapters/nodus.js';
 import { readCpunk } from '../../../src/adapters/cpunk.js';
@@ -40,11 +41,15 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     try { onClientClosing?.(client); }
     catch { log.log('messages', 'Messages could not finish closing.', { error: true }); }
   }
+  // The end of the last session's node list (its light client and its store close), awaited before the store is deleted.
+  let endingNodeList;
   function lock() {
     onLock?.();
     const previous = session; session = undefined;
     if (!previous) { log.clear(); return; }
     clearTimeout(previous.retryTimer); previous.retryTimer = undefined;
+    // the light client, its Web Lock and its store go with the wallet
+    endingNodeList = previous.nodeList?.stop() ?? endingNodeList; previous.nodeList = undefined;
     stopQuarantineTimer(previous);
     // Let the client reject its queue as locked before aborting read requests.
     closeConnect(previous.client);
@@ -179,6 +184,10 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
         if (state === 'ready') {
           wasReady = true; s.retries = 0; makeAccount(s); onClient?.(client);
           track(s);
+          // The wallet is connected: now the light client may open, check forward and learn the node list; the
+          // list is looked at again every 24 hours while the wallet stays unlocked.
+          void s.nodeList?.afterReady({ fingerprint: client.serverFingerprint() });
+          s.nodeList?.watch();
         }
         else if (wasReady && ['error', 'locked'].includes(state)) {
           s.stopTracking?.(); s.stopTracking = undefined;
@@ -238,6 +247,18 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     const s = { abort: new AbortController(), rows: [], quarantined: [], activityBlocked: false, retries: 0, settled: { claim: 0, other: 0 },
       releasedQuarantine: new Set(), quarantineReadAt: -Infinity, reviews: new Map(), networkActivities: new Map(), assertReady, id, identity: { addresses: {} } };
     session = s;
+    // The node list (src/nodus/node-book.js). The extension's wallet is always a saved wallet, so the book and the
+    // light store live on the device. The book is read in the background; the first connection takes whatever it
+    // holds (built-in nodes alone until it is read) and never waits for it. Two signed histories found: a
+    // connection that is, or may be redialled, at a learned node is closed and made again with entry nodes only.
+    s.nodeList = createNodeList({
+      saved: true,
+      serverFingerprint: () => s.client?.serverFingerprint() ?? '',
+      log: (line, options) => log.log('net', line, options),
+      onChange: () => changed(s),
+      onLocked: ({ recycle }) => { if (recycle && session === s && s.client) s.client.lock(); },
+    });
+    void s.nodeList.start();
     s.client = newClient(s);
     try {
       const combined = signal ? AbortSignal.any([signal, s.abort.signal]) : s.abort.signal;
@@ -837,11 +858,24 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       // src/app.js:2689: use the unchanged recovery message for testnets too.
       return message ?? 'Unreadable local history discarded; readable records and their held coins were kept. Check the account explorer before resending any previous payment.';
     },
+    // The saved wallet is deleted: so is the light store of the extension (plan 6.3). The session has ended (the vault
+    // deletion locks the wallet first), so its light client no longer holds the store. Never throws: a failure is logged.
+    async forgetLightStore() {
+      try {
+        if (session) lock();
+        // the list of the session that just ended lets go of the store first: a deletion beside an open
+        // connection is refused
+        await endingNodeList;
+        await deleteNodeStore();
+      } catch (error) { debugLog('nodus', 'light-store-delete-failed', errorFields(error)); }
+    },
     getState() { return { state: session?.retryTimer ? 'connecting' : session?.client.state ?? 'locked', connection: session?.connection ?? 0, tokens: nodusTokens(session?.client.tokenPins()), historyReadable: session?.client.historyReadable ?? false,
       stakeable: session?.client.stakeable ?? false, nameable: session?.client.nameable ?? false, registrable: session?.client.registrable ?? false,
       claimable: session?.client.claimable ?? false, vaultable: session?.client.vaultable ?? false,
       evmBuildable: session?.client.evmBuildable ?? false, evmReadable: session?.client.evmReadable ?? false,
       publicKey: session?.client.publicKey ? `0x${session.client.publicKey}` : undefined,
+      // The node list's status for the box "Nodus nodes" and the notices (src/nodus/node-book.js status()); null while locked.
+      nodes: session?.nodeList?.status() ?? null,
       // src/app.js:2559: recovery is offered only for the unlock-time read problem or quarantine.
       activityError: session?.activityBlocked ? session.activityError : [...(session?.networkActivities.values() ?? [])].find(activity => activity.blocked)?.error() ?? '', quarantinedCount: session?.quarantined.length ?? 0,
       // The own chain name kept from the last use, shown at once as an unconfirmed name until a lookup answers (the

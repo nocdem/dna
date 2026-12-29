@@ -176,6 +176,10 @@
 //                                is below it has not voted the EVM in, and
 //                                neither group is offered (the panel stays
 //                                hidden) for this session.
+//     serverFingerprint()      OPTIONAL: the key hash (128 hex) of the node the
+//                                session is connected to now, '' when none;
+//                                the client's serverFingerprint() hands it on
+//                                while the client is 'ready'.
 //     tick()                   Keepalive ping (the thread-less stand-in for
 //                                nodus_client.c's 60 s read-thread ping; the
 //                                server drops an idle session at 180 s).
@@ -400,9 +404,12 @@ const lockedError = () => new Error('Wallet is locked.');
 // an attempt has failed. Now one attempt — identify / unlock (module load
 // + identity, unlock also the session and rule-set check), or
 // connectNetwork (session + rule-set check) — must settle within this bound.
-// 30 s is the operator's choice (2026-10-07); the module's own steps are
-// bounded by the 5 s connect timeout of nodus_client.c, so a healthy attempt
-// that walks several nodes still fits. Past it the attempt has TIMED OUT:
+// 30 s is the operator's choice (2026-10-07). An attempt takes THREE addresses
+// (src/nodus/node-book.js) and the module waits at most 4 s for the connection
+// and 4 s for the handshake of each (nodus-send-wasm.c NSW_CONNECT_TIMEOUT_MS),
+// so three silent addresses use 24 s and a healthy attempt fits; the next
+// attempt (connectNetwork again, or a new client) takes three other addresses.
+// Past the bound the attempt has TIMED OUT:
 // the client locks itself (lock() below: the call in flight is abandoned —
 // the module serialises every call through one queue and a hung call holds
 // it, so the same client cannot be tried again) and the attempt rejects
@@ -822,6 +829,10 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     get fingerprint() { return fingerprint; },
     get chainId() { return chainId; },
     get publicKey() { return publicKey; },
+    // The key hash (128 hex) of the node the session is connected to NOW, '' when the client is not ready or the
+    // module cannot say (OPTIONAL module.serverFingerprint). The page tells an entry node from a learned one by it
+    // (src/nodus/node-book.js).
+    serverFingerprint() { return !stopped && module && state === 'ready' && typeof module.serverFingerprint === 'function' ? module.serverFingerprint() : ''; },
     // Always user class: its only caller runs it after the user approved the window.
     siteSignMessage: ({ origin, message } = {}, options) => {
       if (stopped) return Promise.reject(lockedError());

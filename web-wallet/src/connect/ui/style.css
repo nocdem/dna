@@ -53,6 +53,10 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
 .small { padding: 6px 11px; font-size: .8rem; }
 .hint { color: var(--muted); font-size: .9rem; }
+/* The banner of the node list's states (src/nodus/update-notice.js createNetworkNotice): in the page flow at the top. */
+.update-notice { margin: 0; padding: 12px 16px; border-bottom: 2px solid #f2c896; background: #1c2319; color: var(--text); font-size: 13px; line-height: 1.5; }
+.update-notice[data-level="locked"], .update-notice[data-level="no-start"] { border-bottom-color: #f28b82; }
+.update-notice-text { margin: 0; font-weight: 600; }
 .notice { font-size: .85rem; padding: 10px 12px; border-left: 2px solid var(--lime); background: #d5f99808; }
 #nc-open { padding: 16px; }
 #nc-open > h1 { font-size: 1.2rem; }

@@ -2555,6 +2555,13 @@ int nsw_claim_offline_build(const char *chain_hex) {
  *    NODUS_SEND_NETWORK — set before unlock, never after) ── */
 
 #define NSW_MAX_PINS 64
+/* The two ways to name the nodes (never mixed): a list of addresses and a
+ * list of keys that every address accepts (nsw_net_add_endpoint / _add_pin,
+ * the SDK and the local harness), or ONE KEY PER ADDRESS (nsw_net_add_server,
+ * the wallet: an address a stranger names is answered only by the node whose
+ * key was given for it, nodus.h server_pins). `paired` says which one. */
+#define NSW_CONNECT_TIMEOUT_MS 4000    /* the TCP wait and the handshake wait
+                                        * of one address, each (plan 5.1)  */
 static struct {
     uint8_t                 chain[DNA_CHAIN_ID_LEN];
     int                     has_chain;
@@ -2564,6 +2571,10 @@ static struct {
                                                    * the config keeps the
                                                    * pointer (nodus.h)   */
     int                     n_pins;
+    nodus_key_t             server_pins[NODUS_CLIENT_MAX_SERVERS]; /* the key of
+                                                   * servers[i]; outlives the
+                                                   * client as `pins` does */
+    int                     paired;
 } g_net;
 
 /* ── session state ── */
@@ -2651,6 +2662,17 @@ static uint8_t *g_req_env;               /* submit's request bytes         */
 static size_t   g_req_env_len;
 
 const char *nsw_fingerprint(void)     { return g_fp_hex; }
+/* The key hash (128 hex) of the node this session is connected to NOW, "" when
+ * no session is open: the page tells an entry node from a learned one by it. */
+static char g_server_fp_hex[129];
+const char *nsw_server_fp(void) {
+    nodus_key_t k;
+    g_server_fp_hex[0] = '\0';
+    if (g_client_inited && g_unlocked && !g_locked && !g_cancel &&
+        nodus_client_server_fp(&g_client, &k) == 0)
+        qgp_fp_raw_to_hex(k.bytes, g_server_fp_hex);
+    return g_server_fp_hex;
+}
 const char *nsw_chain_hex(void)       { return g_chain_hex; }
 const char *nsw_bal_total(void)       { return g_bal_total; }
 const char *nsw_bal_spendable(void)   { return g_bal_spendable; }
@@ -2715,6 +2737,7 @@ int nsw_net_set_chain(const char *chain_hex) {
  * (AF_INET) and Emscripten's SOCKFS opens <scheme>://<ip>:<port>/. */
 int nsw_net_add_endpoint(const char *ip, int port) {
     if (g_used) return nsw_fail("The network is fixed once the wallet connects.");
+    if (g_net.paired) return nsw_fail("The network settings give one key for each address already.");
     if (g_net.n_servers >= NODUS_CLIENT_MAX_SERVERS)
         return nsw_fail("Too many Nodus endpoints in the network settings.");
     if (!ip || strnlen(ip, sizeof(g_net.servers[0].ip)) >= sizeof(g_net.servers[0].ip) ||
@@ -2731,6 +2754,7 @@ int nsw_net_add_endpoint(const char *ip, int port) {
  * the value nodus_client_config_t.pinned_server_fps holds (nodus.h). */
 int nsw_net_add_pin(const char *fp_hex) {
     if (g_used) return nsw_fail("The network is fixed once the wallet connects.");
+    if (g_net.paired) return nsw_fail("The network settings give one key for each address already.");
     if (g_net.n_pins >= NSW_MAX_PINS)
         return nsw_fail("Too many server keys in the network settings.");
     nodus_key_t k;
@@ -2740,6 +2764,55 @@ int nsw_net_add_pin(const char *fp_hex) {
         if (memcmp(g_net.pins[i].bytes, k.bytes, NODUS_KEY_BYTES) == 0)
             return nsw_fail("A server key is listed twice in the network settings.");
     g_net.pins[g_net.n_pins++] = k;
+    return 0;
+}
+
+/* ONE KEY PER ADDRESS. Adds an address with the only key accepted there
+ * (SHA3-512 of that node's ML-DSA-87 public key, 128 hex). Unlike the calls
+ * above this one is allowed after nsw_identify, as long as no client exists:
+ * a failed attempt closes its client (nsw_client_drop), so the addresses of
+ * the next attempt can be set with nsw_net_replace first. Never while a
+ * client exists (the client keeps the pointer to these arrays), never after
+ * lock or cancel, and never beside the plain address list. */
+int nsw_net_add_server(const char *ip, int port, const char *fp_hex) {
+    if (g_client_inited || g_unlocked || g_locked || g_cancel)
+        return nsw_fail("The Nodus addresses cannot change while a connection exists.");
+    /* plain addresses (nsw_net_add_endpoint) or loose keys were set before: mixing the two ways would leave an
+     * address with an empty key */
+    if (g_net.n_pins != 0 || (g_net.n_servers > 0 && !g_net.paired))
+        return nsw_fail("The network settings name addresses or keys the plain way already.");
+    if (g_net.n_servers >= NODUS_CLIENT_MAX_SERVERS)
+        return nsw_fail("Too many Nodus endpoints in the network settings.");
+    if (!ip || strnlen(ip, sizeof(g_net.servers[0].ip)) >= sizeof(g_net.servers[0].ip) ||
+        ip[0] == '\0' || port < 1 || port > 65535)
+        return nsw_fail("Invalid Nodus endpoint in the network settings.");
+    nodus_key_t k;
+    if (qgp_fp_hex_to_raw(fp_hex, k.bytes) != 0)
+        return nsw_fail("Invalid server key in the network settings.");
+    for (int i = 0; i < g_net.n_servers; i++)
+        if (strcmp(g_net.servers[i].ip, ip) == 0 && g_net.servers[i].port == (uint16_t)port)
+            return nsw_fail("An address is listed twice in the network settings.");
+    nodus_server_endpoint_t *ep = &g_net.servers[g_net.n_servers];
+    memset(ep, 0, sizeof(*ep));
+    memcpy(ep->ip, ip, strlen(ip));
+    ep->port = (uint16_t)port;
+    g_net.server_pins[g_net.n_servers] = k;
+    g_net.n_servers++;
+    g_net.paired = 1;
+    return 0;
+}
+
+/* Empties the address list (and its keys) for the next attempt. The chain
+ * stays. Same conditions as nsw_net_add_server. */
+int nsw_net_replace(void) {
+    if (g_client_inited || g_unlocked || g_locked || g_cancel)
+        return nsw_fail("The Nodus addresses cannot change while a connection exists.");
+    memset(g_net.servers, 0, sizeof(g_net.servers));
+    memset(g_net.server_pins, 0, sizeof(g_net.server_pins));
+    memset(g_net.pins, 0, sizeof(g_net.pins));
+    g_net.n_servers = 0;
+    g_net.n_pins = 0;
+    g_net.paired = 0;
     return 0;
 }
 
@@ -3050,7 +3123,7 @@ static int nsw_identify_core(void) {
     }
     g_used = 1;
     g_cd.fixed = 1;                         /* the claim data is final too  */
-    if (!g_net.has_chain || g_net.n_servers < 1 || g_net.n_pins < 1) {
+    if (!g_net.has_chain || g_net.n_servers < 1 || (!g_net.paired && g_net.n_pins < 1)) {
         nsw_wipe(g_seed, sizeof(g_seed));
         return nsw_fail("Nodus network settings are missing.");
     }
@@ -3093,8 +3166,20 @@ static int nsw_connect_core(void) {
     cfg.server_count           = g_net.n_servers;
     cfg.auto_reconnect         = true;   /* tick() runs the (pinned)
                                           * reconnect, nodus_client_tick */
-    cfg.pinned_server_fps      = g_net.pins;
-    cfg.pinned_server_fp_count = g_net.n_pins;
+    if (g_net.paired) {
+        /* one key per address: a dial offers the key of ITS address only,
+         * at the first connect and at every automatic reconnect (nodus.h) */
+        cfg.server_pins            = g_net.server_pins;
+        cfg.pinned_server_fps      = g_net.server_pins;
+        cfg.pinned_server_fp_count = g_net.n_servers;
+    } else {
+        cfg.pinned_server_fps      = g_net.pins;
+        cfg.pinned_server_fp_count = g_net.n_pins;
+    }
+    /* The wait for the TCP connection and the wait for the handshake are 4 s
+     * each, so that three silent addresses cost 24 s of the 30 s of one
+     * attempt (src/nodus/client.js NODUS_CONNECT_BOUND_MS). */
+    cfg.connect_timeout_ms     = NSW_CONNECT_TIMEOUT_MS;
     /* The 4001 secret connection carries the chain id in its first message
      * (design A3): a node on another chain is refused before any key work.
      * The post-connect check (nsw_check_chain) still reads it from the node. */

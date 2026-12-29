@@ -145,6 +145,7 @@ test('MV3 Connect zip keeps legacy Nodus Wallet provider discovery for local sit
     }
     for (const [source, destination] of [
       ['src/nodus/send.wasm', 'wasm/send.wasm'],
+      ['src/nodus/light.wasm', 'wasm/light.wasm'],
       ['src/nodus/mldsa87.wasm', 'wasm/mldsa87.wasm'],
       ['src/cpunk/legacy-dilithium.wasm', 'wasm/legacy-dilithium.wasm'],
       ['src/pq/receive-keygen.wasm', 'wasm/receive-keygen.wasm'],

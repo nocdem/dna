@@ -56,10 +56,17 @@ export function nodusTokens(pins) {
   }
   return Object.freeze(out);
 }
-export function nodusNetworkFor(ready, { module = false, tokens = [] } = {}) {
+// Plan 4.1 case 5 (docs/plans/approved/2026-12-29-wallet-node-list.md): no node the wallet came with answers and
+// there is no usable stored block, so nothing can be checked. The balance a stored node reports is shown; sending
+// waits, with this text under the closed send fields.
+export const NODUS_NO_START_TEXT = 'This wallet cannot check the network: none of the nodes it came with answers. Sending waits until one does. If this lasts, update the wallet.';
+const NODUS_HELD_NETWORK = { ...NODUS_SEND_NETWORK, receiveOnly: true, sendNote: NODUS_NO_START_TEXT };
+// `holdSending`: the node list says sending waits (case 5).
+export function nodusNetworkFor(ready, { module = false, tokens = [], holdSending = false } = {}) {
   if (ready !== true) return module === true ? NODUS_CONNECTING_NETWORK : NODUS_NETWORK;
   const listed = nodusTokens(tokens);
-  return listed.length ? { ...NODUS_SEND_NETWORK, tokens: listed } : NODUS_SEND_NETWORK;
+  const base = holdSending === true ? NODUS_HELD_NETWORK : NODUS_SEND_NETWORK;
+  return listed.length ? { ...base, tokens: listed } : base;
 }
 // The token id of NODUS itself in a send's asset identity: 128 zeros, the
 // all-zero token id of the chain (a coin of token id 0 is native).

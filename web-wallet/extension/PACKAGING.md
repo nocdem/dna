@@ -15,6 +15,7 @@ inputs; the additional required PQ inputs are listed below:
 | Input | Existing builder |
 | --- | --- |
 | `src/nodus/send.js` and `src/nodus/send.wasm` | `scripts/build-nodus-send-wasm.sh` |
+| `src/nodus/light-module.js` and `src/nodus/light.wasm` (the light client that checks the chain; loaded only after the wallet is connected, and in the extension only from the package) | `scripts/build-nodus-light-wasm.sh` |
 | `src/nodus/mldsa87.wasm` | `scripts/build-nodus-wasm.sh` |
 | `src/cpunk/legacy-dilithium.wasm` | `scripts/build-cpunk-wasm.sh` |
 
