@@ -10,7 +10,7 @@
 // a clock that never synchronizes stops the run (exit 1, "build was not
 // started"); a missing timedatectl stops the run.
 // How: the script's functions are loaded by sourcing it without its last line
-// (`main "$@"`); `sleep` is a no-op shell function and CLOCK_WAIT_SECONDS is
+// (`{ main "$@"; }`); `sleep` is a no-op shell function and CLOCK_WAIT_SECONDS is
 // small. Nothing outside a mkdtemp directory is touched; no real systemctl,
 // apt-get or timedatectl can run: PATH holds only the fakes and links to
 // cat and grep (which the fakes use).
@@ -78,9 +78,9 @@ function run(t, state, { withTimedatectl = true } = {}) {
     assert.ok(real, `${tool} not found`);
     symlinkSync(real, join(tools, tool));
   }
-  // Load the functions only: drop the last line (main "$@").
+  // Load the functions only: drop the last line ({ main "$@"; }).
   const lines = readFileSync(SCRIPT, 'utf8').trimEnd().split('\n');
-  assert.equal(lines[lines.length - 1], 'main "$@"');
+  assert.equal(lines[lines.length - 1], '{ main "$@"; }');
   const lib = join(dir, 'lib.sh');
   writeFileSync(lib, lines.slice(0, -1).join('\n') + '\n');
   const driver = `source "${lib}"; CLOCK_WAIT_SECONDS=9; sleep() { :; }; ensure_clock_sync; echo RETURNED`;

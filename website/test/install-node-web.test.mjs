@@ -17,9 +17,21 @@
 //  - an existing node without an answer, with "no", with --yes, with --no-web: settings and firewall are byte for
 //    byte as before and nothing was called but looking; "yes" and --web set the entry up, the settings gain
 //    exactly one line, a node that does not start with it gets its old settings back;
-//  - a run that is cut off (SIGKILL) at EVERY call of an external program, for a new node and for an existing
-//    one, and then started again, ends in the state before the setup (every file, setting, service state, package
-//    and firewall rule as before) - or, when it was not cut off at all, in the state with the entry;
+//  - a run that is cut off (SIGKILL) before EVERY call of a stand-in or of an outside program that changes
+//    something (rm, rmdir, install, mkdir, mktemp, chmod, chown, touch, cp, mv, and the stand-ins), for a new node,
+//    for an existing one and for --remove-web, and then started again, ends in the state before the setup (every
+//    file, setting, service state, package and firewall rule as before; nodus-core running on the settings that are
+//    in the file: its stand-in remembers with which settings it was started) - or, when it was not cut off at all,
+//    in the state with the entry (removal: the state after an uncut removal). The recovery itself is cut before
+//    each of its own calls too, from every distinct state a cut of the setup leaves, and run again. Not cut: reads
+//    (cat, grep, sed, awk, find, cmp...) and the shell's own redirections. The "new node" flow of this file
+//    (NEW_FLOW) is a REPLACEMENT for that part of main(): it writes the journal and the settings line as main() does
+//    before install.sh, restarts nodus-core in place of install.sh, and then calls web_setup;
+//  - a restart that is owed (journal item core_restart) is not forgotten, nodus-core that does not come up is
+//    said plainly and does not stop later runs; without a journal nothing under /etc is deleted; a file of
+//    somebody else under one of our names keeps the entry out and is named; the certificate folder goes to root
+//    before the user nodus-web is deleted; a limit answer older than this start is not today's reason; gpg that
+//    is missing is installed with a notice; the last line of the script is a brace group;
 //  - what the package's purge deletes (/var/lib/caddy, /var/log/caddy, the user and group caddy; the stand-in of
 //    the purge deletes them as the real one does) counts as "a Caddy that is already here": nothing is installed;
 //  - "Certificate: received, port 443 is open to the internet." only for a certificate that arrived after nodus-web
@@ -37,16 +49,16 @@
 // caddy's service really stays blocked, that Let's Encrypt gives a certificate for an IP address to Caddy 2.11.9
 // with these settings, what ss, ufw and journalctl print on a real system, whether `auto_https
 // disable_redirects` keeps Caddy off port 80, and the real text of a rate-limit answer can only be seen on a real
-// server (package I1's real runs). The cut-off sweep cuts at calls of external programs, not between two lines
-// of the script that call none.
+// server (package I1's real runs). The cut-off sweeps cut at calls of external programs, not between two lines
+// of the script that call none. The sweeps run their worlds in parallel (about one per CPU).
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync,
-  symlinkSync, readdirSync, readlinkSync, lstatSync,
+  symlinkSync, readdirSync, readlinkSync, lstatSync, cpSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, availableParallelism } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -115,6 +127,16 @@ tick() {
 }
 unit() { echo "$1" | sed 's/[.]service$//'; }
 last() { local l; for l in "$@"; do :; done; echo "$l"; }
+# The stand-ins themselves use the real tools (the stand-ins of rm, mv ... on PATH tick and are for the script).
+rm() { "$REAL_RM" "$@"; }
+rmdir() { "$REAL_RMDIR" "$@"; }
+mkdir() { "$REAL_MKDIR" "$@"; }
+mktemp() { "$REAL_MKTEMP" "$@"; }
+chmod() { "$REAL_CHMOD" "$@"; }
+touch() { "$REAL_TOUCH" "$@"; }
+install() { "$REAL_INSTALL" "$@"; }
+cp() { "$REAL_CP" "$@"; }
+mv() { "$REAL_MV" "$@"; }
 `;
 const HEAD = name => `#!/bin/bash\n. "$FAKELIB"\nlog "${name} $*"; tick ${name} "$@"\n`;
 const FAKES = {
@@ -139,11 +161,14 @@ case "$cmd" in
     if [ -f "$STATE/restart_fail.$u" ]; then exit 1; fi
     echo active > "$STATE/unit.$u"
     if [ "$u" = nodus-core ]; then
-      if grep -q '"ws_port"' "$CONF" && [ ! -f "$STATE/core_wont_start_with_ws" ]; then
+      # the stand-in of nodus-core remembers the settings it was started with
+      cat "$CONF" > "$STATE/core_conf"
+      if grep -q '"ws_port"' "$STATE/core_conf" && [ ! -f "$STATE/core_wont_start_with_ws" ]; then
         touch "$STATE/ss_4005"
       else
         rm -f "$STATE/ss_4005"
       fi
+      if [ -f "$STATE/core_wont_start_after_restart" ]; then echo failed > "$STATE/unit.$u"; fi
     fi
     exit 0 ;;
   mask) touch "$STATE/masked.$(unit "$(last "$@")")"; exit 0 ;;
@@ -178,6 +203,10 @@ case "$1" in
       mkdir -p "$ROOT/etc/caddy" "$ROOT/var/lib/caddy" "$ROOT/var/log/caddy"
       printf '#!/bin/bash\necho "v%s h1:abc"\n' "$(cat "$STATE/caddy_version")" > "$BIN2/caddy"
       chmod +x "$BIN2/caddy"
+    fi
+    if [ "$(last "$@")" = gnupg ]; then
+      cp "$GPG_FAKE" "$BIN2/gpg"
+      chmod +x "$BIN2/gpg"
     fi
     exit 0 ;;
   purge)
@@ -252,13 +281,25 @@ case "$1" in
 esac
 exit 0
 `,
+  // the journal file holds "<epoch seconds> <line>"; --since @N keeps the lines written at N or later
   journalctl: HEAD('journalctl') + String.raw`
-cat "$STATE/journal" 2>/dev/null
+since=0
+while [ $# -gt 0 ]; do
+  if [ "$1" = --since ]; then since=$(echo "$2" | sed 's/^@//'); fi
+  shift
+done
+awk -v s="$since" '$1 + 0 >= s + 0 { sub(/^[0-9]+ /, ""); print }' "$STATE/journal" 2>/dev/null
 exit 0
 `,
-  // mv and cp tick too: a run can be cut off between writing a temporary file and moving it into place
-  mv: HEAD('mv') + 'exec "$REAL_MV" "$@"\n',
-  cp: HEAD('cp') + 'exec "$REAL_CP" "$@"\n',
+  // chown is only a stand-in (the test is not root): it logs, and fails when the test says so
+  chown: HEAD('chown') + String.raw`
+if [ -f "$STATE/chown_fail" ]; then exit 1; fi
+exit 0
+`,
+  // The tools that change something tick too (before the real one runs): a run can be cut off between any two
+  // of them, for instance between writing a temporary file and moving it into place.
+  ...Object.fromEntries(['mv', 'cp', 'rm', 'rmdir', 'mkdir', 'mktemp', 'chmod', 'touch', 'install'].map(n =>
+    [n, HEAD(n) + `exec "$REAL_${n.toUpperCase()}" "$@"\n`])),
   openssl: HEAD('openssl') + String.raw`
 if [ -f "$STATE/cert_expired" ]; then exit 1; fi
 exit 0
@@ -300,18 +341,28 @@ WEB_IP=203.0.113.10
 
 // A scratch world: root/ (what the script may change), state/ (the stand-ins' state), bin/, bin2/ (the program
 // caddy appears here once the package is "installed"), tools/, tmp/.
-function makeWorld(t, { conf = CONF, state = {} } = {}) {
+const worldAt = dir => ({
+  dir,
+  root: join(dir, 'root'),
+  state: join(dir, 'state'),
+  bin: join(dir, 'bin'),
+  bin2: join(dir, 'bin2'),
+  tools: join(dir, 'tools'),
+  tmp: join(dir, 'tmp'),
+});
+// A copy of a world (the sweeps cut a world, look at it, and cut its recovery from several places), made inside
+// the folder `box`, which the sweep removes at its end, also when it fails.
+function copyWorld(w, box) {
+  const dir = mkdtempSync(join(box, 'w-'));
+  cpSync(w.dir, dir, { recursive: true, verbatimSymlinks: true });
+  return worldAt(dir);
+}
+const dropWorld = w => rmSync(w.dir, { recursive: true, force: true });
+
+function makeWorld(t, { conf = CONF, state = {}, noGpg = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'install-node-web-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w = {
-    dir,
-    root: join(dir, 'root'),
-    state: join(dir, 'state'),
-    bin: join(dir, 'bin'),
-    bin2: join(dir, 'bin2'),
-    tools: join(dir, 'tools'),
-    tmp: join(dir, 'tmp'),
-  };
+  const w = worldAt(dir);
   for (const d of [w.root, w.state, w.bin, w.bin2, w.tools, w.tmp,
     join(w.root, 'etc/systemd/system'), join(w.root, 'etc/apt/sources.list.d'), join(w.root, 'etc/apt/preferences.d'),
     join(w.root, 'usr/share/keyrings'), join(w.root, 'var/lib/nodus'), join(w.root, 'var/log'), join(w.root, 'proc')]) {
@@ -328,6 +379,7 @@ function makeWorld(t, { conf = CONF, state = {} } = {}) {
     // the stand-in writes "active\n" after a restart: the same bytes before and after
     'unit.nodus-core': 'active\n',
     'enabled.nodus-core': '',
+    core_conf: conf,                 // nodus-core was started with the settings that are in the file
     ufw_status: 'Status: active\n\nTo Action From\n-- ------ ----\n22/tcp ALLOW Anywhere\n',
     ss_out: 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n',
     unit_text: 'UNIT-FILE-TEXT\n',
@@ -344,43 +396,67 @@ function makeWorld(t, { conf = CONF, state = {} } = {}) {
   writeFileSync(join(w.dir, 'fakelib.sh'), FAKELIB);
   for (const [name, body] of Object.entries(FAKES)) {
     if (name === 'openssl' && !state.cert_expired_fake) continue;
+    if (name === 'gpg' && noGpg) continue;
     writeFileSync(join(w.bin, name), body);
     chmodSync(join(w.bin, name), 0o755);
   }
+  // what "apt-get install gnupg" puts on the machine
+  writeFileSync(join(w.dir, 'gpg.fake'), FAKES.gpg);
+  chmodSync(join(w.dir, 'gpg.fake'), 0o755);
   for (const tool of TOOLS) {
     const real = spawnSync('/bin/bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
     assert.ok(real, `${tool} not found`);
     symlinkSync(real, join(w.tools, tool));
   }
   const lines = readFileSync(SCRIPT, 'utf8').trimEnd().split('\n');
-  assert.equal(lines[lines.length - 1], 'main "$@"');
+  assert.equal(lines[lines.length - 1], '{ main "$@"; }');
   writeFileSync(join(w.dir, 'lib.sh'), lines.slice(0, -1).join('\n') + '\n');
   return w;
 }
 
+const REAL = Object.fromEntries(['mv', 'cp', 'rm', 'rmdir', 'mkdir', 'mktemp', 'chmod', 'touch', 'install']
+  .map(n => [`REAL_${n.toUpperCase()}`, realOf(n)]));
+function envFor(w, cut, env) {
+  return {
+    PATH: `${w.bin}:${w.bin2}:${w.tools}`,
+    HOME: w.dir,
+    TMPDIR: w.tmp,
+    ROOT: w.root,
+    STATE: w.state,
+    BIN2: w.bin2,
+    LIB: join(w.dir, 'lib.sh'),
+    FAKELIB: join(w.dir, 'fakelib.sh'),
+    GPG_FAKE: join(w.dir, 'gpg.fake'),
+    CONF: join(w.root, 'etc/nodus.conf'),
+    FAKE_CERT_DIR: join(w.root, 'var/lib/nodus-web'),
+    CERT_IP: IP,
+    ...REAL,
+    CUT_N: String(cut),
+    ...env,
+  };
+}
+const callsOf = w => (existsSync(join(w.state, 'calls')) ? readFileSync(join(w.state, 'calls'), 'utf8') : '');
+
 function run(w, code, { cut = '', env = {} } = {}) {
-  const r = spawnSync('/bin/bash', ['-c', PREAMBLE + code], {
-    env: {
-      PATH: `${w.bin}:${w.bin2}:${w.tools}`,
-      HOME: w.dir,
-      TMPDIR: w.tmp,
-      ROOT: w.root,
-      STATE: w.state,
-      BIN2: w.bin2,
-      LIB: join(w.dir, 'lib.sh'),
-      FAKELIB: join(w.dir, 'fakelib.sh'),
-      CONF: join(w.root, 'etc/nodus.conf'),
-      FAKE_CERT_DIR: join(w.root, 'var/lib/nodus-web'),
-      CERT_IP: IP,
-      REAL_MV: realOf('mv'),
-      REAL_CP: realOf('cp'),
-      CUT_N: String(cut),
-      ...env,
-    },
-    encoding: 'utf8',
+  const r = spawnSync('/bin/bash', ['-c', PREAMBLE + code], { env: envFor(w, cut, env), encoding: 'utf8' });
+  return { status: r.status, signal: r.signal, out: (r.stdout || '') + (r.stderr || ''), calls: callsOf(w) };
+}
+// The same, without blocking: the sweeps run many worlds at once.
+function runAsync(w, code, { cut = '', env = {} } = {}) {
+  return new Promise(resolve => {
+    const p = spawn('/bin/bash', ['-c', PREAMBLE + code], { env: envFor(w, cut, env), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { out += d; });
+    p.on('close', (status, signal) => resolve({ status, signal, out, calls: callsOf(w) }));
   });
-  const calls = existsSync(join(w.state, 'calls')) ? readFileSync(join(w.state, 'calls'), 'utf8') : '';
-  return { status: r.status, signal: r.signal, out: (r.stdout || '') + (r.stderr || ''), calls };
+}
+async function mapPool(items, fn) {
+  const limit = Math.max(2, availableParallelism());
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; await fn(items[i], i); }
+  }));
 }
 
 const rd = (w, rel) => readFileSync(join(w.root, rel), 'utf8');
@@ -536,12 +612,23 @@ test('no certificate within the wait: the text of 8.2; the node keeps its entry 
 });
 
 test('the limit: the text of 8.2 with the time from the service\'s answer', t => {
-  const answer = '{"level":"error","msg":"obtaining certificate","error":"urn:ietf:params:acme:error:rateLimited: too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s, retry after 2026-12-30 05:21:07 UTC: see https://letsencrypt.org/docs/rate-limits/"}\n';
+  // the stand-in's journal holds "<epoch seconds> <line>"; this line was written long after the start of the run
+  const answer = '99999999999 {"level":"error","msg":"obtaining certificate","error":"urn:ietf:params:acme:error:rateLimited: too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s, retry after 2026-12-30 05:21:07 UTC: see https://letsencrypt.org/docs/rate-limits/"}\n';
   const w = makeWorld(t, { state: { journal: answer } });
   const r = run(w, NEW_FLOW);
   assert.equal(r.status, 0, r.out);
   assert.ok(lines(r.out).includes(S(T_LIMIT('2026-12-30 05:21:07 UTC'))), r.out);
   assert.ok(!lines(r.out).includes(S(T_NO_CERT)));
+  assert.match(r.calls, /journalctl -u nodus-web\.service --since @\d+ /);
+});
+
+test('a limit answer written before this run started the service is not today\'s reason', t => {
+  const old = '1700000000 {"level":"error","error":"urn:ietf:params:acme:error:rateLimited: too many certificates, retry after 2023-11-20 05:21:07 UTC: see https://letsencrypt.org/docs/rate-limits/"}\n';
+  const w = makeWorld(t, { state: { journal: old } });
+  const r = run(w, NEW_FLOW);
+  assert.equal(r.status, 0, r.out);
+  assert.ok(lines(r.out).includes(S(T_NO_CERT)), r.out);
+  assert.doesNotMatch(r.out, /Let's Encrypt gives no certificate/);
 });
 
 test('a certificate but the node does not answer behind it: the 8.2 text, entry kept', t => {
@@ -708,40 +795,103 @@ test('existing node, ufw: the question names 443 only; nothing is opened by the 
 });
 
 // ---- cut off anywhere, started again -------------------------------------------------------------------------
-// Every call of a stand-in is a place where the run can be cut off. For each of them: a fresh world, the run
-// is killed (SIGKILL) at that call, a second run starts with web_recover (what the real script does first
-// after the host lock), and the world must be what it was before the setup, file for file.
-function sweep(t, kind) {
-  const first = makeWorld(t, { state: { cert_on_start: '' } });
-  const before = snapshot(first);
-  const flow = kind === 'new' ? NEW_FLOW : EXISTING_FLOW;
-  let cutPoints = 0;
-  for (let n = 1; n < 600; n++) {
-    const w = makeWorld(t, { state: { cert_on_start: '' } });
-    const r1 = run(w, 'WEB_FW_OPEN=1\n' + flow, { cut: n });
-    if (r1.status === 0 && /COMPLETED/.test(r1.out)) {
-      assert.ok(cutPoints > 20, `only ${cutPoints} cut points: the flow ended early?\n${r1.out}`);
-      assert.ok(lines(r1.out).includes('STATE=done'), r1.out);
-      assert.equal(rd(w, 'etc/nodus.conf'), CONF_WS);
-      return cutPoints;
-    }
-    assert.equal(r1.signal, 'SIGKILL', `cut ${n}: ${r1.out}`);
-    cutPoints++;
-    const r2 = run(w, 'web_recover\necho RECOVERED');
-    assert.equal(r2.status, 0, `cut ${n} (${readFileSync(join(w.state, 'cutlog'), 'utf8').trim()}): ${r2.out}`);
-    assert.deepEqual(snapshot(w), before, `cut ${n} (${readFileSync(join(w.state, 'cutlog'), 'utf8').trim()}): not as before after the second run`);
-    // and a third run changes nothing more
-    const r3 = run(w, 'web_recover\necho RECOVERED');
-    assert.equal(r3.status, 0, r3.out);
-    assert.deepEqual(snapshot(w), before, `cut ${n}: the way back repeated changed something`);
-  }
-  assert.fail('the flow never completed');
+// Every call of a stand-in, and of the tools that change something, is a place where the run can be cut off.
+// For each of them: a copy of the base world, the run is killed (SIGKILL) before that call, a second run starts
+// with the recovery (web_recover; for the removal: web_remove again), and the world must be what it was before
+// the setup (or, for the removal, what an uncut removal leaves), file for file, with nodus-core running on the
+// settings that are in the file. Then the recovery itself is cut before each of its own calls, from every
+// DISTINCT state the cuts of the setup left, and run again: same end. Worlds are compared with their folder name
+// replaced, so equal states count once.
+const norm = (w, snap) => JSON.stringify(snap).split(w.dir).join('<W>');
+function coreRunsOnTheFile(w, why) {
+  assert.equal(readFileSync(join(w.state, 'unit.nodus-core'), 'utf8'), 'active\n', `${why}: nodus-core runs`);
+  assert.equal(readFileSync(join(w.state, 'core_conf'), 'utf8'), rd(w, 'etc/nodus.conf'),
+    `${why}: nodus-core runs on the settings that are in the file`);
 }
-test('cut off at every external call, existing node, run again: the node as before (or, uncut, with the entry)', t => {
-  assert.ok(sweep(t, 'existing') > 20);
+const cutLog = w => (sf(w, 'cutlog') ? readFileSync(join(w.state, 'cutlog'), 'utf8').trim().split('\n').join(' | ') : '-');
+const same = (w, expected, why) => assert.deepEqual(JSON.parse(norm(w, snapshot(w))), JSON.parse(expected), `${why} (${cutLog(w)})`);
+
+// base: a world; flow: the bash code that does the work; again: the bash code that is run after a cut;
+// expected: 'base' (the world must be as the base was) or 'uncut' (as after an uncut run of `flow`).
+async function sweepFlow(t, { base, flow, again, expected }) {
+  const box = mkdtempSync(join(tmpdir(), 'install-node-web-'));
+  t.after(() => rmSync(box, { recursive: true, force: true }));
+  const fresh = () => { const w = copyWorld(base, box); rmSync(join(w.state, 'cutcount'), { force: true }); rmSync(join(w.state, 'calls'), { force: true }); return w; };
+  const w0 = fresh();
+  const r0 = await runAsync(w0, flow + '\necho COMPLETED');
+  assert.equal(r0.status, 0, r0.out);
+  assert.ok(lines(r0.out).includes('COMPLETED'), r0.out);
+  const total = Number(readFileSync(join(w0.state, 'cutcount'), 'utf8'));
+  assert.ok(total > 20, `only ${total} calls: the flow ended early?\n${r0.out}`);
+  const want = expected === 'base' ? norm(base, snapshot(base)) : norm(w0, snapshot(w0));
+  if (expected === 'base') {
+    // the uncut run is the one with the entry
+    assert.ok(lines(r0.out).includes('STATE=done'), r0.out);
+    assert.equal(readFileSync(join(w0.state, 'core_conf'), 'utf8'), CONF_WS);
+  }
+  coreRunsOnTheFile(w0, 'uncut');
+  const unique = new Map();                      // normalised state after a cut -> the world that has it
+  const cuts = Array.from({ length: total }, (_, i) => i + 1);
+  await mapPool(cuts, async n => {
+    const w = fresh();
+    const r1 = await runAsync(w, flow, { cut: n });
+    assert.equal(r1.signal, 'SIGKILL', `cut ${n}: ${r1.out}`);
+    const sig = norm(w, snapshot(w));
+    const w2 = copyWorld(w, box);
+    const r2 = await runAsync(w2, again + '\necho RECOVERED');
+    assert.equal(r2.status, 0, `cut ${n} (${cutLog(w)}): ${r2.out}`);
+    same(w2, want, `cut ${n}: not as before after the second run`);
+    coreRunsOnTheFile(w2, `cut ${n} (${cutLog(w)})`);
+    const r3 = await runAsync(w2, again + '\necho RECOVERED');      // and once more: nothing changes
+    assert.equal(r3.status, 0, r3.out);
+    same(w2, want, `cut ${n}: the way back repeated changed something`);
+    dropWorld(w2);
+    if (unique.has(sig)) dropWorld(w); else unique.set(sig, { w, n });
+  });
+  // the recovery cut before each of its own calls, from each distinct state
+  let nested = 0;
+  await mapPool([...unique.values()], async ({ w, n }) => {
+    for (let m = 1; m < 400; m++) {
+      const wc = copyWorld(w, box);
+      rmSync(join(wc.state, 'cutcount'), { force: true });
+      const r = await runAsync(wc, again + '\necho RECOVERED', { cut: m });
+      if (r.status === 0 && lines(r.out).includes('RECOVERED')) {   // no call left to cut
+        same(wc, want, `setup cut ${n}, recovery not cut`);
+        dropWorld(wc);
+        return;
+      }
+      assert.equal(r.signal, 'SIGKILL', `setup cut ${n}, recovery cut ${m}: ${r.out}`);
+      nested++;
+      const r2 = await runAsync(wc, again + '\necho RECOVERED');
+      assert.equal(r2.status, 0, `setup cut ${n}, recovery cut ${m}: ${r2.out}`);
+      same(wc, want, `setup cut ${n}, recovery cut ${m}: not as before after running again`);
+      coreRunsOnTheFile(wc, `setup cut ${n}, recovery cut ${m}`);
+      dropWorld(wc);
+    }
+    assert.fail('the recovery never completed');
+  });
+  for (const { w } of unique.values()) dropWorld(w);
+  return { total, states: unique.size, nested };
+}
+test('cut off before every call, existing node, run again, and the recovery cut too: the node as before (uncut: with the entry)', async t => {
+  const base = makeWorld(t, { state: { cert_on_start: '' } });
+  const r = await sweepFlow(t, { base, flow: 'WEB_FW_OPEN=1\n' + EXISTING_FLOW, again: 'web_recover', expected: 'base' });
+  t.diagnostic(`existing: ${r.total} cut points, ${r.states} distinct states, ${r.nested} recovery cuts`);
+  assert.ok(r.nested > 20);
 });
-test('cut off at every external call, new node, run again: the node as before the setup (or, uncut, with the entry)', t => {
-  assert.ok(sweep(t, 'new') > 20);
+test('cut off before every call, new node (NEW_FLOW stands in for that part of main()), and the recovery cut too', async t => {
+  const base = makeWorld(t, { state: { cert_on_start: '' } });
+  const r = await sweepFlow(t, { base, flow: 'WEB_FW_OPEN=1\n' + NEW_FLOW, again: 'web_recover', expected: 'base' });
+  t.diagnostic(`new: ${r.total} cut points, ${r.states} distinct states, ${r.nested} recovery cuts`);
+  assert.ok(r.nested > 20);
+});
+test('--remove-web cut off before every call, run again, and cut again: the state of an uncut removal', async t => {
+  const base = makeWorld(t, { state: { cert_on_start: '' } });
+  const r0 = run(base, 'WEB_FW_OPEN=1\n' + EXISTING_FLOW);
+  assert.ok(lines(r0.out).includes('STATE=done'), r0.out);
+  const r = await sweepFlow(t, { base, flow: 'web_remove', again: 'web_remove', expected: 'uncut' });
+  t.diagnostic(`remove: ${r.total} cut points, ${r.states} distinct states, ${r.nested} recovery cuts`);
+  assert.ok(r.nested > 10);
 });
 
 // ---- removal ------------------------------------------------------------------------------------------------
@@ -810,6 +960,8 @@ test('files left behind by a run that was killed between writing and moving are 
   writeFileSync(join(w.root, 'etc/nodus.conf.web-tmp'), '{ half');
   writeFileSync(join(w.root, 'etc/nodus.conf.bak-web.tmp'), '{ half');
   writeFileSync(join(w.root, 'var/lib/nodus/web-install.record.tmp'), 'state pending-existing\n');
+  // these files are written only after the journal has begun (without a journal they are not ours: test below)
+  writeFileSync(join(w.root, 'var/lib/nodus/web-install.record'), 'state pending-existing\n');
   const r = run(w, 'web_recover\necho RECOVERED');
   assert.ok(lines(r.out).includes('RECOVERED'), r.out);
   assert.deepEqual(snapshot(w), before);
@@ -930,8 +1082,8 @@ test('options that make no sense, and a trial variable that is not a plain https
 test('the script still has the properties of `curl | sudo bash`: one function called on the last line, questions from /dev/tty', t => {
   const text = readFileSync(SCRIPT, 'utf8');
   const ls = text.trimEnd().split('\n');
-  assert.equal(ls[ls.length - 1], 'main "$@"');
-  assert.equal(ls.filter(l => /^main "\$@"$/.test(l)).length, 1);
+  assert.equal(ls[ls.length - 1], '{ main "$@"; }');
+  assert.equal(ls.filter(l => /\bmain "\$@"/.test(l) && !/^\s*#/.test(l)).length, 1);
   // the new question and its words
   assert.ok(text.includes('The ufw firewall is on. Allow TCP 4004 (other nodes) and TCP 443 (wallets in a browser)?'));
   assert.ok(text.includes("Wallets in a browser cannot reach this node. Set that up? It changes the node's settings and needs port 443."));
@@ -950,4 +1102,193 @@ test('the script still has the properties of `curl | sudo bash`: one function ca
     }
   }
   assert.ok(checked >= 10, `only ${checked} lines were checked`);
+});
+
+// ---- a download cut inside the last line ------------------------------------------------------------------------
+test('a download cut anywhere inside the last line runs nothing: every shorter form is a syntax error or empty', () => {
+  const text = readFileSync(SCRIPT, 'utf8').trimEnd();
+  const last = '{ main "$@"; }';
+  assert.ok(text.endsWith('\n' + last));
+  const body = text.slice(0, text.length - last.length);
+  // main is replaced by a stub that says it was called, so that no form can really install anything here
+  assert.match(body, /^main\(\) \{$/m);
+  const stubbed = body.replace(/^main\(\) \{$/m, 'main() { echo MAIN_CALLED; return 0; }\n__real_main() {');
+  const go = tail => spawnSync('/bin/bash', ['-s'], { input: stubbed + tail, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmpdir() } });
+  // the control: the whole line calls main
+  assert.match(go(last).stdout, /MAIN_CALLED/);
+  // why the old form was not enough: cut after the word, it calls main without its options
+  assert.match(go('main').stdout, /MAIN_CALLED/);
+  for (let k = 0; k < last.length; k++) {
+    const r = go(last.slice(0, k));
+    assert.doesNotMatch(r.stdout, /MAIN_CALLED/, `cut after ${JSON.stringify(last.slice(0, k))} calls main`);
+    if (last.slice(0, k).trim() === '') assert.equal(r.status, 0, `an empty last line does nothing: ${r.stderr}`);
+    else {
+      assert.notEqual(r.status, 0, `cut after ${JSON.stringify(last.slice(0, k))} is not a syntax error`);
+      // bash's words for an unfinished quote and for an unfinished group
+      assert.match(r.stderr, /syntax error|unexpected end of file|unexpected EOF/, JSON.stringify(last.slice(0, k)));
+    }
+  }
+});
+
+// ---- the restart that is owed, a node that does not come up ----------------------------------------------------
+test('a restart that is owed (journal item core_restart) is carried out by the next run', t => {
+  // the settings are back, the run was killed before nodus-core was restarted: it still runs on the entry's settings
+  const w = makeWorld(t, { state: { core_conf: CONF_WS, ss_4005: '' } });
+  writeFileSync(join(w.root, 'var/lib/nodus/web-install.record'), 'state undo-setup\nadded core_restart\n');
+  const r = run(w, 'web_recover\necho RECOVERED');
+  assert.equal(r.status, 0, r.out);
+  assert.equal(readFileSync(join(w.state, 'core_conf'), 'utf8'), CONF, 'restarted on the settings in the file');
+  assert.ok(!sf(w, 'ss_4005'));
+  assert.ok(!has(w, 'var/lib/nodus/web-install.record'), 'the duty left the journal when nodus-core ran again');
+});
+
+test('nodus-core that does not come up after the way back: said plainly, the journal keeps only the restart, later runs go on', t => {
+  const CORE_DOWN = "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again updates the node and starts its services again.";
+  // a setup that was cut off after the settings were changed; nodus-core then fails to start
+  const mk = () => {
+    const w = makeWorld(t, { conf: CONF_WS, state: { core_wont_start_after_restart: '' } });
+    writeFileSync(join(w.root, 'etc/nodus.conf.bak-web'), CONF);
+    writeFileSync(join(w.root, 'var/lib/nodus/web-install.record'), 'state pending-existing\nadded conf_backup\nadded ws_port\n');
+    return w;
+  };
+  let w = mk();
+  let r = run(w, 'web_recover\necho "RC=$?"');
+  assert.equal(r.status, 0, 'no die: an update can be what repairs it');
+  assert.ok(lines(r.out).includes('RC=0'), r.out);
+  assert.ok(lines(r.out).includes(S(CORE_DOWN)), r.out);
+  assert.ok(!lines(r.out).includes(S('Done.')));
+  assert.equal(rd(w, 'etc/nodus.conf'), CONF);
+  assert.equal(rd(w, 'var/lib/nodus/web-install.record'), 'state undo-setup\nadded core_restart\n');
+  r = run(w, 'web_recover\necho "RC=$?"');                       // the next run: still not refused
+  assert.equal(r.status, 0, r.out);
+  assert.ok(lines(r.out).includes(S(CORE_DOWN)), r.out);
+  rmSync(join(w.state, 'core_wont_start_after_restart'));          // the owner repaired it
+  r = run(w, 'web_recover');
+  assert.equal(r.status, 0, r.out);
+  assert.ok(lines(r.out).includes(S('Done.')), r.out);
+  assert.ok(!has(w, 'var/lib/nodus/web-install.record'));
+  coreRunsOnTheFile(w, 'repaired');
+  // the same words after a failed setup: never "The node itself works" while nodus-core is down
+  w = mk();
+  r = run(w, 'web_fail "something failed"');
+  assert.ok(lines(r.out).includes(S(CORE_DOWN)), r.out);
+  assert.ok(!lines(r.out).includes(S(T_AS_BEFORE)), r.out);
+});
+
+// ---- files without a journal, somebody else's files ---------------------------------------------------------------
+test('without a journal nothing under /etc is deleted; with one, the temporary files of a killed run go', t => {
+  const w = makeWorld(t);
+  writeFileSync(join(w.root, 'etc/nodus.conf.web-tmp'), 'mine?');
+  writeFileSync(join(w.root, 'etc/nodus.conf.bak-web.tmp'), 'mine?');
+  writeFileSync(join(w.root, 'var/lib/nodus/web-install.record.tmp'), 'state pending-new\n');
+  const before = snapshot(w);
+  const r = run(w, 'web_recover\necho RECOVERED');
+  assert.ok(lines(r.out).includes('RECOVERED'), r.out);
+  const after = snapshot(w);
+  assert.equal(after['root:etc/nodus.conf.web-tmp'], 'mine?');
+  assert.equal(after['root:etc/nodus.conf.bak-web.tmp'], 'mine?');
+  assert.ok(!('root:var/lib/nodus/web-install.record.tmp' in after), 'the journal\'s own temporary file (in our folder) is removed');
+  delete before['root:var/lib/nodus/web-install.record.tmp'];
+  assert.deepEqual(after, before);
+  // with a journal they are ours
+  writeFileSync(join(w.root, 'var/lib/nodus/web-install.record'), 'state pending-existing\nadded conf_backup\n');
+  run(w, 'web_recover');
+  assert.ok(!has(w, 'etc/nodus.conf.web-tmp') && !has(w, 'etc/nodus.conf.bak-web.tmp'));
+});
+
+test('a file of somebody else under one of our names keeps the entry out, and the text names the path', t => {
+  const cases = [
+    ['etc/nodus-web', w => mkdirSync(join(w.root, 'etc/nodus-web'))],
+    ['etc/systemd/system/nodus-web.service', w => writeFileSync(join(w.root, 'etc/systemd/system/nodus-web.service'), 'x')],
+    ['usr/share/keyrings/nodus-web-caddy-archive-keyring.gpg', w => writeFileSync(join(w.root, 'usr/share/keyrings/nodus-web-caddy-archive-keyring.gpg'), 'x')],
+    ['etc/apt/sources.list.d/nodus-web-caddy.list', w => writeFileSync(join(w.root, 'etc/apt/sources.list.d/nodus-web-caddy.list'), 'x')],
+    ['etc/apt/preferences.d/nodus-web-caddy', w => writeFileSync(join(w.root, 'etc/apt/preferences.d/nodus-web-caddy'), 'x')],
+    ['etc/nodus.conf.bak-web', w => writeFileSync(join(w.root, 'etc/nodus.conf.bak-web'), 'x')],
+  ];
+  for (const [rel, prep] of cases) {
+    for (const decide of ['web_decide_new ""', 'web_decide_existing yes 0']) {
+      const w = makeWorld(t);
+      prep(w);
+      const before = snapshot(w);
+      const path = join(w.root, rel);
+      const r = run(w, `${decide}\necho "MODE=[$WEB_MODE]"\necho "BLOCK=$WEB_BLOCK_TEXT"`);
+      assert.equal(r.status, 0, `${rel}: ${r.out}`);
+      assert.ok(lines(r.out).includes('MODE=[]'), `${rel}: ${r.out}`);
+      assert.ok(lines(r.out).includes(`BLOCK=${path} already exists on this server and was not made by this script, so the browser entry was not set up: setting it up would overwrite it. Everything else works: the node is complete and earns the same. Nothing of it was changed.`), `${rel}: ${r.out}`);
+      assert.deepEqual(snapshot(w), before, rel);
+      assert.doesNotMatch(r.calls, /apt-get|mask|useradd|ufw allow|restart|chown/, rel);
+    }
+  }
+  // a path that the journal lists is ours (an earlier, cut-off setup)
+  const w = makeWorld(t);
+  writeFileSync(join(w.root, 'usr/share/keyrings/nodus-web-caddy-archive-keyring.gpg'), 'x');
+  writeFileSync(join(w.root, 'var/lib/nodus/web-install.record'), 'state done\nadded apt_key\n');
+  const r = run(w, 'web_foreign_file || echo NONE');
+  assert.ok(lines(r.out).includes('NONE'), r.out);
+});
+
+// ---- the certificate folder and the freed user number --------------------------------------------------------------
+test('the certificate folder goes to root (recursively, links not followed, mode 0700) before the user nodus-web is deleted', t => {
+  const w = makeWorld(t, { state: { cert_on_start: '' } });
+  let r = run(w, 'WEB_FW_OPEN=0\n' + EXISTING_FLOW);
+  assert.ok(lines(r.out).includes('STATE=done'), r.out);
+  const dir = join(w.root, 'var/lib/nodus-web');
+  r = run(w, 'web_remove');
+  assert.equal(r.status, 0, r.out);
+  const calls = callLines(r);
+  const iChown = calls.indexOf(`chown -R -h root:root ${dir}`);
+  const iChmod = calls.indexOf(`chmod 0700 ${dir}`);
+  const iUserdel = calls.indexOf('userdel nodus-web');
+  assert.ok(iChown >= 0 && iChmod > iChown && iUserdel > iChmod, `chown ${iChown}, chmod ${iChmod}, userdel ${iUserdel}`);
+  assert.ok(existsSync(join(dir, 'certificates')), 'the folder itself is kept');
+  // if the folder cannot be given to root, the user stays and the step has failed (journal kept, run again to finish)
+  const w2 = makeWorld(t, { state: { cert_on_start: '' } });
+  run(w2, 'WEB_FW_OPEN=0\n' + EXISTING_FLOW);
+  writeFileSync(join(w2.state, 'chown_fail'), '');
+  r = run(w2, 'web_remove || echo "RC=$?"');
+  assert.ok(lines(r.out).includes('RC=1'), r.out);
+  assert.match(r.out, /could not be given to root, so the user nodus-web was not deleted/);
+  assert.doesNotMatch(r.calls, /userdel/);
+  assert.ok(sf(w2, 'user.nodus-web'));
+  assert.equal(rd(w2, 'var/lib/nodus/web-install.record').split('\n')[0], 'state undo-remove');
+  rmSync(join(w2.state, 'chown_fail'));
+  r = run(w2, 'web_remove');                                         // run again: finished
+  assert.equal(r.status, 0, r.out);
+  assert.ok(!sf(w2, 'user.nodus-web') && !has(w2, 'var/lib/nodus/web-install.record'));
+});
+
+test('the same in the way back of a failed setup', t => {
+  const w = makeWorld(t, { state: { die_after_start: '' } });
+  mkdirSync(join(w.root, 'var/lib/nodus-web'));
+  const r = run(w, NEW_FLOW);
+  assert.equal(r.status, 0, r.out);
+  const calls = callLines(r);
+  const iChown = calls.findIndex(c => c.startsWith('chown -R -h root:root '));
+  assert.ok(iChown >= 0 && calls.indexOf('userdel nodus-web') > iChown, r.calls);
+});
+
+// ---- gnupg ---------------------------------------------------------------------------------------------------------
+test('gpg missing: it is installed with a notice, before the key is fetched, and stays installed after --remove-web', t => {
+  const NOTICE = 'The tool gpg is not on this server. It is being installed (apt package gnupg) to check the key of the Caddy package source, and it stays installed.';
+  const w = makeWorld(t, { noGpg: true, state: { cert_on_start: '' } });
+  assert.ok(!existsSync(join(w.bin, 'gpg')) && !existsSync(join(w.bin2, 'gpg')));
+  let r = run(w, 'WEB_FW_OPEN=0\n' + EXISTING_FLOW);
+  assert.ok(lines(r.out).includes(S(NOTICE)), r.out);
+  assert.ok(lines(r.out).includes('STATE=done'), r.out);
+  const calls = callLines(r);
+  const iUpdate = calls.indexOf('apt-get update');
+  const iGnupg = calls.indexOf('apt-get install -y --no-install-recommends gnupg');
+  const iKey = calls.findIndex(c => c.startsWith('curl ') && c.includes('gpg.key'));
+  assert.ok(iUpdate >= 0 && iGnupg > iUpdate && iKey > iGnupg, `update ${iUpdate}, gnupg ${iGnupg}, key ${iKey}`);
+  assert.ok(existsSync(join(w.bin2, 'gpg')), 'gnupg is on the machine now');
+  const setupCalls = r.calls.length;
+  r = run(w, 'web_remove');
+  assert.equal(r.status, 0, r.out);
+  assert.ok(existsSync(join(w.bin2, 'gpg')), 'it stays installed');
+  assert.doesNotMatch(r.calls.slice(setupCalls), /apt-get .*gnupg/, 'the removal does not purge it');
+  // with gpg present there is no notice and nothing is installed for it
+  const w2 = makeWorld(t, { state: { cert_on_start: '' } });
+  r = run(w2, 'WEB_FW_OPEN=0\n' + EXISTING_FLOW);
+  assert.ok(!lines(r.out).includes(S(NOTICE)));
+  assert.doesNotMatch(r.calls, /apt-get .*gnupg/);
 });

@@ -61,7 +61,11 @@
 # start of every real run (before anything else, after the host lock) a record
 # that is not "done" is taken back (web_undo): the settings go back (the copy
 # /etc/nodus.conf.bak-web of an existing node, or the line this script wrote
-# taken out again), the node's core service is restarted, and every recorded
+# taken out again), the node's core service is restarted (that duty is written
+# into the journal as "added core_restart" before the settings change and
+# leaves it only when nodus-core runs again; if it does not, the journal stays
+# with that one item, the owner is told, and later runs, which may repair the
+# node, are not refused), and every recorded
 # item is removed, each removal being safe to repeat. So:
 #   - cut off before the journal is written: nothing was changed;
 #   - cut off anywhere after it, before "done": the next run takes everything
@@ -76,7 +80,15 @@
 # manual steps it automates, nodus/docs/STORAGE_NODE.md.
 #
 # The whole script is one function called on the last line, so a download
-# cut short runs nothing at all.
+# cut short runs nothing at all. The call is written `{ main "$@"; }`: a
+# download cut inside that line leaves an unfinished brace group, which is a
+# syntax error and runs nothing; `main` alone, cut after the word, would run
+# the whole script without its options.
+#
+# The tool gpg checks the key of the Caddy package source. When it is missing
+# from the server, the browser entry step installs it (apt package gnupg) and
+# says so; it stays installed afterwards, even after --remove-web, because
+# somebody may have used it since.
 
 set -euo pipefail
 
@@ -166,6 +178,7 @@ WEB_FW_OPEN=0        # 1: the owner agreed to open TCP 443 in ufw
 WEB_SRC_DIR=""       # the source folder (the unit file is read from it)
 WEB_IP=""            # this node's public IPv4 address
 WEB_ERR=""           # why a step failed (plain words for the owner)
+WEB_CORE_DOWN=0      # 1: after a way back nodus-core did not run again (the restart is still owed)
 
 say()  { printf '%s: %s\n' "$PROG" "$*"; }
 warn() { printf '%s: WARNING: %s\n' "$PROG" "$*" >&2; }
@@ -616,6 +629,13 @@ web_rec_write() {
 web_rec_add() {
     web_rec_has "$1" || printf 'added %s\n' "$1" >>"$WEB_RECORD"
 }
+# web_rec_del ITEM — takes an item out again (replaced whole by a move).
+web_rec_del() {
+    local tmp="$WEB_RECORD.tmp"
+    [ -f "$WEB_RECORD" ] || return 0
+    grep -vxF "added $1" "$WEB_RECORD" >"$tmp" || true
+    mv -f "$tmp" "$WEB_RECORD"
+}
 
 # --- looking before touching ------------------------------------------------
 # web_port_user PORT — prints the program that listens on TCP PORT (on any
@@ -647,6 +667,24 @@ web_caddy_present() {
     return 1
 }
 
+# web_foreign_file — prints the first path this script would write (and later
+# delete) that is already there although no journal lists it: somebody else's,
+# so it is "in the way" like a program on port 443. The certificate folder is
+# not one of them (it is kept on purpose and Caddy fills it).
+web_foreign_file() {
+    local pair path item
+    for pair in "$WEB_ETC_DIR:nodus_web" "$WEB_UNIT_FILE:nodus_web" "$WEB_KEYRING:apt_key" \
+                "$WEB_APT_LIST:apt_source" "$WEB_APT_PIN:apt_pin" "$WEB_CONF_BAK:conf_backup"; do
+        path=${pair%:*}
+        item=${pair##*:}
+        if { [ -e "$path" ] || [ -L "$path" ]; } && ! web_rec_has "$item"; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # web_check_free — step 1 of 8.1: who is on 443 and on 4005, and is there a
 # Caddy. Sets WEB_BLOCK_TEXT (the 8.2 text) when something is in the way.
 # Changes nothing.
@@ -655,6 +693,10 @@ web_check_free() {
     WEB_BLOCK_TEXT=""
     if web_caddy_present; then
         WEB_BLOCK_TEXT="Caddy is already installed here, so wallets in a browser cannot reach this node. Everything else works: the node is complete and earns the same. Nothing of Caddy was changed."
+        return 0
+    fi
+    if prog=$(web_foreign_file); then
+        WEB_BLOCK_TEXT="$prog already exists on this server and was not made by this script, so the browser entry was not set up: setting it up would overwrite it. Everything else works: the node is complete and earns the same. Nothing of it was changed."
         return 0
     fi
     if ! command -v ss >/dev/null 2>&1; then
@@ -819,9 +861,11 @@ web_cert_step() {
 }
 # web_limit_time — the time the certificate service named when it refused for
 # the rate limit ("retry after 2026-12-30 05:21:07 UTC" in its answer, which
-# Caddy writes to the journal); empty when it did not.
+# Caddy writes to the journal); empty when it did not. web_limit_time SINCE:
+# only lines written since SINCE (epoch seconds, taken just before nodus-web was
+# started in this run) count; an older run's answer is not today's reason.
 web_limit_time() {
-    journalctl -u nodus-web.service --no-pager -o cat -n 400 2>/dev/null |
+    journalctl -u nodus-web.service --since "@$1" --no-pager -o cat -n 400 2>/dev/null |
         grep -i 'ratelimited\|rate limit' |
         sed -n 's/.*retry after \([0-9][0-9-]* [0-9:]* UTC\).*/\1/p' | tail -n 1 || true
 }
@@ -880,6 +924,7 @@ web_fetch_key() {
 web_install_caddy() {
     local tmp ver
     if ! command -v gpg >/dev/null 2>&1; then
+        say "The tool gpg is not on this server. It is being installed (apt package gnupg) to check the key of the Caddy package source, and it stays installed."
         if ! { DEBIAN_FRONTEND=noninteractive apt-get update </dev/null &&
                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg </dev/null; }; then
             WEB_ERR="The tool gpg, which checks the key of the Caddy package source, could not be installed."
@@ -964,30 +1009,43 @@ web_write_service() {
 # off here is finished by the next one. The certificate folder is not touched.
 # Returns 1, journal kept, when something could not be removed.
 web_undo() {
-    local mode=$1 failed=0 changed=0
+    local mode=$1 failed=0 had_owed=0
+    WEB_CORE_DOWN=0
     [ -f "$WEB_RECORD" ] || return 0
     web_rec_write "undo-$mode"
 
     # The node's settings first: the node stops announcing an entry that goes.
+    # Once they change, nodus-core still holds the old ones in memory until it
+    # is restarted. That restart is written into the journal ("added
+    # core_restart") BEFORE the settings change and leaves it only when
+    # nodus-core runs again, so a run killed in between is finished by the next.
     if [ -f "$WEB_CONF_BAK" ]; then
         if [ -f "$ETC_CONF" ] && cmp -s "$WEB_CONF_BAK" "$ETC_CONF"; then
             rm -f "${WEB_CONF_BAK:?}"
-        elif mv -f "$WEB_CONF_BAK" "$ETC_CONF"; then
-            changed=1
         else
-            failed=1
+            web_rec_add core_restart
+            mv -f "$WEB_CONF_BAK" "$ETC_CONF" || failed=1
         fi
     elif [ -f "$ETC_CONF" ] && web_rec_has ws_port && conf_has_ws; then
-        if conf_strip_ws; then
-            changed=1
-        else
+        if web_rec_has core_restart; then had_owed=1; fi
+        web_rec_add core_restart
+        if ! conf_strip_ws; then
             warn "the ws_port line in $ETC_CONF was changed after this script wrote it, so it was left. If you do not want the browser entry, take the line \"ws_port\" out of $ETC_CONF yourself and restart nodus-core."
+            if [ "$had_owed" -eq 0 ]; then web_rec_del core_restart; fi
         fi
     fi
-    if [ "$changed" -eq 1 ] && unit_enabled nodus-core; then
-        systemctl restart nodus-core.service </dev/null || true
-        web_wait "$WEB_START_WAIT" web_core_up ||
-            warn "nodus-core did not come up again after the settings were put back — see: journalctl -u nodus-core -n 50"
+    if web_rec_has core_restart; then
+        if unit_enabled nodus-core; then
+            systemctl restart nodus-core.service </dev/null || true
+            if web_wait "$WEB_START_WAIT" web_core_up; then
+                web_rec_del core_restart
+            else
+                WEB_CORE_DOWN=1
+                warn "nodus-core did not come up again after the settings were put back — see: journalctl -u nodus-core -n 50"
+            fi
+        else
+            web_rec_del core_restart    # no such service on this machine: nothing to restart
+        fi
     fi
 
     if web_rec_has nodus_web; then
@@ -1011,7 +1069,19 @@ web_undo() {
     if web_rec_has apt_source; then rm -f "${WEB_APT_LIST:?}"; fi
     if web_rec_has apt_key; then rm -f "${WEB_KEYRING:?}"; fi
     if web_rec_has user && getent passwd "$WEB_USER" >/dev/null 2>&1; then
-        userdel "$WEB_USER" </dev/null || failed=1
+        # The certificate folder is kept, with the private key of the
+        # certificate and of its account. Its files belong to the user that is
+        # about to go; a system user made later could get the same number and
+        # read them. So the folder goes to root first (recursively, links not
+        # followed), mode 0700; if that fails the user stays and the step has
+        # failed. systemd gives a StateDirectory back to the service user at
+        # its next start.
+        if [ -d "$WEB_STATE_DIR" ] && ! { chown -R -h root:root "$WEB_STATE_DIR" && chmod 0700 "$WEB_STATE_DIR"; }; then
+            warn "the folder $WEB_STATE_DIR (it holds the certificate's private key) could not be given to root, so the user $WEB_USER was not deleted."
+            failed=1
+        else
+            userdel "$WEB_USER" </dev/null || failed=1
+        fi
     fi
     if web_rec_has ufw443; then
         if [ "$mode" = setup ]; then
@@ -1025,30 +1095,51 @@ web_undo() {
         warn "not everything could be taken back (see above). The journal $WEB_RECORD was kept; run this script again to finish."
         return 1
     fi
+    if [ "$WEB_CORE_DOWN" -eq 1 ]; then
+        # Only the restart is still owed: the journal stays with that one item
+        # (the next run tries again); this is not a failure that stops runs.
+        # Everything else is taken back by now, so it leaves the journal.
+        { printf 'state undo-%s\n' "$mode"; printf 'added core_restart\n'; } >"$WEB_RECORD.tmp" || return 1
+        mv -f "$WEB_RECORD.tmp" "$WEB_RECORD"
+        return 0
+    fi
     rm -f "${WEB_RECORD:?}"
     return 0
 }
 
+# web_core_down_text — said instead of "the node works" when nodus-core is not
+# running after a way back.
+web_core_down_text() {
+    printf "%s" "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again updates the node and starts its services again."
+}
+
 # web_fail MESSAGE — a step of the setup failed: say why, take everything
-# back, say that the node itself works.
+# back, and say how the node is.
 web_fail() {
     say "$1"
     web_undo setup || true
     WEB_MODE=""
-    say "The node itself works. It runs without a browser entry."
+    if [ "$WEB_CORE_DOWN" -eq 1 ]; then
+        say "$(web_core_down_text)"
+    else
+        say "The node itself works. It runs without a browser entry."
+    fi
 }
 
 # web_recover — a journal that is not "done" means an earlier run was cut off
 # (or failed half way): take it back before anything else.
 web_recover() {
     local mode
-    # Temporary files of a run that was killed between writing and moving.
-    rm -f "${ETC_CONF:?}.web-tmp" "${WEB_CONF_BAK:?}.tmp" "${WEB_RECORD:?}.tmp"
+    # The journal's own temporary file lies in our folder /var/lib/nodus.
+    rm -f "${WEB_RECORD:?}.tmp"
     case "$(web_rec_state)" in
         pending-new|pending-existing|undo-setup) mode=setup ;;
         undo-remove) mode=remove ;;
         *) return 0 ;;
     esac
+    # Temporary files of a run that was killed between writing and moving. Only
+    # with a journal: without one nothing under /etc is ours to delete.
+    rm -f "${ETC_CONF:?}.web-tmp" "${WEB_CONF_BAK:?}.tmp"
     if [ "$mode" = remove ]; then
         say "An earlier removal of the browser entry was cut off. Finishing it..."
     else
@@ -1056,7 +1147,12 @@ web_recover() {
     fi
     web_undo "$mode" ||
         die "the earlier browser entry setup could not be taken back completely (see above). Nothing else was done."
-    say "Done."
+    if [ "$WEB_CORE_DOWN" -eq 1 ]; then
+        # No die: an update, which starts the node's services, may be what repairs it.
+        say "$(web_core_down_text)"
+    else
+        say "Done."
+    fi
 }
 
 # web_remove — --remove-web: takes away what the journal lists (setup done),
@@ -1069,6 +1165,7 @@ web_remove() {
     say "Removing the browser entry that this script set up..."
     web_undo remove || return 1
     say "Removed. The certificates in $WEB_STATE_DIR were kept."
+    if [ "$WEB_CORE_DOWN" -eq 1 ]; then say "$(web_core_down_text)"; fi
 }
 
 # --- deciding (before the long build) -----------------------------------------
@@ -1176,9 +1273,10 @@ web_setup() {
     # kept on purpose. Only a certificate that arrives after nodus-web was
     # started in THIS run (newer than the stamp) shows that port 443 is open
     # to the internet; an older one is reported as such.
-    local old_cert=0 fresh_cert=0 stamp
+    local old_cert=0 fresh_cert=0 stamp started
     if web_cert_ok "$ip"; then old_cert=1; fi
     stamp=$(mktemp) || { web_fail "A scratch file could not be made."; return 0; }
+    printf -v started '%(%s)T' -1
     web_write_service "$ip" "$unit_text" || { rm -f "${stamp:?}"; web_fail "$WEB_ERR"; return 0; }
 
     if [ "$old_cert" -eq 0 ]; then
@@ -1206,7 +1304,7 @@ web_setup() {
                 web_fail "The browser entry service (nodus-web) stopped (see: journalctl -u nodus-web -n 50), so the browser entry was not set up."
                 return 0 ;;
         esac
-        tmp=$(web_limit_time)
+        tmp=$(web_limit_time "$started")
         if [ -n "$tmp" ]; then
             say "Let's Encrypt gives no certificate for this address before $tmp. It is tried again by itself."
         else
@@ -1787,4 +1885,4 @@ Logs: journalctl -u nodus-witness -f
 EOF
 }
 
-main "$@"
+{ main "$@"; }
