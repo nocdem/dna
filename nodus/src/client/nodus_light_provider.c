@@ -30,8 +30,103 @@
 
 bool nodus_light_provider_config_pinned(const nodus_client_config_t *cfg)
 {
-    return cfg != NULL && cfg->pinned_server_fps != NULL &&
-           cfg->pinned_server_fp_count > 0;
+    if (cfg == NULL) {
+        return false;
+    }
+    /* a key per address (server_pins) is pinned by itself: nodus_client_init
+     * accepts it without the general list, and every dial passes only the
+     * key of its own address */
+    if (cfg->server_pins != NULL && cfg->server_count > 0) {
+        return true;
+    }
+    return cfg->pinned_server_fps != NULL && cfg->pinned_server_fp_count > 0;
+}
+
+/* ── D4 memory (nodus_light_provider.h, MEMORY) ──────────────────────── */
+
+void nodus_light_provider_release(nodus_light_provider_t *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    free(p->mem);
+    p->mem        = NULL;
+    p->mem_len    = 0;
+    p->mem_height = 0;
+    memset(&p->mem_node, 0, sizeof(p->mem_node));
+}
+
+bool nodus_light_provider_set_memory(nodus_light_provider_t *p, bool on)
+{
+    if (p == NULL) {
+        return false;
+    }
+    if (!on) {
+        nodus_light_provider_release(p);
+    }
+    p->remember = on;
+    return true;
+}
+
+/* Keep the block just received at the stated height `height`, for the node
+ * the client is connected to. `gen0` is the connection generation read
+ * BEFORE the request: a different value now (or no session) means a
+ * reconnect happened in between and the bytes may not be from the node whose
+ * key is read below, so nothing is kept. The key hash is read between two
+ * reads of the generation for the same reason. A failure here only means
+ * "not remembered": the block itself was already decoded and is returned. */
+static void lp_remember(nodus_light_provider_t *p, int64_t height,
+                        const uint8_t *lb, size_t lb_len, uint64_t gen0)
+{
+    nodus_key_t fp;
+    uint8_t    *copy;
+
+    if (gen0 == 0 || lb == NULL || lb_len == 0) {
+        return;
+    }
+    if (nodus_client_conn_generation(p->client) != gen0 ||
+        nodus_client_server_fp(p->client, &fp) != 0 ||
+        nodus_client_conn_generation(p->client) != gen0) {
+        return;
+    }
+    copy = malloc(lb_len);
+    if (copy == NULL) {
+        return;                         /* no memory: asked again next time */
+    }
+    memcpy(copy, lb, lb_len);
+    nodus_light_provider_release(p);
+    p->mem        = copy;
+    p->mem_len    = lb_len;
+    p->mem_height = height;
+    p->mem_node   = fp;
+}
+
+/* The answer from memory: true and `*rc` set (CMT_OK with `out` filled) when
+ * the memory holds exactly this stated height from the node the client is
+ * connected to now. A stored copy that no longer decodes is dropped and the
+ * request goes to the node. */
+static bool lp_from_memory(nodus_light_provider_t *p, int64_t height,
+                           cmt_light_block_buf_t *out, int *rc)
+{
+    nodus_key_t fp;
+
+    if (!p->remember || p->mem == NULL || height <= 0 ||
+        p->mem_height != height) {
+        return false;
+    }
+    if (nodus_client_server_fp(p->client, &fp) != 0 ||
+        memcmp(fp.bytes, p->mem_node.bytes, sizeof(fp.bytes)) != 0) {
+        return false;                   /* another node (or none): ask */
+    }
+    if (cmt_light_block_decode(p->mem, p->mem_len, p->block_protocol,
+                               out) != CMT_OK) {
+        nodus_light_provider_release(p);
+        (void)cmt_light_block_buf_reset(out);
+        return false;
+    }
+    p->mem_hits++;
+    *rc = CMT_OK;
+    return true;
 }
 
 int nodus_light_provider_map_error(int rc, int server_err,
@@ -97,6 +192,7 @@ static int lp_light_block(void *ctx, int64_t height,
     uint8_t                *lb = NULL;
     size_t                  lb_len = 0;
     int                     server_err = 0;
+    uint64_t                gen0;
     int                     rc;
 
     if (err) {
@@ -115,6 +211,16 @@ static int lp_light_block(void *ctx, int64_t height,
         return CMT_FAULT;
     }
 
+    /* D4: the second request for the same stated height, from the same
+     * node, is answered from the copy of the first */
+    {
+        int mrc = CMT_OK;
+        if (lp_from_memory(p, height, out, &mrc)) {
+            return mrc;
+        }
+    }
+
+    gen0 = nodus_client_conn_generation(p->client);
     rc = nodus_client_dnac_light_block(p->client, (uint64_t)height, &h,
                                        &lb, &lb_len, &server_err);
     if (rc != 0) {
@@ -125,6 +231,12 @@ static int lp_light_block(void *ctx, int64_t height,
     }
 
     rc = cmt_light_block_decode(lb, lb_len, p->block_protocol, out);
+    /* only a block that decoded, at the height that was stated (never "the
+     * newest", height 0), is kept */
+    if (rc == CMT_OK && p->remember && height > 0 &&
+        h == (uint64_t)height) {
+        lp_remember(p, height, lb, lb_len, gen0);
+    }
     free(lb);
     if (rc == CMT_REJECT) {
         QGP_LOG_DEBUG(LOG_TAG, "light_block h=%llu: the light block does "

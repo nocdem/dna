@@ -207,6 +207,11 @@ set(NODUS_SOURCES
     # 2026-10-16-dnac-light-block-rpc.md; Kurultay #25 item 8). No caller
     # yet; in the common list so it compiles on Windows.
     src/client/nodus_light_provider.c
+    # The three pure decisions of the light client's trust root (where the
+    # root comes from, do the answers agree, is a key in the set and what is
+    # its pin), moved out of tools/nodus-light.c (wallet node-list plan 6.2,
+    # package L1); the browser module compiles the same file.
+    src/client/nodus_light_root.c
     src/client/nodus_singleton.c
     src/client/nodus_republish.c
     # Web wallet package (c2): the shared version-3 CORE SPEND builder —
@@ -1102,7 +1107,13 @@ if(WIN32)
             ${SHARED_DIR}/evm/trie/evm_trie_proof.c
             ${SHARED_DIR}/evm/trie/evm_trie_full.c
             ${SHARED_DIR}/crypto/hash/keccak256.c
-            src/storage/nodus_storage_assign.c)
+            src/storage/nodus_storage_assign.c
+            # The wallet's checks of one received state proof (plan
+            # docs/plans/approved/2026-12-29-wallet-node-list.md 6.2); they
+            # call the trie walk and nodus_sa_roots_from_composition above,
+            # and the client's own copy of the coin leaf (merkle_verify.c).
+            src/client/nodus_state_check.c
+            ${MONOREPO_ROOT}/dnac/src/ledger/merkle_verify.c)
     endif()
 endif()
 
@@ -2358,6 +2369,15 @@ if(NODUS_EVM_ENABLED)
     target_sources(nodus PRIVATE src/storage/nodus_storage_assign.c)
     register_witness_test(test_storage_assign)
     register_witness_test(test_storage_assign_verify)
+
+    # The wallet's checks of one received state proof (plan docs/plans/
+    # approved/2026-12-29-wallet-node-list.md 5.1, 5.2, 6.2, 9.1, 9.3;
+    # package L1): src/client/nodus_state_check.c joins the library with the
+    # file it leans on (above); the coin leaf of leg 1 is the client's own
+    # copy, dnac/src/ledger/merkle_verify.c (OpenSSL EVP, already linked).
+    target_sources(nodus PRIVATE
+        src/client/nodus_state_check.c
+        ${MONOREPO_ROOT}/dnac/src/ledger/merkle_verify.c)
 endif()
 
 # Light storage node, package 7, step 1 (plan docs/plans/approved/2026-12-23-
@@ -2661,6 +2681,13 @@ add_executable(test_nodus_light tests/test_nodus_light.c)
 target_include_directories(test_nodus_light PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(test_nodus_light nodus dsa nodus crypto)
 target_compile_options(test_nodus_light PRIVATE -Wall -Wextra)
+# The provider-memory case (plan D4, package L1) runs the real
+# nodus_light_provider.c over three wrapped client calls; unarmed, each
+# wrapper calls the real function, so every other case runs as before.
+target_link_options(test_nodus_light PRIVATE
+    -Wl,--wrap=nodus_client_dnac_light_block
+    -Wl,--wrap=nodus_client_conn_generation
+    -Wl,--wrap=nodus_client_server_fp)
 add_test(NAME test_nodus_light COMMAND test_nodus_light)
 
 # `nodus-light storage` (light storage node, package 7, third step; plan
@@ -5596,7 +5623,29 @@ if(NODUS_EVM_ENABLED AND JSONC_FOUND)
     register_witness_test(test_hf9_kat)
     target_compile_definitions(test_hf9_kat PRIVATE
         HF9_KAT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/hf9_kat.json")
+
+    # Wallet node-list plan 12.1 (package L1): the checks of one received
+    # state proof (src/client/nodus_state_check.c). Legs 1 and 4 run on the
+    # independent oracle's "composition_chains" of the same file (json-c at
+    # run time, sha256 checked); leg 5 on a generation-8 state built in
+    # memory plus the oracle's registry record and the testnet's committed
+    # settings root. No environment, no port, no compile flag; the header of
+    # the test says what it proves and how it can pass falsely.
+    register_witness_test(test_state_check)
+    target_compile_definitions(test_state_check PRIVATE
+        HF9_KAT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/hf9_kat.json")
+    target_compile_options(test_state_check PRIVATE -Wall -Wextra)
 endif()
+
+# Wallet node-list plan 12.1 (package L1): the three pure decisions of the
+# light client's trust root (src/client/nodus_light_root.c): the table of
+# the root's four steps, the agreement of the answers, the key-in-the-set
+# and pin decision. Pure: no environment, no port, no file, no thread. The
+# program's own wiring of them is test_nodus_light, which runs unchanged.
+add_executable(test_light_root tests/test_light_root.c)
+target_link_libraries(test_light_root nodus dsa nodus crypto OpenSSL::Crypto)
+target_compile_options(test_light_root PRIVATE -Wall -Wextra)
+add_test(NAME test_light_root COMMAND test_light_root)
 
 # Performance benchmark harness (Phase 1 — micro-benchmarks).
 # See nodus/docs/plans/2026-04-24-perf-harness-design.md.

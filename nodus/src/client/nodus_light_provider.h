@@ -94,6 +94,29 @@
  *    are not settled). The client calls `send_evidence` once per locked
  *    call of its own until the node settles it; there is no timer here.
  *
+ * ── MEMORY (wallet node-list plan D4; OPT-IN) ──────────────────────────
+ * The light client asks for its starting block twice at the same stated
+ * height (shared/dnac/cmt_light_client.c, initialize_with_trust_options and
+ * the agreement of witnesses). With nodus_light_provider_set_memory(p, true)
+ * this provider keeps the last block it received and answers the second
+ * request for the same height from that copy instead of asking the node
+ * again. It is the same node's word either way, so the check is by KEY:
+ *  · only within this start (the copy lives in this struct, never on disk);
+ *  · only for the node it came from: the key hash of the node the client is
+ *    connected to now (nodus_client_server_fp) must equal the one recorded
+ *    with it, and the connection generation must not have changed between
+ *    the request and the record (a reconnect in between records nothing);
+ *  · only for the same chain: the provider is bound to one chain id for its
+ *    whole life (nodus_light_provider_init), so a copy cannot cross chains;
+ *  · only for a stated height above 0 and exactly that height: a request for
+ *    "the newest" (height 0) neither reads nor writes the memory, and the
+ *    node's answer at another height than asked is not kept;
+ *  · one block at most (the last one received); a hit gives exactly the
+ *    decode of the bytes a fresh request would have returned.
+ * Without the opt-in nothing is kept and behaviour is as before. The copy
+ * is a malloc'd buffer: call nodus_light_provider_release() before the
+ * struct is dropped or initialised again.
+ *
  * ── PLATFORM ───────────────────────────────────────────────────────────
  * Pure C11 over nodus_client.c; no POSIX-only call. Builds on Linux,
  * Windows (mingw) and Android like nodus_client.c.
@@ -143,6 +166,17 @@ typedef struct {
                                                       owner: a search over many
                                                       nodes ends with the error
                                                       of the last one alone */
+    /* D4 memory (MEMORY above). All zero unless the owner opted in. */
+    bool            remember;                      /* opted in            */
+    uint8_t        *mem;                           /* the raw block, malloc'd */
+    size_t          mem_len;
+    int64_t         mem_height;                    /* the stated height it
+                                                      answers; 0 = none   */
+    nodus_key_t     mem_node;                      /* key hash of the node
+                                                      that sent it        */
+    uint64_t        mem_hits;                      /* answers given from
+                                                      memory (read by tests
+                                                      and by the owner)   */
 } nodus_light_provider_t;
 
 /** Parse the reply "r" value of `dnac_light_evidence` (one CBOR map): strict
@@ -162,9 +196,18 @@ bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
 bool nodus_light_provider_evidence_settled(int rc, const uint8_t *reply,
                                            size_t reply_len);
 
-/** True when `cfg` carries a usable server key pin: a non-NULL list and
- *  a count > 0 (the shape nodus_client_init accepts as pinned). */
+/** True when `cfg` carries a usable server key pin: a key per address
+ *  (server_pins, non-NULL with a server_count > 0), or a non-NULL list with
+ *  a count > 0 (the shapes nodus_client_init accepts as pinned). */
 bool nodus_light_provider_config_pinned(const nodus_client_config_t *cfg);
+
+/** Turn the D4 memory on or off (MEMORY above). Off frees what is kept.
+ *  Default off. @return false on NULL. */
+bool nodus_light_provider_set_memory(nodus_light_provider_t *p, bool on);
+
+/** Free the memory's buffer and forget what it held; `remember` stays as it
+ *  was. Safe on a zeroed struct, on NULL and more than once. */
+void nodus_light_provider_release(nodus_light_provider_t *p);
 
 /**
  * Bind `p` to `client` and fill `table` (ctx = p, the three rows).

@@ -23,6 +23,22 @@
  *       READY).
  *   P4  real server, right list but a chain id that differs by one byte →
  *       refused.
+ *   P5  ONE KEY PER ADDRESS (nodus_client_config_t.server_pins, wallet node-
+ *       list plan 6.4 point 1): init accepts the per-address list alone, the
+ *       real server's own key at its address → READY and
+ *       nodus_client_server_fp is that server's key hash (and is -1 before
+ *       a connection exists); a client that is not READY gives no key.
+ *   P5b the right key in the GENERAL list and ANOTHER key for that address →
+ *       refused: the per-address key is the only one tried (the control is
+ *       P2, the same config without server_pins, which is READY).
+ *   P5c two entries for the same server, the first with another node's key:
+ *       the connect lands on the SECOND (the key of the first address was
+ *       refused although the general list held the right key); the control
+ *       without server_pins lands on the first.
+ *   P6  the same two entries, after a suspend and resume (the automatic
+ *       reconnect starts at the NEXT entry, the wrong-key one): it lands on
+ *       the right-key entry again; the control without server_pins lands on
+ *       the second entry. "also after a reconnect" of 12.1.
  *   T1  nodus_time_mono_ms() never goes back and advances at least as far as
  *       a sleep.
  *   T2  a peer that accepts TCP and never answers: the connect fails and at
@@ -39,6 +55,15 @@
  *   - P3/P4 prove the refusal, not WHICH check refused; the reason is in the
  *     client's log. P2 above P3 (same server, same chain) is the control: a
  *     broken server would fail P2 too.
+ *   - P5b/P5c/P6 prove the refusal by its effect (never READY / the entry
+ *     that was used); each has a control with the same entries and the same
+ *     general list but no per-address list, which takes the other branch, so
+ *     a refusal for another cause (a dead server) would fail the control.
+ *     After a reconnect the entry is read under poll_mutex (entry_now): the
+ *     read thread sets the state READY inside try_reconnect and the entry
+ *     just after it, still holding the mutex, so READY alone would race.
+ *     The wait for the reconnect is bounded by the monotonic clock; if the
+ *     reconnect never comes the test fails, it is not retried.
  *   - T2 cannot step the wall clock (needs root); it proves the wait lasted
  *     its full limit on the monotonic clock.
  *   - Native build only: the __EMSCRIPTEN__ branches are compiled by
@@ -53,6 +78,7 @@
 
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,6 +149,93 @@ static bool try_client(const nodus_client_config_t *cfg, nodus_identity_t *id,
     return ok;
 }
 
+/* ── P5 / P6: one key per address ──────────────────────────────────── */
+
+/* `n_servers` entries, all the real server's port; `pins` the per-address
+ * list (NULL: not used); `general` / `general_count` the ordinary list. */
+static void pins_cfg(nodus_client_config_t *cfg, int n_servers,
+                     const nodus_key_t *pins, const nodus_key_t *general,
+                     int general_count) {
+    memset(cfg, 0, sizeof(*cfg));
+    for (int i = 0; i < n_servers; i++) {
+        snprintf(cfg->servers[i].ip, sizeof(cfg->servers[i].ip), "127.0.0.1");
+        cfg->servers[i].port = 15401;
+    }
+    cfg->server_count = n_servers;
+    cfg->connect_timeout_ms = 3000;
+    cfg->auto_reconnect = true;
+    cfg->reconnect_min_ms = 100;
+    cfg->reconnect_max_ms = 200;
+    cfg->server_pins = pins;
+    cfg->pinned_server_fps = general;
+    cfg->pinned_server_fp_count = general_count;
+    memcpy(cfg->chain_id, NODUS_TEST_CHAIN, 32);
+    cfg->has_chain_id = true;
+}
+
+/* connect; true when READY; the entry used and the key hash read from the
+ * client are reported */
+static bool connect_idx(const nodus_client_config_t *cfg, nodus_identity_t *id,
+                        int *idx, bool *fp_is_server) {
+    nodus_client_t *c = calloc(1, sizeof(*c));
+    nodus_key_t fp;
+    bool ok;
+    if (!c) return false;
+    ok = nodus_client_init(c, cfg, id) == 0 &&
+         nodus_client_connect(c) == 0 && nodus_client_is_ready(c);
+    if (idx) *idx = ok ? c->server_idx : -1;
+    if (fp_is_server)
+        *fp_is_server = ok && nodus_client_server_fp(c, &fp) == 0 &&
+                        memcmp(fp.bytes, g_server.identity.node_id.bytes,
+                               sizeof(fp.bytes)) == 0;
+    nodus_client_close(c);
+    free(c);
+    return ok;
+}
+
+/* The entry the client is on, read while the read thread is NOT inside a
+ * reconnect: the thread holds poll_mutex across try_reconnect, which sets
+ * the state READY first and the entry just after, so READY alone does not
+ * say which entry it is. The handover counter is the one nodus_client.c's
+ * poll_lock uses. */
+static int entry_now(nodus_client_t *c) {
+    int v;
+    atomic_fetch_add(&c->poll_waiters, 1);
+    pthread_mutex_lock(&c->poll_mutex);
+    atomic_fetch_sub(&c->poll_waiters, 1);
+    v = c->server_idx;
+    pthread_mutex_unlock(&c->poll_mutex);
+    return v;
+}
+
+/* connect, suspend, resume, wait (bounded) for READY again: the entry the
+ * client first used and the entry it is on after the reconnect */
+static bool reconnect_idx(const nodus_client_config_t *cfg,
+                          nodus_identity_t *id, int *first, int *after) {
+    nodus_client_t *c = calloc(1, sizeof(*c));
+    bool ok = false;
+    if (!c) return false;
+    *first = *after = -1;
+    if (nodus_client_init(c, cfg, id) == 0 && nodus_client_connect(c) == 0 &&
+        nodus_client_is_ready(c)) {
+        *first = c->server_idx;
+        nodus_client_suspend(c);
+        nodus_client_resume(c);
+        uint64_t t0 = nodus_time_mono_ms();
+        while (!nodus_client_is_ready(c) && nodus_time_mono_ms() - t0 < 20000) {
+            struct timespec ts = {0, 50 * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        if (nodus_client_is_ready(c)) {
+            *after = entry_now(c);
+            ok = true;
+        }
+    }
+    nodus_client_close(c);
+    free(c);
+    return ok;
+}
+
 int main(void) {
     printf("=== client trusted list / chain id / monotonic timeouts ===\n");
     snprintf(g_dir, sizeof(g_dir), "/tmp/nodus_client_pin_test_%d", (int)getpid());
@@ -171,6 +284,74 @@ int main(void) {
     CHECK(!try_client(&cfg, id, NULL), "P3 list without the node -> refused");
     client_cfg(&cfg, 15401, own, 1); cfg.chain_id[31] ^= 1;
     CHECK(!try_client(&cfg, id, NULL), "P4 chain id one byte off -> refused");
+
+    /* P5: one key per address */
+    {
+        nodus_key_t pin_own[1] = {g_server.identity.node_id};
+        nodus_key_t pin_other[1] = {other->node_id};
+        nodus_key_t pins_wrong_first[2] = {other->node_id,
+                                           g_server.identity.node_id};
+        nodus_key_t pins_right_first[2] = {g_server.identity.node_id,
+                                           other->node_id};
+        nodus_key_t both[2] = {g_server.identity.node_id, other->node_id};
+        nodus_client_config_t pc;
+        nodus_client_t *c = calloc(1, sizeof(*c));
+        nodus_key_t fp;
+        int idx = -9, first = -9, after = -9;
+        bool is_server = false;
+
+        /* the per-address list stands in for the general one */
+        pins_cfg(&pc, 1, pin_own, NULL, 0);
+        CHECK(nodus_client_init(c, &pc, id) == 0,
+              "P5 init takes the per-address list alone");
+        CHECK(nodus_client_server_fp(c, &fp) == -1,
+              "P5 no key hash before a connection exists");
+        CHECK(nodus_client_server_fp(NULL, &fp) == -1 &&
+              nodus_client_server_fp(c, NULL) == -1, "P5 NULL arguments");
+        nodus_client_close(c);
+        free(c);
+        c = calloc(1, sizeof(*c));
+        pins_cfg(&pc, 1, pin_own, NULL, 0);
+        pc.has_chain_id = false;
+        CHECK(nodus_client_init(c, &pc, id) != 0,
+              "P5 the chain id is still required");
+        free(c);
+
+        pins_cfg(&pc, 1, pin_own, NULL, 0);
+        CHECK(connect_idx(&pc, id, &idx, &is_server) && idx == 0 && is_server,
+              "P5 the server's own key at its address -> READY, its key hash "
+              "is the server's");
+
+        /* P5b: the right key is in the general list, the address names another */
+        pins_cfg(&pc, 1, pin_other, pin_own, 1);
+        CHECK(!connect_idx(&pc, id, NULL, NULL),
+              "P5b another key for the address: refused although the general "
+              "list holds the right one");
+        pins_cfg(&pc, 1, NULL, pin_own, 1);
+        CHECK(connect_idx(&pc, id, &idx, NULL),
+              "P5b control: the same general list without server_pins -> READY");
+
+        /* P5c: the first entry names another key, the second the right one */
+        pins_cfg(&pc, 2, pins_wrong_first, both, 2);
+        CHECK(connect_idx(&pc, id, &idx, &is_server) && idx == 1 && is_server,
+              "P5c lands on the second entry: the first address's key was "
+              "refused although the general list held both");
+        pins_cfg(&pc, 2, NULL, both, 2);
+        CHECK(connect_idx(&pc, id, &idx, NULL) && idx == 0,
+              "P5c control: without server_pins the first entry is used");
+
+        /* P6: after a reconnect (suspend + resume) */
+        pins_cfg(&pc, 2, pins_right_first, both, 2);
+        CHECK(reconnect_idx(&pc, id, &first, &after) && first == 0 &&
+              after == 0,
+              "P6 the reconnect starts at the wrong-key entry, is refused "
+              "there and lands on the right-key entry");
+        pins_cfg(&pc, 2, NULL, both, 2);
+        CHECK(reconnect_idx(&pc, id, &first, &after) && first == 0 &&
+              after == 1,
+              "P6 control: without server_pins the reconnect is accepted at "
+              "the next entry");
+    }
 
     /* T1 */
     {

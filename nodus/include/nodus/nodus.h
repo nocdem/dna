@@ -101,6 +101,23 @@ typedef struct {
     const nodus_key_t          *pinned_server_fps;
     int                         pinned_server_fp_count;
 
+    /* One key per address (OPTIONAL; wallet node-list plan 6.4 point 1).
+     * server_pins[i] is the only key accepted at servers[i] (the SHA3-512 of
+     * that node's ML-DSA-87 public key, as pinned_server_fps). A dial passes
+     * exactly that one key to the secret-connection handshake, at the first
+     * connect and at every automatic reconnect (both go through the same
+     * dial), so an address named by a stranger cannot be answered by a node
+     * whose key belongs to another address. NULL = not used: the dial
+     * passes the whole pinned_server_fps list, exactly as before.
+     *
+     * The array holds server_count entries, is owned by the caller and must
+     * outlive the client (it is not copied, like pinned_server_fps). When it
+     * is set it satisfies the "trusted list is required" check of
+     * nodus_client_init() by itself. A caller that reorders `servers` must
+     * reorder the pins with it. The client's own server rotation never
+     * reorders either array. */
+    const nodus_key_t          *server_pins;
+
     /* The chain id the 4001 handshake carries in its first message
      * (REQUIRED, design A3 "chain_id as on 4004"): 32 bytes, the id the
      * network's nodes use as their 4004 network. A node on another chain
@@ -339,6 +356,14 @@ uint64_t nodus_client_conn_generation(const nodus_client_t *client);
  * @return 0, or -1 when no server has authenticated yet.
  */
 int nodus_client_server_pubkey(nodus_client_t *client, nodus_pubkey_t *out);
+
+/**
+ * The key hash (SHA3-512 of the signing key, the value pinned_server_fps and
+ * server_pins hold) of the node this client is connected to NOW.
+ * @return 0 and `*out`; -1 when the client is not ready (no session open:
+ * never the hash of a node that was connected earlier) or on NULL.
+ */
+int nodus_client_server_fp(nodus_client_t *client, nodus_key_t *out);
 
 /** O15C-D — the request/result correlation rule: the pending entry that
  * is in_use AND holds exactly `txn`, or NULL. A response therefore can
@@ -2117,6 +2142,22 @@ int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
                                   const size_t *key_lens, size_t n_keys,
                                   nodus_dnac_state_proof_t *out,
                                   uint8_t **raw_out, int *server_err_out);
+
+/** The same request, the answer handed out AS RECEIVED: nothing is decoded
+ *  here. `*raw_out` / `*raw_len_out` receive a malloc'd copy of the reply
+ *  frame (free() it), also when this build could not decode it: after a rule
+ *  change a proof of a new shape fails in nodus_dnac_state_proof_decode, and
+ *  the module that judges the proof (nodus_state_check.h) must see the bytes
+ *  to tell "a node of a newer generation" from "a node that lies". The
+ *  caller decodes with nodus_dnac_state_proof_decode (`n_keys` expected).
+ *  @return 0; the node's NODUS_ERR_* (also in *server_err_out);
+ *  NODUS_ERR_TIMEOUT; -1 invalid arguments / not ready / send. Never
+ *  NODUS_ERR_PROTOCOL_ERROR for a reply shape: that is the decoder's. */
+int nodus_client_dnac_state_proof_raw(nodus_client_t *client, int leg,
+                                      const uint8_t *const *keys,
+                                      const size_t *key_lens, size_t n_keys,
+                                      uint8_t **raw_out, size_t *raw_len_out,
+                                      int *server_err_out);
 
 /* ── dnac_storage_rows - the committed rows the light storage node needs ─
  * Plan docs/plans/approved/2026-12-23-light-storage-node.md §6.1 (the

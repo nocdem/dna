@@ -936,8 +936,9 @@ int nodus_client_init(nodus_client_t *client,
     /* Trusted list and chain id are REQUIRED (design D4, A3): a client
      * without them could only run unauthenticated. Refused at init, before
      * any socket. The local-tool mode talks to the node's own socket and
-     * needs neither. */
-    if (!tool_mode &&
+     * needs neither. A key per address (server_pins) is a trusted list of
+     * its own: every dial passes only the key of its address. */
+    if (!tool_mode && !config->server_pins &&
         (config->pinned_server_fp_count <= 0 || !config->pinned_server_fps)) {
         QGP_LOG_ERROR(LOG_TAG, "init: a trusted node list is required (count=%d, list=%s)",
                       config->pinned_server_fp_count,
@@ -1079,6 +1080,15 @@ int nodus_client_server_pubkey(nodus_client_t *client, nodus_pubkey_t *out) {
     return rc;
 }
 
+int nodus_client_server_fp(nodus_client_t *client, nodus_key_t *out) {
+    nodus_pubkey_t pk;
+    if (!client || !out || !nodus_client_is_ready(client)) return -1;
+    /* server_dil_pk is written when a session opens and kept after it ends:
+     * the READY test above is what ties it to a connection that exists now */
+    if (nodus_client_server_pubkey(client, &pk) != 0) return -1;
+    return nodus_fingerprint(&pk, out) == 0 ? 0 : -1;
+}
+
 int nodus_client_connect(nodus_client_t *client) {
     if (!client || !client->tcp) return -1;
 
@@ -1132,9 +1142,19 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
      * refuses an empty one. */
     client->session_open = false;
     atomic_store(&client->conn_generation, 0);
+    /* One key per address (config.server_pins): the dial is given the key of
+     * THIS address alone. Both callers (nodus_client_connect and the
+     * automatic reconnect, try_reconnect) come through here, so the pairing
+     * holds at every dial. Without the list: the whole trusted list, as
+     * before. */
+    const nodus_key_t *trusted  = client->config.pinned_server_fps;
+    size_t             trusted_n = (size_t)client->config.pinned_server_fp_count;
+    if (client->config.server_pins) {
+        trusted   = &client->config.server_pins[server_idx];
+        trusted_n = 1;
+    }
     nodus_tcp_conn_t *conn = nodus_tcp_connect_trusted(
-        tcp, ep->ip, ep->port, client->config.pinned_server_fps,
-        (size_t)client->config.pinned_server_fp_count);
+        tcp, ep->ip, ep->port, trusted, trusted_n);
     if (!conn) {
         QGP_LOG_ERROR(LOG_TAG, "TCP connect failed to %s:%d (socket error)", ep->ip, ep->port);
         fprintf(stderr, "[NODUS_CLIENT] TCP connect failed to %s:%d (socket error)\n", ep->ip, ep->port);
@@ -5427,16 +5447,16 @@ bad:
     return -1;
 }
 
-int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
-                                  const uint8_t *const *keys,
-                                  const size_t *key_lens, size_t n_keys,
-                                  nodus_dnac_state_proof_t *out,
-                                  uint8_t **raw_out, int *server_err_out)
+int nodus_client_dnac_state_proof_raw(nodus_client_t *client, int leg,
+                                      const uint8_t *const *keys,
+                                      const size_t *key_lens, size_t n_keys,
+                                      uint8_t **raw_out, size_t *raw_len_out,
+                                      int *server_err_out)
 {
     if (server_err_out) *server_err_out = 0;
     if (raw_out) *raw_out = NULL;
-    if (out) memset(out, 0, sizeof(*out));
-    if (!nodus_client_is_ready(client) || !out || !raw_out) return -1;
+    if (raw_len_out) *raw_len_out = 0;
+    if (!nodus_client_is_ready(client) || !raw_out || !raw_len_out) return -1;
 
     uint8_t *buf = malloc(CLIENT_BUF_SIZE);
     if (!buf) return -1;
@@ -5465,12 +5485,40 @@ int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
         if (server_err_out) *server_err_out = rc;
         return rc;
     }
-    /* the decoded node pointers point into a private copy of the reply */
+    /* a private copy of the reply, handed out whole: what a decoder points
+     * into, and what a judge of the proof reads when this build's decoder
+     * refuses it */
     uint8_t *copy = malloc(req->raw_response_len ? req->raw_response_len : 1);
     if (!copy) { free_pending(client, req); return -1; }
-    memcpy(copy, req->raw_response, req->raw_response_len);
+    if (req->raw_response_len)
+        memcpy(copy, req->raw_response, req->raw_response_len);
     size_t clen = req->raw_response_len;
     free_pending(client, req);
+    *raw_out = copy;
+    *raw_len_out = clen;
+    return 0;
+}
+
+int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
+                                  const uint8_t *const *keys,
+                                  const size_t *key_lens, size_t n_keys,
+                                  nodus_dnac_state_proof_t *out,
+                                  uint8_t **raw_out, int *server_err_out)
+{
+    uint8_t *copy = NULL;
+    size_t   clen = 0;
+    int      rc;
+
+    if (out) memset(out, 0, sizeof(*out));
+    if (raw_out) *raw_out = NULL;
+    if (!out || !raw_out) {
+        if (server_err_out) *server_err_out = 0;
+        return -1;
+    }
+    rc = nodus_client_dnac_state_proof_raw(client, leg, keys, key_lens, n_keys,
+                                           &copy, &clen, server_err_out);
+    if (rc != 0) return rc;
+    /* the decoded node pointers point into the private copy of the reply */
     if (nodus_dnac_state_proof_decode(copy, clen, n_keys, out) != 0) {
         free(copy);
         return NODUS_ERR_PROTOCOL_ERROR;

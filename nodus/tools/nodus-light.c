@@ -186,6 +186,7 @@
 #include "nodus/nodus_types.h"
 #include "crypto/nodus_identity.h"
 #include "client/nodus_light_provider.h"
+#include "client/nodus_light_root.h"        /* the trust-root decisions    */
 #include "transport/nodus_tcp.h"            /* nodus_time_mono_ms          */
 #include "witness/nodus_witness_runtime.h"  /* NODUS_RT_GEN_* (macros only) */
 #include "dnac/cmt_block.h"                 /* CMT_BLOCK_PROTOCOL,
@@ -662,6 +663,18 @@ static int parse_args(int argc, char **argv, int first, bool allow_trust,
                         "128-hex pin\n", val);
                 return -1;
             }
+            /* K25-12 asks for two NODES: the same key twice would count as
+             * two answers and fill both the primary and the witness */
+            for (size_t j = 0; j < a->n_nodes; j++) {
+                if (memcmp(a->nodes[j].pin.bytes,
+                           a->nodes[a->n_nodes].pin.bytes,
+                           sizeof(a->nodes[j].pin.bytes)) == 0) {
+                    fprintf(stderr, "--node %s: this key is already given "
+                            "with another --node; two nodes are needed\n",
+                            val);
+                    return -1;
+                }
+            }
             snprintf(a->nodes[a->n_nodes].label,
                      sizeof(a->nodes[a->n_nodes].label), "node%u",
                      (unsigned)(a->n_nodes + 1));
@@ -1107,18 +1120,9 @@ static void light_compat_check(light_net_t *net, size_t i)
 
 /* ── K25-11: the node-list refresh (file header) ─────────────────────── */
 
-/* True when `pk` is, byte for byte, the key of a validator of `vs`. */
-static bool valset_has_key(const cmt_validator_set_t *vs,
-                           const uint8_t pk[NODUS_PK_BYTES])
-{
-    for (size_t j = 0; j < vs->validators_len; j++) {
-        const cmt_pb_public_key_t *k = &vs->validators[j].pub_key;
-        if (k->present && memcmp(k->key, pk, CMT_PB_PUBKEY_LEN) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
+/* "Is this key a validator of the set, and what is its pin" is
+ * nodus_light_root_valset_pin (client/nodus_light_root.h): the decision is
+ * shared with the browser module, this program only calls it. */
 
 /* True when s[0..len) is a dotted IPv4 literal: four groups of 1..3
  * decimal digits, each 0..255. */
@@ -1263,13 +1267,17 @@ static size_t light_refresh(cmt_light_client_t *c, light_net_t *net,
         size_t                           slot;
 
         /* K25-11: a member of the set THIS client verified, by key. */
-        if (!valset_has_key(vs, e->pubkey)) {
-            not_in_set++;
-            continue;
-        }
-        if (qgp_sha3_512(e->pubkey, NODUS_PK_BYTES, fp.bytes) != 0) {
-            QGP_LOG_ERROR(LOG_TAG, "node-list refresh: SHA3-512 failed");
-            break;
+        {
+            const int pin_rc = nodus_light_root_valset_pin(vs, e->pubkey,
+                                                           fp.bytes);
+            if (pin_rc == 0) {
+                not_in_set++;
+                continue;
+            }
+            if (pin_rc < 0) {
+                QGP_LOG_ERROR(LOG_TAG, "node-list refresh: SHA3-512 failed");
+                break;
+            }
         }
         if (net_slot_of_id(net, fp.bytes, sizeof(fp.bytes)) < net->n) {
             listed++;
@@ -1735,10 +1743,15 @@ static int light_rebuild(cmt_light_client_t **cp, light_net_t *net,
 
 /* ── the trust root (file header, THE TRUST ROOT) ────────────────────── */
 
-/* root_pick's answers: where the root comes from. */
+/* root_pick's answers: where the root comes from. The values are those of
+ * nodus_light_root_mode_t (client/nodus_light_root.h), which decides. */
 #define LIGHT_ROOT_OPERATOR  0   /* --trust-height / --trust-hash        */
 #define LIGHT_ROOT_STORE     1   /* the stored block (or a locked store) */
 #define LIGHT_ROOT_AUTO      2   /* K25-12, root_auto                    */
+_Static_assert(LIGHT_ROOT_OPERATOR == (int)NODUS_LIGHT_ROOT_FROM_OPERATOR &&
+               LIGHT_ROOT_STORE == (int)NODUS_LIGHT_ROOT_FROM_STORE &&
+               LIGHT_ROOT_AUTO == (int)NODUS_LIGHT_ROOT_FROM_AUTO,
+               "the root modes are the shared decision's values");
 
 /*
  * Steps 1-4 of THE TRUST ROOT, before any network call. `buf` is scratch
@@ -1746,18 +1759,26 @@ static int light_rebuild(cmt_light_client_t **cp, light_net_t *net,
  * the unit test tests/test_nodus_light.c passes a fixed clock); it is
  * called only when the store holds a block, at the same point as before.
  * Returns 0 with *mode set; -1 when the store or the clock cannot be read
- * (the reason is printed).
+ * (the reason is printed). The reads, the clock and the lines printed are
+ * here; WHICH step applies is nodus_light_root_decide's.
  */
 static int root_pick_at(const light_args_t *a, light_store_t *st,
                         int64_t stored_last, cmt_light_block_buf_t *buf,
                         int (*now_fn)(cmt_time_t *out), int *mode)
 {
-    uint64_t   total = 0, uncleared = 0;
-    bool       found = false, expired = false;
-    cmt_time_t now;
+    uint64_t                total = 0, uncleared = 0;
+    bool                    found = false, expired = false;
+    cmt_time_t              now;
+    nodus_light_root_in_t   in;
+    nodus_light_root_mode_t m = NODUS_LIGHT_ROOT_FROM_STORE;
+    nodus_light_root_why_t  why = NODUS_LIGHT_ROOT_WHY_OPERATOR;
 
-    if (a->have_trust_height) {                              /* step 1 */
-        *mode = LIGHT_ROOT_OPERATOR;
+    memset(&in, 0, sizeof(in));
+    in.have_trust_height = a->have_trust_height;
+    in.no_auto_root      = a->no_auto_root;
+    if (in.have_trust_height) {                              /* step 1 */
+        (void)nodus_light_root_decide(&in, &m, &why);
+        *mode = (int)m;
         return 0;
     }
     if (cmt_light_store_db_attack_records(st->db, &total,
@@ -1786,31 +1807,35 @@ static int root_pick_at(const light_args_t *a, light_store_t *st,
                     (long long)stored_last);
             return -1;
         }
-        if (!expired) {                                      /* step 3 */
-            *mode = LIGHT_ROOT_STORE;
-            return 0;
-        }
     }
-    if (uncleared > 0) {                         /* step 2 (K25-10) */
-        printf("The light client is locked by an attack record, so it takes "
-               "no new starting point until the operator clears it.\n");
-        fflush(stdout);
-        *mode = LIGHT_ROOT_STORE;
-        return 0;
-    }
-    if (a->no_auto_root) {
+    in.attack_uncleared  = uncleared;
+    in.have_stored_block = stored_last > 0;
+    in.stored_expired    = expired;
+    if (nodus_light_root_decide(&in, &m, &why) != 0) {
+        /* why == NODUS_LIGHT_ROOT_WHY_REFUSED_OLD_ROOT: the only refusal */
         fprintf(stderr, "the trusted block is older than 48 hours; it was "
                 "given with --trust-height: start again with a new one\n");
         return -1;
     }
-    if (stored_last > 0) {
+    switch (why) {
+    case NODUS_LIGHT_ROOT_WHY_LOCKED:            /* step 2 (K25-10) */
+        printf("The light client is locked by an attack record, so it takes "
+               "no new starting point until the operator clears it.\n");
+        fflush(stdout);
+        break;
+    case NODUS_LIGHT_ROOT_WHY_AUTO_EXPIRED:      /* step 4 */
         printf("The last trusted block is older than 48 hours: taking a new "
                "starting point from the network.\n");
-    } else {
+        fflush(stdout);
+        break;
+    case NODUS_LIGHT_ROOT_WHY_AUTO_FIRST:        /* step 4 */
         printf("First start: taking a starting point from the network.\n");
+        fflush(stdout);
+        break;
+    default:                                     /* step 3: nothing printed */
+        break;
     }
-    fflush(stdout);
-    *mode = LIGHT_ROOT_AUTO;                                 /* step 4 */
+    *mode = (int)m;
     return 0;
 }
 
@@ -1847,7 +1872,9 @@ static int root_auto(light_net_t *net, size_t n_pinned,
     size_t                     p = n_pinned, first = n_pinned, answers = 0;
     int64_t                    h_latest = 0, h = 0, target;
     int                        prc;
+    nodus_light_root_tally_t   tally;
 
+    nodus_light_root_tally_init(&tally);
     for (size_t i = 0; i < n_pinned; i++) {
         if (net_slot_ready(net, i)) { p = i; break; }
     }
@@ -1902,10 +1929,16 @@ static int root_auto(light_net_t *net, size_t n_pinned,
                          (long long)target);
             continue;
         }
-        if (answers == 0) {
-            memcpy(hash_out, hash, CMT_TMHASH_SIZE);
-            first = i;
-        } else if (memcmp(hash_out, hash, CMT_TMHASH_SIZE) != 0) {
+        /* The agreement is nodus_light_root_tally_*: no id is passed, so
+         * every slot that answers counts, as before. */
+        switch (nodus_light_root_tally_add(&tally, NULL, hash)) {
+        case NODUS_LIGHT_ROOT_TALLY_COUNTED:
+            if (tally.answers == 1u) {
+                memcpy(hash_out, hash, CMT_TMHASH_SIZE);
+                first = i;
+            }
+            break;
+        case NODUS_LIGHT_ROOT_TALLY_DISAGREE:
             /* No majority is taken (K25-12). */
             QGP_LOG_ERROR(LOG_TAG, "automatic root: %s and %s hold different "
                           "blocks at %lld", net->nodes[first].label,
@@ -1916,10 +1949,15 @@ static int root_auto(light_net_t *net, size_t n_pinned,
                     (long long)target, net->nodes[first].label,
                     net->nodes[i].label);
             return LIGHT_AUTO_DISAGREE;
+        default:                    /* not reachable without a node id */
+            QGP_LOG_ERROR(LOG_TAG, "automatic root: the agreement tally "
+                          "refused an answer of %s", net->nodes[i].label);
+            return LIGHT_AUTO_FAULT;
         }
-        answers++;
+        answers = tally.answers;
     }
-    if (answers < NODUS_LIGHT_AUTO_ROOT_MIN_ANSWERS) {
+    if (!nodus_light_root_tally_enough(&tally,
+                                       NODUS_LIGHT_AUTO_ROOT_MIN_ANSWERS)) {
         QGP_LOG_INFO(LOG_TAG, "automatic root: %u node(s) answered block "
                      "%lld, %u needed", (unsigned)answers, (long long)target,
                      (unsigned)NODUS_LIGHT_AUTO_ROOT_MIN_ANSWERS);

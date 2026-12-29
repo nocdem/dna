@@ -49,7 +49,16 @@
  *     log line is due once per distinct (outcome, generation, next
  *     generation, next height), never for an OK answer, and again when a
  *     state comes back after an OK answer. The dnac_ruleset_info call
- *     around it (light_compat_check) is not driven.
+ *     around it (light_compat_check) is not driven;
+ *   · PROVIDER MEMORY (wallet node-list plan D4, package L1; the only case
+ *     that runs the REAL nodus_light_provider.c, over three wrapped client
+ *     calls — see t_provider_memory): off by default; a second request for
+ *     the same stated height from the same node is answered from memory
+ *     with exactly the block a fresh request gives; never for height 0;
+ *     another node's key, no key, a reconnect during the request, no
+ *     session, an answer at another height and undecodable bytes keep it
+ *     from being used or kept; release / switching off free it.
+ *   The cases above are unchanged by that addition.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * A default build (the target includes nodus/tools/ for the program
@@ -80,7 +89,9 @@
  *     and `clients[i].state = NODUS_CLIENT_READY` with no session behind
  *     it, and its provider table is the mock's. The pinned provider over
  *     dnac_light_block (nodus_light_provider.c, its decode and its
- *     RATE_LIMITED → NO_RESPONSE mapping) is NOT exercised.
+ *     RATE_LIMITED → NO_RESPONSE mapping) is NOT exercised — except its
+ *     memory of the last block, which t_provider_memory drives over fake
+ *     client calls.
  *  3. THE MOCK DOES NOT VALIDATE (as in test_cmt_light_client.c): it
  *     returns the block it holds; the light client's own checks judge it.
  *  4. ML-DSA-87 signing is HEDGED; header hashes depend only on header
@@ -1121,6 +1132,303 @@ out:
     return ret;
 }
 
+/* ══ the provider's memory of the last block (plan D4; package L1) ═══════ */
+
+/* The real provider (src/client/nodus_light_provider.c) over a client that
+ * has no session: the three client calls it makes are WRAPPED at link time
+ * (-Wl,--wrap in CMake), so this test counts what would have gone to the
+ * node, and decides what the node says, the key it has and the session it
+ * is on. Unarmed, each wrapper is the real function: every other case of
+ * this file runs as before. */
+extern int __real_nodus_client_dnac_light_block(nodus_client_t *client,
+                                                uint64_t height,
+                                                uint64_t *height_out,
+                                                uint8_t **lb_out,
+                                                size_t *lb_len_out,
+                                                int *server_err_out);
+extern uint64_t __real_nodus_client_conn_generation(const nodus_client_t *c);
+extern int __real_nodus_client_server_fp(nodus_client_t *c, nodus_key_t *out);
+
+typedef struct {
+    bool        armed;
+    unsigned    calls;          /* dnac_light_block requests               */
+    int64_t     last_height;    /* the height of the last request          */
+    uint64_t    gen;            /* the connection generation               */
+    bool        bump_in_request;/* a reconnect during the request          */
+    uint64_t    answer_h;       /* 0: the height asked (the latest for 0)  */
+    bool        junk;           /* answer with bytes that do not decode    */
+    nodus_key_t fp;             /* the key hash of the connected node      */
+    int         fp_rc;          /* 0, or -1: not connected                 */
+    uint8_t    *blk[CHAIN_LEN + 1];
+    size_t      blk_len[CHAIN_LEN + 1];
+} tfake_t;
+
+static tfake_t g_fake;
+
+int __wrap_nodus_client_dnac_light_block(nodus_client_t *client,
+                                         uint64_t height,
+                                         uint64_t *height_out,
+                                         uint8_t **lb_out, size_t *lb_len_out,
+                                         int *server_err_out)
+{
+    uint64_t at;
+    const uint8_t *src;
+    size_t n;
+
+    if (!g_fake.armed) {
+        return __real_nodus_client_dnac_light_block(client, height,
+                                                    height_out, lb_out,
+                                                    lb_len_out,
+                                                    server_err_out);
+    }
+    g_fake.calls++;
+    g_fake.last_height = (int64_t)height;
+    if (server_err_out) *server_err_out = 0;
+    at = height == 0 ? (uint64_t)CHAIN_LEN : height;
+    if (at > (uint64_t)CHAIN_LEN) return NODUS_ERR_HEIGHT_TOO_HIGH;
+    if (g_fake.junk) {
+        static const uint8_t junk[16] = { 0xFF, 0xFE, 0xFD, 0xFC };
+        src = junk;
+        n = sizeof(junk);
+    } else {
+        src = g_fake.blk[at];
+        n = g_fake.blk_len[at];
+    }
+    *lb_out = malloc(n);
+    if (*lb_out == NULL) return -1;
+    memcpy(*lb_out, src, n);
+    *lb_len_out = n;
+    *height_out = g_fake.answer_h ? g_fake.answer_h : at;
+    if (g_fake.bump_in_request) g_fake.gen++;
+    return 0;
+}
+
+uint64_t __wrap_nodus_client_conn_generation(const nodus_client_t *c)
+{
+    return g_fake.armed ? g_fake.gen : __real_nodus_client_conn_generation(c);
+}
+
+int __wrap_nodus_client_server_fp(nodus_client_t *c, nodus_key_t *out)
+{
+    if (!g_fake.armed) return __real_nodus_client_server_fp(c, out);
+    if (g_fake.fp_rc != 0 || out == NULL) return -1;
+    *out = g_fake.fp;
+    return 0;
+}
+
+/* the block a decode of `out` gives, as bytes */
+static bool same_block(const cmt_light_block_buf_t *a,
+                       const cmt_light_block_buf_t *b)
+{
+    uint8_t *x = NULL, *y = NULL;
+    size_t   xl = 0, yl = 0;
+    bool     same = false;
+
+    if (cmt_light_block_encode(&a->lb, &x, &xl) == CMT_OK &&
+        cmt_light_block_encode(&b->lb, &y, &yl) == CMT_OK) {
+        same = xl == yl && memcmp(x, y, xl) == 0;
+    }
+    free(x);
+    free(y);
+    return same;
+}
+
+/*
+ * WHAT IT PROVES (plan D4, MEMORY of nodus_light_provider.h): off by
+ * default; once on, a second request for the SAME stated height from the
+ * SAME node is answered from memory (no request goes out) with exactly the
+ * block a fresh request gives; the memory holds one block; a request for
+ * the newest (height 0) neither reads nor writes it; another node's key, a
+ * client without a key (not connected), a connection generation that
+ * changed during the request or is 0, an answer at another height than
+ * asked and bytes that do not decode all leave nothing remembered or
+ * nothing answered; release and switching off free it.
+ * HOW IT CAN LIE: the client calls are fakes (the real ones are covered by
+ * test_light_block_rpc, which this file does not repeat), so a defect in
+ * what the real nodus_client_server_fp / conn_generation return is not
+ * seen here; test_client_pin covers the key hash of a real session.
+ */
+static int t_provider_memory(void)
+{
+    nodus_client_t        *cl = calloc(1, sizeof(*cl));
+    nodus_light_provider_t p;
+    cmt_light_provider_t   tab;
+    cmt_light_provider_error_t perr;
+    cmt_light_block_buf_t *a = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *src = cmt_light_block_buf_new();
+    nodus_key_t            pin;
+    int                    ret = 1;
+
+    memset(&g_fake, 0, sizeof(g_fake));
+    memset(&p, 0, sizeof(p));
+    if (cl == NULL || a == NULL || b == NULL || src == NULL) {
+        fprintf(stderr, "allocation failed\n");
+        goto out;
+    }
+    pat(pin.bytes, sizeof(pin.bytes), 0x31);
+    cl->config.pinned_server_fps      = &pin;
+    cl->config.pinned_server_fp_count = 1;
+    T(nodus_light_provider_init(&p, cl, g_chain, sizeof(g_chain),
+                                CMT_BLOCK_PROTOCOL, &tab) == CMT_OK,
+      "memory: provider init");
+    for (int64_t h = 1; h <= CHAIN_LEN; h++) {
+        T(mock_copy(src, &F->chain[h]) == CMT_OK, "memory: block copy");
+        T(cmt_light_block_encode(&src->lb, &g_fake.blk[h],
+                                 &g_fake.blk_len[h]) == CMT_OK,
+          "memory: block bytes");
+    }
+    g_fake.armed = true;
+    g_fake.gen   = 1;
+    pat(g_fake.fp.bytes, sizeof(g_fake.fp.bytes), 0xA1);   /* node A */
+
+#define ASK(hh, out_buf) \
+    tab.light_block(tab.ctx, (hh), (out_buf), &perr)
+
+    /* off by default: two requests, two calls, nothing kept */
+    T(ASK(3, a) == CMT_OK && ASK(3, b) == CMT_OK, "memory: off, two asks");
+    T(g_fake.calls == 2 && p.mem == NULL && p.mem_hits == 0,
+      "memory: off by default, every ask goes to the node");
+
+    /* on: the second ask for the same height is answered from memory */
+    T(nodus_light_provider_set_memory(&p, true), "memory: on");
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 3, "memory: first ask goes out");
+    T(ASK(3, b) == CMT_OK, "memory: second ask");
+    T(g_fake.calls == 3 && p.mem_hits == 1,
+      "memory: the second ask for the same height needs no request");
+    T(same_block(a, b), "memory: a hit is exactly what a fresh ask gives");
+    T(b->lb.signed_header != NULL && b->header.height == 3,
+      "memory: and it is the block of that height");
+
+    /* one block: another height replaces it */
+    T(ASK(4, a) == CMT_OK && g_fake.calls == 4, "memory: height 4 goes out");
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 5,
+      "memory: height 3 is no longer held");
+    T(ASK(3, b) == CMT_OK && g_fake.calls == 5 && p.mem_hits == 2,
+      "memory: and is held again");
+
+    /* "the newest": never read from memory, never written to it */
+    T(ASK(0, a) == CMT_OK && ASK(0, b) == CMT_OK && g_fake.calls == 7,
+      "memory: height 0 asks the node each time");
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 7 && p.mem_hits == 3,
+      "memory: and did not disturb what was held");
+    T(ASK(CHAIN_LEN, a) == CMT_OK && g_fake.calls == 8,
+      "memory: the stated height of the newest block is not the same ask");
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 9,
+      "memory: a held block is replaced by the next stated height");
+
+    /* another node: its key is another */
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 9, "memory: held");
+    pat(g_fake.fp.bytes, sizeof(g_fake.fp.bytes), 0xB2);   /* node B */
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 10,
+      "memory: another node's key: asked, not answered from memory");
+    pat(g_fake.fp.bytes, sizeof(g_fake.fp.bytes), 0xA1);   /* back to A */
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 11,
+      "memory: the copy is now node B's, node A is asked again");
+
+    /* no key (not connected): asked, nothing kept */
+    g_fake.fp_rc = -1;
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 12,
+      "memory: a client without a key hash is not answered from memory");
+    g_fake.fp_rc = 0;
+    T(ASK(3, a) == CMT_OK && g_fake.calls == 12,
+      "memory: what was held before is still held");
+
+    /* a reconnect during the request: nothing is kept for that answer */
+    g_fake.bump_in_request = true;
+    T(ASK(5, a) == CMT_OK && g_fake.calls == 13, "memory: ask 5, reconnect");
+    g_fake.bump_in_request = false;
+    T(ASK(5, a) == CMT_OK && g_fake.calls == 14,
+      "memory: an answer received across a reconnect was not kept");
+    T(ASK(5, b) == CMT_OK && g_fake.calls == 14, "memory: the next one is");
+    /* no session (generation 0) */
+    g_fake.gen = 0;
+    T(ASK(6, a) == CMT_OK && ASK(6, b) == CMT_OK && g_fake.calls == 16,
+      "memory: no session generation: never kept");
+    g_fake.gen = 1;
+
+    /* the node answers another height than asked */
+    g_fake.answer_h = 2;
+    T(ASK(4, a) == CMT_OK && ASK(4, b) == CMT_OK && g_fake.calls == 18,
+      "memory: an answer at another height than stated is not kept");
+    g_fake.answer_h = 0;
+
+    /* bytes that do not decode */
+    g_fake.junk = true;
+    T(ASK(6, a) == CMT_REJECT &&
+      perr.code == CMT_LIGHT_PROVIDER_ERR_BAD_LIGHT_BLOCK,
+      "memory: junk is BAD_LIGHT_BLOCK");
+    g_fake.junk = false;
+    T(ASK(6, a) == CMT_OK && g_fake.calls == 20,
+      "memory: junk was not kept");
+
+    /* release and switching off */
+    T(ASK(6, b) == CMT_OK && g_fake.calls == 20 && p.mem_hits == 7,
+      "memory: held (seven answers from memory in all)");
+    nodus_light_provider_release(&p);
+    T(p.mem == NULL && p.mem_len == 0 && p.mem_height == 0,
+      "memory: release frees it");
+    nodus_light_provider_release(&p);          /* twice is safe */
+    nodus_light_provider_release(NULL);
+    T(ASK(6, a) == CMT_OK && g_fake.calls == 21,
+      "memory: after release the node is asked");
+    T(nodus_light_provider_set_memory(&p, false) && p.mem == NULL &&
+      !p.remember, "memory: off frees it");
+    T(ASK(6, a) == CMT_OK && ASK(6, b) == CMT_OK && g_fake.calls == 23,
+      "memory: off: every ask goes out");
+    T(!nodus_light_provider_set_memory(NULL, true), "memory: NULL provider");
+#undef ASK
+    ret = 0;
+out:
+    nodus_light_provider_release(&p);
+    g_fake.armed = false;
+    for (int i = 0; i <= CHAIN_LEN; i++) free(g_fake.blk[i]);
+    memset(&g_fake, 0, sizeof(g_fake));
+    cmt_light_block_buf_free(a);
+    cmt_light_block_buf_free(b);
+    cmt_light_block_buf_free(src);
+    free(cl);
+    return ret;
+}
+
+/*
+ * --node with a key that is already in the list is refused when the
+ * arguments are read (K25-12 asks for two NODES; one key twice would be two
+ * answers and both the primary and the witness). Distinct keys are taken.
+ * HOW IT CAN LIE: the refusal is read from parse_args' return value; the
+ * sentence goes to stderr and is not captured here.
+ */
+#define PIN_A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define PIN_B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+static int t_node_args(void)
+{
+    light_args_t a;
+    int          ret = 1;
+    char *ok2[] = { "nodus-light", "run", "--data", "/tmp/x",
+                    "--node", "127.0.0.1:4001:" PIN_A,
+                    "--node", "127.0.0.2:4001:" PIN_B };
+    char *same_key[] = { "nodus-light", "run", "--data", "/tmp/x",
+                    "--node", "127.0.0.1:4001:" PIN_A,
+                    "--node", "127.0.0.2:4001:" PIN_A };
+    char *same_entry[] = { "nodus-light", "run", "--data", "/tmp/x",
+                    "--node", "127.0.0.1:4001:" PIN_A,
+                    "--node", "127.0.0.2:4001:" PIN_B,
+                    "--node", "127.0.0.1:4001:" PIN_A };
+
+    T(parse_args(8, ok2, 2, true, true, true, &a) == 0 && a.n_nodes == 2,
+      "nodes: two distinct keys are taken");
+    T(parse_args(8, same_key, 2, true, true, true, &a) == -1,
+      "nodes: the same key at another address is refused");
+    T(parse_args(10, same_entry, 2, true, true, true, &a) == -1,
+      "nodes: the same entry twice is refused");
+    ret = 0;
+out:
+    return ret;
+}
+
 /* The program's functions this test does not call, referenced so the
  * included source builds without unused-function warnings. */
 static void keep_program_functions(void)
@@ -1156,6 +1464,8 @@ int main(void)
     if (t_pinned_only() != 0) goto out;
     if (t_retryable() != 0) goto out;
     if (t_compat_judge() != 0) goto out;
+    if (t_provider_memory() != 0) goto out;
+    if (t_node_args() != 0) goto out;
 
     printf("test_nodus_light: %d checks OK\n", g_checks);
     rc = 0;
