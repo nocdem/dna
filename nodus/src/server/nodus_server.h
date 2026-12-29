@@ -483,6 +483,7 @@ nodus_server_witness_host_config(const nodus_server_config_t *cfg,
     memcpy(out->bind_ip, cfg->bind_ip, sizeof(out->bind_ip));
     memcpy(out->external_ip, cfg->external_ip, sizeof(out->external_ip));
     out->witness_port = cfg->witness_port;
+    out->ws_port = cfg->ws_port;
     memcpy(out->data_path, cfg->data_path, sizeof(out->data_path));
     /* The combined binary's address-record sequence file stays where it
      * has always been: the identity directory (empty → the witness uses

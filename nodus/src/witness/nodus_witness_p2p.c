@@ -177,6 +177,11 @@ struct nodus_witness_p2p {
     /* IDs that JOINED the set, summed over every refresh (the purge's
      * input, bonded_purge_new) — nodus_witness_p2p_bonded_joined_total */
     uint64_t                    bonded_joined_total;
+    /* Counted for the tests of dnac_node_addrs (nodus_witness_p2p_node_addr_calls,
+     * nodus_witness_p2p_bonded_at_calls): the look-ups made by hash, and the
+     * walks over the bonded set by position. Diagnostics only. */
+    uint64_t                    node_addr_calls;
+    uint64_t                    bonded_at_calls;
     /* a frozen storage-set member without a registry row was skipped and
      * logged once (bonded_add_storage_set) */
     bool                        storage_orphan_warned;
@@ -452,6 +457,21 @@ uint64_t nodus_witness_p2p_bonded_joined_total(const nodus_witness_p2p_t *p)
     return p != NULL ? p->bonded_joined_total : 0;
 }
 
+uint64_t nodus_witness_p2p_node_addr_calls(const nodus_witness_p2p_t *p)
+{
+    return p != NULL ? p->node_addr_calls : 0;
+}
+
+uint64_t nodus_witness_p2p_bonded_at_calls(const nodus_witness_p2p_t *p)
+{
+    return p != NULL ? p->bonded_at_calls : 0;
+}
+
+nodus_p2p_host_t *nodus_witness_p2p_host(nodus_witness_p2p_t *p)
+{
+    return p != NULL ? &p->host : NULL;
+}
+
 void nodus_witness_p2p_refresh_bonded(nodus_witness_p2p_t *p)
 {
     uint64_t tip = 0;
@@ -588,7 +608,11 @@ bool nodus_witness_p2p_bonded_at(nodus_witness_p2p_t *p, int i,
                                  char id[CMT_P2P_ID_CAP],
                                  uint8_t pk[NODUS_PK_BYTES])
 {
-    if (p == NULL || i < 0 || i >= p->n_bonded) {
+    if (p == NULL) {
+        return false;
+    }
+    p->bonded_at_calls++;
+    if (i < 0 || i >= p->n_bonded) {
         return false;
     }
     if (id != NULL) {
@@ -883,6 +907,28 @@ bool nodus_witness_p2p_signed_addr(nodus_witness_p2p_t *p,
                                    char *out, size_t cap)
 {
     return p != NULL && nodus_p2p_host_signed_addr(&p->host, pk, out, cap);
+}
+
+bool nodus_witness_p2p_node_addr(nodus_witness_p2p_t *p, const uint8_t fp[64],
+                                 char addr[NODUS_P2P_NODE_ADDR_CAP],
+                                 uint8_t *web)
+{
+    char id[CMT_P2P_ID_CAP];
+
+    if (web != NULL) {
+        *web = 0;
+    }
+    if (p == NULL || fp == NULL || addr == NULL || web == NULL) {
+        return false;
+    }
+    p->node_addr_calls++;
+    /* one binary search by the ID, then one look-up of the signed record by
+     * the same ID: no walk over the bonded keys, no hash of a key */
+    nodus_p2p_host_id_of_fp(fp, id);
+    if (bonded_find(p, id) == NULL) {
+        return false;
+    }
+    return nodus_p2p_host_node_addr(&p->host, fp, addr, web);
 }
 
 /* ── the consensus seam (file header) ───────────────────────────────── */
@@ -3022,6 +3068,7 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     hp.listen_ip = prm->listen_ip;
     hp.listen_port = prm->listen_port;
     hp.external_ip = prm->external_ip;
+    hp.ws_port = prm->ws_port;
     hp.data_path = prm->data_path;
     hp.seq_dir = prm->seq_dir;
     hp.open_listener = prm->open_listener;

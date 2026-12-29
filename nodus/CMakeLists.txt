@@ -3565,6 +3565,22 @@ target_compile_definitions(test_msig_query PRIVATE
                            NODUS_CLIENT_TEST_SEAM=1)
 add_test(NAME test_msig_query COMMAND test_msig_query)
 
+# N2 of the wallet node-list plan (docs/plans/approved/2026-12-29-wallet-
+# node-list.md 7.1, 12.1): dnac_node_addrs - the request decoder and the
+# handler through the real dispatcher (a chain database, no 4004 host), the
+# answer's size at 64 rows, the client's strict decoder and "node too old"
+# mapping. Compiles nodus_client.c itself with NODUS_CLIENT_TEST_SEAM=1 (the
+# test_msig_query arrangement). Default build, no environment, no port. The
+# look-up of a signed address and the announcement are test_witness_p2p.c
+# part 4 and test_p2p_host.c part (8). See the file's "HOW IT CAN PASS FALSELY".
+add_executable(test_node_addrs_rpc tests/test_node_addrs_rpc.c
+               src/client/nodus_client.c)
+target_link_libraries(test_node_addrs_rpc nodus dsa kem nodus crypto pthread)
+target_compile_definitions(test_node_addrs_rpc PRIVATE
+                           NODUS_WITNESS_INTERNAL_API
+                           NODUS_CLIENT_TEST_SEAM=1)
+add_test(NAME test_node_addrs_rpc COMMAND test_node_addrs_rpc)
+
 # FLEET-TM-R3 W2 (R3-C1c) — THE STARTUP TABLE over a REAL version-3
 # chain: the genesis document loader (stored row, provider, refusals),
 # InitChain called exactly once and never again, the Handshaker's height

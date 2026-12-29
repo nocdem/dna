@@ -463,6 +463,13 @@ typedef struct {
 
 void nodus_p2p_budget_light(nodus_p2p_budget_t *b);
 
+/** The longest browser-entry announcement, with its NUL: "wss://" + the
+ *  longest dotted IPv4 (15) + ":443" = 25 characters. */
+#define NODUS_P2P_WEB_ENTRY_CAP  32
+/** The longest "a.b.c.d:port" of nodus_p2p_host_node_addr, with its NUL:
+ *  "255.255.255.255:65535" = 21 characters. */
+#define NODUS_P2P_NODE_ADDR_CAP  24
+
 /** What the host is built from. Every pointer is borrowed and must outlive
  *  the call (`identity` the host). */
 typedef struct {
@@ -472,6 +479,12 @@ typedef struct {
     const char *listen_ip;                   /* IP literal (bind)         */
     uint16_t    listen_port;
     const char *external_ip;                 /* "" = none                 */
+    /** The node's browser entry (nodus.json "ws_port"; 0 = it has none, the
+     *  value of every host that is not a full node with the entry). With a
+     *  non-zero value and an IPv4 `external_ip` the host announces the entry
+     *  in `rpc_address` of its NodeInfo (nodus_p2p_host_web_entry_text);
+     *  otherwise the field stays empty, as before. */
+    uint16_t    ws_port;
     const char *data_path;                   /* the address book file     */
     const char *seq_dir;                     /* the own-record seq file   */
     bool        open_listener;               /* false: no accept (tests)  */
@@ -513,6 +526,9 @@ typedef struct {
     char                        listen_ip[64];
     uint16_t                    listen_port;
     char                        external_ip[64];
+    /** What this host puts in `rpc_address` of its NodeInfo: the text of
+     *  nodus_p2p_host_web_entry_text, or "" (no browser entry announced). */
+    char                        rpc_address[NODUS_P2P_WEB_ENTRY_CAP];
     int                         n_workers;     /* params.n_workers       */
     nodus_p2p_host_policy_t     policy;
 
@@ -745,6 +761,47 @@ bool nodus_p2p_host_send_now(nodus_p2p_host_t *h, const char *peer_id,
 bool nodus_p2p_host_signed_addr(nodus_p2p_host_t *h,
                                 const uint8_t pk[NODUS_PK_BYTES],
                                 char *out, size_t cap);
+
+/**
+ * The announcement of a browser entry (plan 2026-12-29-wallet-node-list 7.2):
+ * "wss://" + the node's IPv4 address + ":443", written to `out` (NUL
+ * terminated). It is written only when `ws_port` is not 0 and `external_ip`
+ * is exactly a dotted IPv4 address ("1.2.3.4": no IPv6 text, no mapped form,
+ * no leading zeros, no host name); every other input gives "" and 0, which is
+ * the NodeInfo field as it was before.
+ * @return the length written; 0 when nothing is announced (also when `cap`
+ *         is smaller than NODUS_P2P_WEB_ENTRY_CAP).
+ */
+size_t nodus_p2p_host_web_entry_text(uint16_t ws_port, const char *external_ip,
+                                     char *out, size_t cap);
+
+/**
+ * The ID of the node whose chain key hash (SHA3-512 of its public key) is
+ * `fp`: the lower-case hex of its first 32 bytes (the ID cmt_p2p_pubkey_to_id
+ * derives from the key). No hashing, no allocation.
+ */
+void nodus_p2p_host_id_of_fp(const uint8_t fp[64], char out[CMT_P2P_ID_CAP]);
+
+/**
+ * The 4004 address of the node whose chain key hash (SHA3-512 of its public
+ * key) is `fp`, as "a.b.c.d:port", and whether it announces a browser entry
+ * (dnac_node_addrs, plan 7.1). ONE look-up: the first 32 bytes of `fp` are
+ * the node's ID; the signed record is taken by that ID (our own record for
+ * our own ID, otherwise the address book's), and the whole 64-byte hash in
+ * the record must equal `fp`. No signature is checked here (the book holds
+ * only records it verified), no key is hashed and nothing is walked.
+ * Whether the node is bonded is the caller's question, not this function's.
+ * `*web` is 1 only when the NodeInfo `rpc_address` of that node (our own
+ * NodeInfo for our own ID, a connected peer's otherwise) is exactly
+ * nodus_p2p_host_web_entry_text's text for the IPv4 address of the record;
+ * a node that is not connected, or any other text, gives 0.
+ * @return true and `addr`, `*web`; false when no record is held, its hash is
+ *         not `fp`, or its address is not a public IPv4 address with a port
+ *         (the "routable" rule of netaddress.go:253-259 and IPv4 only).
+ */
+bool nodus_p2p_host_node_addr(nodus_p2p_host_t *h, const uint8_t fp[64],
+                              char addr[NODUS_P2P_NODE_ADDR_CAP],
+                              uint8_t *web);
 
 #ifdef __cplusplus
 }

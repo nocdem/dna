@@ -64,6 +64,10 @@ typedef struct {
     char                bind_ip[64];        /* 4004 listen address        */
     char                external_ip[64];    /* advertised; "" = bind_ip   */
     uint16_t            witness_port;       /* 0 = NODUS_DEFAULT_WITNESS_PORT */
+    /* The browser entry (nodus.json "ws_port"; 0 = none). The witness only
+     * announces it in its 4004 NodeInfo (nodus_p2p_host_web_entry_text); the
+     * listener is the client transport's. */
+    uint16_t            ws_port;
     char                data_path[256];     /* chain DBs, cs.wal, sentinels */
     /* Directory of the p2p address-record sequence file
      * (NODUS_P2P_ADDR_SEQ_FILE); "" = data_path. The combined binary

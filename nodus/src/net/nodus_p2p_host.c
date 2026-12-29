@@ -1787,6 +1787,122 @@ bool nodus_p2p_host_signed_addr(nodus_p2p_host_t *p,
     return cmt_p2p_netaddr_dial_string(&na, out, cap) > 0;
 }
 
+/* ── the browser entry, announced and read back (plan 7.1, 7.2) ──────── */
+
+size_t nodus_p2p_host_web_entry_text(uint16_t ws_port, const char *external_ip,
+                                     char *out, size_t cap)
+{
+    cmt_p2p_ip_t ip;
+    uint8_t v4[4];
+    char dotted[16];
+    size_t len;
+    int n;
+
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (ws_port == 0 || external_ip == NULL || cap < NODUS_P2P_WEB_ENTRY_CAP) {
+        return 0;
+    }
+    len = strlen(external_ip);
+    if (len < 7 || len > 15 ||
+        !cmt_p2p_ip_parse(external_ip, len, &ip) || !cmt_p2p_ip_to4(&ip, v4)) {
+        return 0;
+    }
+    /* only the plain dotted form: "::ffff:1.2.3.4" parses to the same four
+     * bytes but is not the text of an IPv4 address */
+    snprintf(dotted, sizeof(dotted), "%u.%u.%u.%u", (unsigned)v4[0],
+             (unsigned)v4[1], (unsigned)v4[2], (unsigned)v4[3]);
+    if (strcmp(dotted, external_ip) != 0) {
+        return 0;
+    }
+    n = snprintf(out, cap, "wss://%s:443", dotted);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}
+
+/* The ID of a chain key hash: the hex of its first 32 bytes, the same ID
+ * cmt_p2p_pubkey_to_id derives from the key (cmt_p2p_addrbook.h: "the
+ * entry's ID is hex(pk_fp[0..31])"). */
+void nodus_p2p_host_id_of_fp(const uint8_t fp[64], char out[CMT_P2P_ID_CAP])
+{
+    static const char hexd[] = "0123456789abcdef";
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        out[2 * i] = hexd[fp[i] >> 4];
+        out[2 * i + 1] = hexd[fp[i] & 0x0F];
+    }
+    out[64] = '\0';
+}
+
+bool nodus_p2p_host_node_addr(nodus_p2p_host_t *h, const uint8_t fp[64],
+                              char addr[NODUS_P2P_NODE_ADDR_CAP],
+                              uint8_t *web)
+{
+    char id[CMT_P2P_ID_CAP];
+    const uint8_t *rec = NULL;
+    cmt_p2p_addr_rec_t r;
+    cmt_p2p_netaddr_t na;
+    uint8_t v4[4];
+    char expect[NODUS_P2P_WEB_ENTRY_CAP];
+    const cmt_p2p_node_info_t *ni = NULL;
+    const uint8_t *announced;
+    size_t announced_len = 0, expect_len;
+    bool own;
+
+    if (web != NULL) {
+        *web = 0;
+    }
+    if (h == NULL || !h->init_ok || fp == NULL || addr == NULL || web == NULL) {
+        return false;
+    }
+    nodus_p2p_host_id_of_fp(fp, id);
+    own = strcmp(id, h->self_id) == 0;
+    if (own) {
+        rec = h->have_own_rec ? h->own_rec : NULL;
+    } else if (h->book != NULL) {
+        rec = cmt_p2p_addrbook_record(h->book, id, NULL);
+    }
+    /* the ID is only the first half of the hash: the record must name the
+     * whole of it */
+    if (rec == NULL ||
+        cmt_p2p_addr_rec_parse(rec, CMT_P2P_ADDR_REC_SIZE, &r) != CMT_OK ||
+        memcmp(r.pk_fp, fp, 64) != 0 || r.port == 0 ||
+        cmt_p2p_netaddr_new(id, &r.ip, r.port, &na) != CMT_OK ||
+        !cmt_p2p_ip_to4(&r.ip, v4) || !cmt_p2p_netaddr_routable(&na)) {
+        return false;
+    }
+    snprintf(addr, NODUS_P2P_NODE_ADDR_CAP, "%u.%u.%u.%u:%u", (unsigned)v4[0],
+             (unsigned)v4[1], (unsigned)v4[2], (unsigned)v4[3],
+             (unsigned)r.port);
+
+    if (own) {
+        ni = h->ni;
+    } else if (h->sw_init) {
+        const cmt_p2p_peer_t *peer =
+            cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), id);
+
+        ni = peer != NULL ? cmt_p2p_peer_node_info(peer) : NULL;
+    }
+    if (ni == NULL) {
+        return true;                               /* not connected: 0 */
+    }
+    snprintf(expect, sizeof(expect), "wss://%u.%u.%u.%u:443", (unsigned)v4[0],
+             (unsigned)v4[1], (unsigned)v4[2], (unsigned)v4[3]);
+    expect_len = strlen(expect);
+    announced = cmt_p2p_node_info_get(ni, CMT_P2P_NI_RPC_ADDRESS, &announced_len);
+    if (announced != NULL && announced_len == expect_len &&
+        memcmp(announced, expect, expect_len) == 0) {
+        *web = 1;
+    }
+    return true;
+}
+
 /* ── channel 0x74's own reactor (nodus_p2p_reach.h) ─────────────────── */
 
 static const cmt_p2p_ch_desc_t *reach_channels(void *ctx, int *n)
@@ -1920,6 +2036,8 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
     snprintf(p->listen_ip, sizeof(p->listen_ip), "%s", prm->listen_ip);
     snprintf(p->external_ip, sizeof(p->external_ip), "%s",
              prm->external_ip != NULL ? prm->external_ip : "");
+    (void)nodus_p2p_host_web_entry_text(prm->ws_port, p->external_ip,
+                                        p->rpc_address, sizeof(p->rpc_address));
     p->listen_port = prm->listen_port;
     p->n_workers = prm->n_workers;
     p->policy = prm->policy;
@@ -2022,7 +2140,7 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
     nip.n_channels = n_chans;
     nip.moniker = moniker;
     nip.tx_index = "off";
-    nip.rpc_address = "";
+    nip.rpc_address = p->rpc_address;        /* "" unless the entry is announced */
     nip.listen_addr = listen_str;
     if (cmt_p2p_node_info_make(p->ni, &nip) != CMT_P2P_ERR_NONE) {
         QGP_LOG_ERROR(LOG_TAG, "our NodeInfo does not validate");

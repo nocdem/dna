@@ -29,6 +29,7 @@
 #include "dnac/dnac.h"       /* DNAC_PUBKEY_SIZE */
 #include "witness/nodus_witness_cmt_store.h"   /* nodus_cmt_store_t (scan-v3) */
 #include "witness/nodus_witness_cmt_host.h"    /* nodus_cmt_host_limits_t     */
+#include "nodus/nodus.h"                       /* dnac_node_addrs row type    */
 
 #ifdef __cplusplus
 extern "C" {
@@ -589,6 +590,36 @@ int nodus_storage_rows_build(nodus_witness_t *w,
 /** TEST SEAM: the most rows one page of tables 1..4 holds (0 = the byte
  *  ceiling, the production state). Set by tests only, while nothing runs. */
 void nodus_storage_rows_set_page_rows(size_t rows);
+
+/* ── dnac_node_addrs (plan 2026-12-29-wallet-node-list 7.1; wire and client
+ *    side in nodus.h) ────────────────────────────────────────────────── */
+
+/** The room the answer is built in: 64 rows of at most 102 bytes and the
+ *  envelope are 6 579 bytes at most (the answer's stated size is 6.6 KB). */
+#define NODUS_NODE_ADDRS_FRAME_MAX  6656u
+
+typedef struct {
+    uint8_t fps[NODUS_DNAC_NODE_ADDRS_MAX_FPS][64];  /* strictly ascending */
+    size_t  n_fps;                                   /* 1..64              */
+} nodus_node_addrs_req_t;
+
+/** Decode and validate a request frame: "fps" exactly once, 1..64 byte
+ *  strings of 64 bytes, strictly ascending; unknown keys skipped. Nothing is
+ *  read from any store and nothing is allocated.
+ *  @return 0, or -1 with NODUS_ERR_PROTOCOL_ERROR and a message. */
+int nodus_node_addrs_request_decode(const uint8_t *payload, size_t len,
+                                    nodus_node_addrs_req_t *out,
+                                    int *err_code, char *err_msg,
+                                    size_t err_cap);
+
+/** Encode the answer frame of `n_rows` (0..64) rows, in the order given.
+ *  @return 0 and `*len_out`; -1 on NULL, too many rows or a buffer too
+ *  small. The handler's own encoder, exported so that the size bound of
+ *  the wire and the client decoder can be checked on the node's bytes. */
+int nodus_node_addrs_reply_encode(uint32_t txn_id, uint64_t height,
+                                  const nodus_dnac_node_addr_t *rows,
+                                  size_t n_rows, uint8_t *buf, size_t cap,
+                                  size_t *len_out);
 
 #ifdef __cplusplus
 }

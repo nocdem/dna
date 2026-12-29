@@ -47,6 +47,35 @@
  *      IP literal), each freed twice.
  *  (7) CLEANUP: the temporary directory is removed — checked, a leftover
  *      file fails the test.
+ *  (8) THE BROWSER ENTRY IS ANNOUNCED AND READ BACK (plan docs/plans/
+ *      approved/2026-12-29-wallet-node-list.md 7.1, 7.2; nodus_p2p_host.h
+ *      nodus_p2p_host_web_entry_text and nodus_p2p_host_node_addr), on
+ *      five more hosts W1..W5 (part_node_addr below):
+ *       (8a) nodus_p2p_host_web_entry_text: "wss://" + the dotted IPv4 +
+ *            ":443" for a non-zero ws_port and an external_ip that is
+ *            exactly a dotted IPv4 address; "" and 0 for ws_port 0, an
+ *            empty or missing address, an IPv6 text, the mapped form
+ *            "::ffff:1.2.3.4", a leading zero, a host name, spaces, and a
+ *            buffer smaller than NODUS_P2P_WEB_ENTRY_CAP.
+ *       (8b) The announcement is what the host's NodeInfo carries in
+ *            `rpc_address`, the NodeInfo passes cmt_p2p_node_info_validate
+ *            (the check the nodes of 0.27.5 run on every handshake: the
+ *            same text, rebuilt through cmt_p2p_node_info_make, is
+ *            accepted), and a peer that connects reads exactly that text
+ *            from the NodeInfo it received.
+ *       (8c) Without ws_port, with no or an IPv6 external address, the
+ *            field is empty AND the host's NodeInfo marshals to the same
+ *            bytes as one built from its own fields with rpc_address ""
+ *            (what the host built before this change).
+ *       (8d) nodus_p2p_host_node_addr for the host's OWN hash: the own
+ *            signed record's address as "a.b.c.d:port" and web 1 only
+ *            while the own NodeInfo text is exactly the announcement of
+ *            that address; web 0 with no entry, and for every other text
+ *            (another port, another address, empty); false for a private
+ *            or loopback record, an IPv6 record and a host that signed no
+ *            record; false for a hash whose first 32 bytes are the host's
+ *            and whose last 32 are not (and the reverse); false for the
+ *            hash of a host this one holds no record of.
  *
  * TEST_CH = 0x7E: collides with no channel the 4004 host or the reference
  * uses — the reference's 0x00, 0x20-0x23, 0x30, 0x38, 0x40, 0x60, 0x61
@@ -63,9 +92,10 @@
  * (SO_REUSEADDR, as the host always sets on Linux).
  *
  * ── WHAT IT LEAVES BEHIND ──────────────────────────────────────────────
- * A temporary directory /tmp/test_p2p_host_XXXXXX with A/ and B/, each
- * holding the own-record seq file nodus.addr_seq (127.0.0.1 is a
- * specified address, so each host signs an ADDR record at start; A twice).
+ * A temporary directory /tmp/test_p2p_host_XXXXXX with A/ and B/ (and W1/ ..
+ * W5/ of part (8)), each holding the own-record seq file nodus.addr_seq
+ * (127.0.0.1 is a specified address, so each host signs an ADDR record at
+ * start; A twice).
  * Removed on success (the removal is a CHECK); kept (its path logged) on
  * failure.
  *
@@ -91,6 +121,17 @@
  *    bonded peer, backpressure (`may_receive`) or Windows — the host's
  *    witness path is test_witness_p2p's, its Windows build is a compile
  *    check only.
+ *  · (8) reads the records of the hosts themselves, signed at start under
+ *    an external address that is only an announced TEXT (203.0.113.x is not
+ *    where these sockets listen; they listen on 127.0.0.1): the record's
+ *    address is the announcement, not a reachable place. (8d)'s own-NodeInfo
+ *    rewrites change the host's NodeInfo AFTER the handshake, so they prove
+ *    the comparison, not what a peer was sent. The look-up of a record held
+ *    in an address book, the bonded check and a CONNECTED peer's web value
+ *    through that look-up need a bonded set: test_witness_p2p part 4. (8c)'s
+ *    byte comparison rebuilds the NodeInfo through the same
+ *    cmt_p2p_node_info_make the host uses; a change that altered BOTH would
+ *    not be seen here.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -113,6 +154,7 @@
 #include "crypto/enc/qgp_mlkem.h"
 #include "crypto/utils/qgp_log.h"
 #include "dnac/cmt_p2p_peer.h"
+#include "dnac/cmt_p2p_nodeinfo.h"
 
 #define LOG_TAG "TEST_P2P_HOST"
 
@@ -223,6 +265,10 @@ static void t_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
 
 /* ── hosts ─────────────────────────────────────────────────────────── */
 
+/* The browser-entry port the next host_build announces (part (8)); 0 = none,
+ * the value of every host of (1)..(7). */
+static uint16_t g_ws_port;
+
 /* Init + start one host on 127.0.0.1:`port` with the test reactor and an
  * all-NULL policy. `ext` = the external address ("" = none).
  * @return 0, or -1 (init or start refused). */
@@ -250,6 +296,7 @@ static int host_build(nodus_p2p_host_t *h, const nodus_identity_t *id,
     prm.listen_ip = "127.0.0.1";
     prm.listen_port = port;
     prm.external_ip = ext;
+    prm.ws_port = g_ws_port;
     prm.data_path = dir;
     prm.seq_dir = dir;
     prm.open_listener = true;
@@ -401,10 +448,10 @@ static const char *exchange(pair_t *x, const char *ida, const char *idb,
 static int rmrf(const char *root)
 {
     char p[512];
-    static const char *const sub[2] = { "A", "B" };
+    static const char *const sub[7] = { "A", "B", "W1", "W2", "W3", "W4", "W5" };
     int i;
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 7; i++) {
         snprintf(p, sizeof(p), "%s/%s/nodus.addr_seq", root, sub[i]);
         (void)unlink(p);
         snprintf(p, sizeof(p), "%s/%s/nodus.addr_seq.tmp", root, sub[i]);
@@ -413,6 +460,315 @@ static int rmrf(const char *root)
         (void)rmdir(p);
     }
     return rmdir(root);
+}
+
+/* ── part (8): the browser entry, announced and read back ──────────────── */
+
+/* Field `f` of `ni` equals the text `want`. */
+static bool ni_field_is(const cmt_p2p_node_info_t *ni, cmt_p2p_ni_field_t f,
+                        const char *want)
+{
+    return cmt_p2p_node_info_field_eq(ni, f, want, strlen(want));
+}
+
+/* Field `f` of `ni` as a NUL-terminated text of at most cap - 1 bytes. */
+static int ni_copy(const cmt_p2p_node_info_t *ni, cmt_p2p_ni_field_t f,
+                   char *dst, size_t cap)
+{
+    size_t l = 0;
+    const uint8_t *p = cmt_p2p_node_info_get(ni, f, &l);
+
+    if (l >= cap) {
+        return -1;
+    }
+    memcpy(dst, p, l);
+    dst[l] = '\0';
+    return 0;
+}
+
+/* `src` rebuilt through cmt_p2p_node_info_make (which ends in Validate)
+ * from its own fields, with `rpc` as rpc_address. With rpc "" this is the
+ * NodeInfo the host built before the announcement existed. Returns make's
+ * answer; `out` is filled when it is CMT_P2P_ERR_NONE. */
+static int ni_rebuild(const cmt_p2p_node_info_t *src, const uint8_t chain[32],
+                      const char *rpc, cmt_p2p_node_info_t *out)
+{
+    char node_id[CMT_P2P_ID_CAP], version[128], moniker[128], tx[8];
+    char listen[CMT_P2P_NETADDR_STR_MAX];
+    uint8_t chans[CMT_P2P_MAX_NUM_CHANNELS];
+    size_t n_chans = 0;
+    const uint8_t *p;
+    cmt_p2p_node_info_params_t nip;
+
+    if (ni_copy(src, CMT_P2P_NI_ID, node_id, sizeof(node_id)) != 0 ||
+        ni_copy(src, CMT_P2P_NI_VERSION, version, sizeof(version)) != 0 ||
+        ni_copy(src, CMT_P2P_NI_MONIKER, moniker, sizeof(moniker)) != 0 ||
+        ni_copy(src, CMT_P2P_NI_TX_INDEX, tx, sizeof(tx)) != 0 ||
+        ni_copy(src, CMT_P2P_NI_LISTEN_ADDR, listen, sizeof(listen)) != 0) {
+        return -1;
+    }
+    p = cmt_p2p_node_info_get(src, CMT_P2P_NI_CHANNELS, &n_chans);
+    if (n_chans > sizeof(chans)) {
+        return -1;
+    }
+    memcpy(chans, p, n_chans);
+    memset(&nip, 0, sizeof(nip));
+    nip.block_version = src->protocol_version.block;
+    nip.app_version = src->protocol_version.app;
+    nip.node_id = node_id;
+    nip.chain_id = chain;
+    nip.version = version;
+    nip.channels = chans;
+    nip.n_channels = n_chans;
+    nip.moniker = moniker;
+    nip.tx_index = tx;
+    nip.rpc_address = rpc;
+    nip.listen_addr = listen;
+    return cmt_p2p_node_info_make(out, &nip);
+}
+
+/* The two NodeInfos marshal to the same bytes. */
+static bool ni_same_bytes(const cmt_p2p_node_info_t *a,
+                          const cmt_p2p_node_info_t *b)
+{
+    static uint8_t ma[CMT_P2P_MAX_NODE_INFO_SIZE + 64];
+    static uint8_t mb[CMT_P2P_MAX_NODE_INFO_SIZE + 64];
+    size_t la = 0, lb = 0;
+
+    return cmt_p2p_node_info_marshal(a, ma, sizeof(ma), &la) == CMT_OK &&
+           cmt_p2p_node_info_marshal(b, mb, sizeof(mb), &lb) == CMT_OK &&
+           la == lb && memcmp(ma, mb, la) == 0;
+}
+
+static int mk_subdir(const char *root, const char *name, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s", root, name);
+    return mkdir(out, 0700) == 0 ? 0 : -1;
+}
+
+static int part_node_addr(const char *root, const uint8_t chain[32])
+{
+    int rc = 0;
+    /* W1 announces (public IPv4, ws_port); W2 connects to W1 and has no entry;
+     * W3 announces a private address; W4 has no external address; W5 has an
+     * IPv6 one. */
+    static const struct {
+        const char *name;
+        uint16_t    ws;
+        const char *ext;
+    } K[5] = {
+        { "W1", 4001, "203.0.113.9" },
+        { "W2", 0,    "203.0.113.10" },
+        { "W3", 4001, "10.1.2.3" },
+        { "W4", 4001, "" },
+        { "W5", 4001, "2001:db8::1" },
+    };
+    /* (8a): ws_port, external_ip -> the announcement ("" = none) */
+    static const struct {
+        uint16_t    ws;
+        const char *ext;
+        const char *want;
+    } T[] = {
+        { 4001, "203.0.113.9",          "wss://203.0.113.9:443" },
+        { 1,    "1.2.3.4",              "wss://1.2.3.4:443" },
+        { 65535, "255.255.255.255",     "wss://255.255.255.255:443" },
+        { 0,    "203.0.113.9",          "" },
+        { 4001, "",                     "" },
+        { 4001, "2001:db8::1",          "" },
+        { 4001, "::ffff:203.0.113.9",   "" },
+        { 4001, "203.0.113.009",        "" },
+        { 4001, "203.0.113",            "" },
+        { 4001, "203.0.113.9 ",         "" },
+        { 4001, " 203.0.113.9",         "" },
+        { 4001, "203.0.113.9:443",      "" },
+        { 4001, "example.com",          "" },
+        { 4001, "256.1.1.1",            "" },
+    };
+    static nodus_identity_t id[5];
+    static nodus_p2p_host_t W[5];
+    static rx_t rx[5];
+    static cmt_p2p_node_info_t reb;
+    static const uint8_t zero64[64];
+    nodus_p2p_config_t cfg;
+    char dir[5][256], hid[5][CMT_P2P_ID_CAP], sW1[CMT_P2P_NETADDR_STR_MAX];
+    char text[NODUS_P2P_WEB_ENTRY_CAP], small[NODUS_P2P_WEB_ENTRY_CAP - 1];
+    char addr[NODUS_P2P_NODE_ADDR_CAP], want[48];
+    uint8_t web, fp[64];
+    pair_t pr;
+    int built = 0;
+    size_t i;
+
+    /* (8a) the text */
+    for (i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        memset(text, 'x', sizeof(text));
+        CHECK(nodus_p2p_host_web_entry_text(T[i].ws, T[i].ext, text,
+                                            sizeof(text)) == strlen(T[i].want),
+              "(8a) the announcement's length is the text's (0 for none)");
+        CHECK(strcmp(text, T[i].want) == 0,
+              "(8a) the announcement is exactly wss://<IPv4>:443, or empty");
+    }
+    memset(small, 'x', sizeof(small));
+    CHECK(nodus_p2p_host_web_entry_text(4001, "203.0.113.9", small,
+                                        sizeof(small)) == 0 && small[0] == '\0',
+          "(8a) a buffer under NODUS_P2P_WEB_ENTRY_CAP gets nothing");
+    CHECK(nodus_p2p_host_web_entry_text(4001, NULL, text, sizeof(text)) == 0 &&
+          text[0] == '\0', "(8a) no address text, no announcement");
+    CHECK(nodus_p2p_host_web_entry_text(4001, "203.0.113.9", NULL, 0) == 0,
+          "(8a) no buffer, no announcement");
+
+    /* the five hosts */
+    for (i = 0; i < 5; i++) {
+        CHECK(mk_subdir(root, K[i].name, dir[i], sizeof(dir[i])) == 0,
+              "(8) host directory");
+        CHECK(ident_make(&id[i], (uint8_t)(0xE1 + i), (uint8_t)(0xD1 + i)) == 0,
+              "(8) identity");
+        CHECK(cmt_p2p_pubkey_to_id(id[i].pk.bytes, hid[i]) == CMT_OK, "(8) id");
+    }
+    for (i = 0; i < 5; i++) {
+        cfg_local(&cfg);
+        if (i == 1) {                       /* W2 dials W1 */
+            snprintf(sW1, sizeof(sW1), "%s@127.0.0.1:%u", hid[0],
+                     (unsigned)nodus_p2p_host_listen_port(&W[0]));
+            CHECK(nodus_p2p_config_add_persistent(&cfg, sW1) == 0,
+                  "(8) W2 persistent W1");
+        }
+        g_ws_port = K[i].ws;
+        built = (int)i;
+        CHECK(host_build(&W[i], &id[i], chain, &cfg, dir[i], &rx[i], K[i].ext,
+                         0) == 0, "(8) host W built");
+        g_ws_port = 0;
+        built = (int)i + 1;
+    }
+
+    /* (8b) the announcement is the NodeInfo's rpc_address, it validates, and
+     * a connected peer reads it */
+    CHECK(strcmp(W[0].rpc_address, "wss://203.0.113.9:443") == 0,
+          "(8b) W1 announces its entry");
+    CHECK(ni_field_is(W[0].ni, CMT_P2P_NI_RPC_ADDRESS, "wss://203.0.113.9:443"),
+          "(8b) the announcement is in W1's NodeInfo");
+    CHECK(cmt_p2p_node_info_validate(W[0].ni) == CMT_P2P_ERR_NONE,
+          "(8b) W1's NodeInfo passes Validate (what a node of 0.27.5 runs)");
+    CHECK(ni_rebuild(W[0].ni, chain, "wss://203.0.113.9:443", &reb) ==
+          CMT_P2P_ERR_NONE && ni_same_bytes(&reb, W[0].ni),
+          "(8b) the same text through cmt_p2p_node_info_make is accepted and "
+          "gives W1's NodeInfo byte for byte");
+    CHECK(ni_rebuild(W[0].ni, chain, "wss://255.255.255.255:443", &reb) ==
+          CMT_P2P_ERR_NONE, "(8b) the longest announcement passes Validate");
+    memset(&pr, 0, sizeof(pr));
+    pr.a = &W[0];
+    pr.b = &W[1];
+    pr.rxa = &rx[0];
+    pr.rxb = &rx[1];
+    CHECK(drive(&W[0], &W[1], pred_linked, &pr), "(8b) W2 connected to W1");
+    {
+        const cmt_p2p_peer_t *p1 = cmt_p2p_peer_set_get(
+            cmt_p2p_switch_peers(nodus_p2p_host_switch(&W[1])), hid[0]);
+        const cmt_p2p_peer_t *p2 = cmt_p2p_peer_set_get(
+            cmt_p2p_switch_peers(nodus_p2p_host_switch(&W[0])), hid[1]);
+
+        CHECK(p1 != NULL && cmt_p2p_peer_node_info(p1) != NULL &&
+              p2 != NULL && cmt_p2p_peer_node_info(p2) != NULL,
+              "(8b) each side holds the other's NodeInfo");
+        CHECK(ni_field_is(cmt_p2p_peer_node_info(p1), CMT_P2P_NI_RPC_ADDRESS,
+                          "wss://203.0.113.9:443"),
+              "(8b) W2 received W1's announcement in the handshake");
+        CHECK(ni_field_is(cmt_p2p_peer_node_info(p2), CMT_P2P_NI_RPC_ADDRESS,
+                          ""),
+              "(8b) W1 received no announcement from W2");
+    }
+
+    /* (8c) nothing to announce: the field is empty and the NodeInfo is the
+     * one built with rpc_address "" */
+    for (i = 1; i < 5; i++) {
+        if (i == 2) {
+            continue;                       /* W3 announces a private text */
+        }
+        CHECK(W[i].rpc_address[0] == '\0' &&
+              ni_field_is(W[i].ni, CMT_P2P_NI_RPC_ADDRESS, ""),
+              "(8c) no ws_port / no external address / an IPv6 address: no "
+              "announcement");
+        CHECK(ni_rebuild(W[i].ni, chain, "", &reb) == CMT_P2P_ERR_NONE &&
+              ni_same_bytes(&reb, W[i].ni),
+              "(8c) the NodeInfo is byte for byte the one built with "
+              "rpc_address \"\"");
+    }
+    CHECK(strcmp(W[2].rpc_address, "wss://10.1.2.3:443") == 0,
+          "(8c) a private IPv4 address is announced as text, like any IPv4");
+
+    /* (8d) the own hash */
+    memcpy(fp, id[0].node_id.bytes, 64);
+    snprintf(want, sizeof(want), "203.0.113.9:%u",
+             (unsigned)nodus_p2p_host_listen_port(&W[0]));
+    web = 7;
+    CHECK(nodus_p2p_host_node_addr(&W[0], fp, addr, &web) &&
+          strcmp(addr, want) == 0 && web == 1,
+          "(8d) W1 answers its own hash: its signed address, web 1");
+    {
+        static const char *const other[] = {
+            "wss://203.0.113.9:444", "wss://203.0.113.8:443",
+            "wss://203.0.113.9", "https://203.0.113.9:443",
+            "wss://203.0.113.9:443 ", "" };
+
+        for (i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+            CHECK(cmt_p2p_node_info_set_str(W[0].ni, CMT_P2P_NI_RPC_ADDRESS,
+                                            other[i]) == CMT_OK,
+                  "(8d) W1's own NodeInfo text rewritten");
+            web = 7;
+            CHECK(nodus_p2p_host_node_addr(&W[0], fp, addr, &web) &&
+                  strcmp(addr, want) == 0 && web == 0,
+                  "(8d) any text but the exact announcement reads web 0");
+        }
+        CHECK(cmt_p2p_node_info_set_str(W[0].ni, CMT_P2P_NI_RPC_ADDRESS,
+                                        "wss://203.0.113.9:443") == CMT_OK &&
+              nodus_p2p_host_node_addr(&W[0], fp, addr, &web) && web == 1,
+              "(8d) the exact announcement reads web 1 again");
+    }
+    memcpy(fp, id[1].node_id.bytes, 64);
+    snprintf(want, sizeof(want), "203.0.113.10:%u",
+             (unsigned)nodus_p2p_host_listen_port(&W[1]));
+    web = 7;
+    CHECK(nodus_p2p_host_node_addr(&W[1], fp, addr, &web) &&
+          strcmp(addr, want) == 0 && web == 0,
+          "(8d) W2 (no entry) answers its own hash with web 0");
+    for (i = 2; i < 5; i++) {
+        memcpy(fp, id[i].node_id.bytes, 64);
+        web = 7;
+        CHECK(!nodus_p2p_host_node_addr(&W[i], fp, addr, &web) && web == 0,
+              "(8d) a private, loopback or IPv6 own record is left out, and "
+              "web is reset");
+    }
+
+    /* (8d) the hash is the whole 64 bytes, and a record is looked up only
+     * where it is held */
+    memcpy(fp, id[0].node_id.bytes, 64);
+    fp[63] ^= 0x01;
+    web = 7;
+    CHECK(!nodus_p2p_host_node_addr(&W[0], fp, addr, &web) && web == 0,
+          "(8d) first 32 bytes are W1's, last 32 are not: left out");
+    memcpy(fp, id[0].node_id.bytes, 64);
+    fp[32] ^= 0x80;
+    CHECK(!nodus_p2p_host_node_addr(&W[0], fp, addr, &web),
+          "(8d) a change in the first byte of the second half: left out");
+    memcpy(fp, id[0].node_id.bytes, 64);
+    fp[0] ^= 0x01;
+    CHECK(!nodus_p2p_host_node_addr(&W[0], fp, addr, &web),
+          "(8d) a changed first half is another ID: nothing held, left out");
+    memcpy(fp, id[0].node_id.bytes, 64);
+    CHECK(!nodus_p2p_host_node_addr(&W[1], fp, addr, &web),
+          "(8d) W2 holds no record of W1 (no address book): left out");
+    CHECK(!nodus_p2p_host_node_addr(&W[0], zero64, addr, &web),
+          "(8d) an unknown hash: left out");
+    CHECK(!nodus_p2p_host_node_addr(NULL, fp, addr, &web) &&
+          !nodus_p2p_host_node_addr(&W[0], NULL, addr, &web) &&
+          !nodus_p2p_host_node_addr(&W[0], fp, NULL, &web) &&
+          !nodus_p2p_host_node_addr(&W[0], fp, addr, NULL),
+          "(8d) a missing argument is refused");
+out:
+    for (i = 0; i < (size_t)built && i < 5; i++) {
+        nodus_p2p_host_free(&W[i]);
+    }
+    g_ws_port = 0;
+    return rc;
 }
 
 int main(void)
@@ -537,6 +893,9 @@ int main(void)
     }
     why = exchange(&pr, wantA, wantB, msgAB, sizeof(msgAB), msgBA, sizeof(msgBA));
     CHECK(why == NULL, why);
+
+    /* (8) the browser entry: five more hosts of their own, freed inside. */
+    CHECK(part_node_addr(root, chain) == 0, "(8) the browser entry");
 
     /* (6) free; (5) a freed host does not run; (7) the tree is gone. */
     nodus_p2p_host_free(&B);

@@ -329,6 +329,10 @@ typedef struct {
     const char *listen_ip;                   /* IP literal (bind)         */
     uint16_t    listen_port;
     const char *external_ip;                 /* "" = none                 */
+    uint16_t    ws_port;                     /* the browser entry (nodus.json
+                                              * "ws_port"); 0 = none, nothing
+                                              * is announced
+                                              * (nodus_p2p_host_params_t)  */
     const char *data_path;                   /* the address book file     */
     const char *seq_dir;                     /* the own-record seq file   */
     bool        open_listener;               /* false: no accept (tests)  */
@@ -498,6 +502,22 @@ bool nodus_witness_p2p_signed_addr(nodus_witness_p2p_t *p,
                                    const uint8_t pk[NODUS_PK_BYTES],
                                    char *out, size_t cap);
 
+/**
+ * The address a bonded node announces, by the hash of its chain key
+ * (dnac_node_addrs; plan 2026-12-29-wallet-node-list 7.1). `fp` is the
+ * 64-byte SHA3-512 of the key. The first 32 bytes are the node's ID: the
+ * node must be in the bonded set (validators and storage-set members, one
+ * binary search by that ID), and its signed record is taken by the same ID
+ * and must name all 64 bytes (nodus_p2p_host_node_addr). Our own hash is
+ * answered from our own record. Walks nothing, hashes nothing.
+ * @return true, `addr` ("a.b.c.d:port", a public IPv4 address) and `*web`
+ *         (1 when the node announces its browser entry); false for a hash
+ *         that is not bonded, has no record or no public IPv4 address.
+ */
+bool nodus_witness_p2p_node_addr(nodus_witness_p2p_t *p, const uint8_t fp[64],
+                                 char addr[NODUS_P2P_NODE_ADDR_CAP],
+                                 uint8_t *web);
+
 /** Recompute the bonded set now (the tip moved; a chain was adopted).
  *  Only the IDs that JOINED the set since the last refresh are handed to
  *  the address book's purge (cmt_p2p_addrbook_purge_bonded_ids; RT2
@@ -507,6 +527,15 @@ void nodus_witness_p2p_refresh_bonded(nodus_witness_p2p_t *p);
  *  every refresh since the host was built (what the purge was given; a
  *  refresh that found the same set adds 0). */
 uint64_t nodus_witness_p2p_bonded_joined_total(const nodus_witness_p2p_t *p);
+/** Diagnostic: how many times nodus_witness_p2p_node_addr was called since
+ *  the host was built (one per hash asked of dnac_node_addrs). */
+uint64_t nodus_witness_p2p_node_addr_calls(const nodus_witness_p2p_t *p);
+/** Diagnostic: how many times nodus_witness_p2p_bonded_at (the walk over the
+ *  bonded set by position, as dnac_roster does) was called. dnac_node_addrs
+ *  must never make one. */
+uint64_t nodus_witness_p2p_bonded_at_calls(const nodus_witness_p2p_t *p);
+/** The witness-free host inside (tests: the address book, the switch). */
+nodus_p2p_host_t *nodus_witness_p2p_host(nodus_witness_p2p_t *p);
 
 /* ══ the consensus lane (file header, "THE CONSENSUS SEAM") ═══════════ */
 

@@ -3189,6 +3189,7 @@ int nodus_witness_init(nodus_witness_t *witness,
             prm.listen_ip     = host->config.bind_ip;
             prm.listen_port   = wport;
             prm.external_ip   = host->config.external_ip;
+            prm.ws_port       = host->config.ws_port;
             prm.data_path     = witness->data_path;
             prm.seq_dir       = host->config.seq_dir[0]
                               ? host->config.seq_dir

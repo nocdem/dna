@@ -5761,6 +5761,204 @@ int nodus_client_dnac_storage_rows(nodus_client_t *client, unsigned t,
     return 0;
 }
 
+/* ── dnac_node_addrs (wire: nodus.h; plan docs/plans/approved/2026-12-29-
+ *    wallet-node-list.md 7.1) - the v3d_* hostile-reply discipline. The
+ *    answer is a hint where to dial; the pin check of the connection decides
+ *    who is reached. The decoder refuses an answer whose shape no honest node
+ *    produces, and allocates nothing. ────────────────────────────────────── */
+
+int nodus_dnac_node_addrs_request_encode(
+        uint32_t txn, const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        const uint8_t (*fps)[64], size_t n_fps,
+        uint8_t *buf, size_t cap, size_t *len_out)
+{
+    cbor_encoder_t enc;
+    size_t         len;
+
+    if (len_out) *len_out = 0;
+    if (!token || !buf || cap == 0 || !len_out || !fps || n_fps < 1 ||
+        n_fps > NODUS_DNAC_NODE_ADDRS_MAX_FPS)
+        return -1;
+    for (size_t i = 1; i < n_fps; i++)
+        if (memcmp(fps[i - 1], fps[i], 64) >= 0) return -1;
+    cbor_encoder_init(&enc, buf, cap);
+    enc_dnac_query(&enc, txn, token, "dnac_node_addrs", 1);
+    cbor_encode_cstr(&enc, "fps");
+    cbor_encode_array(&enc, n_fps);
+    for (size_t i = 0; i < n_fps; i++)
+        cbor_encode_bstr(&enc, fps[i], 64);
+    len = cbor_encoder_len(&enc);
+    if (len == 0) return -1;
+    *len_out = len;
+    return 0;
+}
+
+/* "a.b.c.d:port": four decimal fields of 0..255, then a port of 1..65535,
+ * each without a sign, a space or a leading zero. */
+static int na_addr_ok(const char *s, size_t len)
+{
+    size_t   i = 0, start;
+    unsigned v;
+
+    for (int f = 0; f < 4; f++) {
+        start = i;
+        v = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10u + (unsigned)(s[i] - '0');
+            i++;
+            if (i - start > 3) return 0;
+        }
+        if (i == start || (s[start] == '0' && i - start > 1) || v > 255u)
+            return 0;
+        if (f < 3) {
+            if (i >= len || s[i] != '.') return 0;
+            i++;
+        }
+    }
+    if (i >= len || s[i] != ':') return 0;
+    i++;
+    start = i;
+    v = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        v = v * 10u + (unsigned)(s[i] - '0');
+        i++;
+        if (i - start > 5) return 0;
+    }
+    return i == len && i > start && s[start] != '0' && v <= 65535u;
+}
+
+/* The "rows" array: each row's three keys once, the rows strictly ascending
+ * and each one of the hashes asked (`fps` is strictly ascending, so one pass
+ * over it finds a row only at a later place than the row before). */
+static int na_rows(cbor_decoder_t *d, const uint8_t (*fps)[64], size_t n_fps,
+                   nodus_dnac_node_addrs_t *out)
+{
+    cbor_item_t a, m, k, v;
+    size_t      j = 0;
+
+    if (v3d_next(d, &a) != 0 || a.type != CBOR_ITEM_ARRAY || a.count > n_fps)
+        return -1;
+    for (size_t r = 0; r < a.count; r++) {
+        nodus_dnac_node_addr_t *row = &out->rows[r];
+        v3d_keys_t              ks;
+        unsigned                have = 0;
+
+        memset(&ks, 0, sizeof(ks));
+        memset(row, 0, sizeof(*row));
+        if (v3d_next(d, &m) != 0 || m.type != CBOR_ITEM_MAP ||
+            m.count > V3D_MAX_KEYS)
+            return -1;
+        for (size_t q = 0; q < m.count; q++) {
+            if (v3d_key(d, &ks, &k) != 0) return -1;
+            if (KEY_EQ(k, "fp")) {
+                if (v3d_b64(d, row->fp) != 0) return -1;
+                have |= 1u;
+            } else if (KEY_EQ(k, "addr")) {
+                if (v3d_next(d, &v) != 0 || v.type != CBOR_ITEM_TSTR ||
+                    v.tstr.len >= NODUS_DNAC_NODE_ADDR_CAP ||
+                    !na_addr_ok(v.tstr.ptr, v.tstr.len))
+                    return -1;
+                memcpy(row->addr, v.tstr.ptr, v.tstr.len);
+                row->addr[v.tstr.len] = '\0';
+                have |= 2u;
+            } else if (KEY_EQ(k, "web")) {
+                if (v3d_next(d, &v) != 0 || v.type != CBOR_ITEM_UINT)
+                    return -1;
+                row->web = v.uint_val == 1 ? 1 : 0;   /* any other value: 0 */
+                have |= 4u;
+            } else if (v3d_skip(d, 0) != 0) {
+                return -1;
+            }
+        }
+        if (have != 7u) return -1;
+        while (j < n_fps && memcmp(fps[j], row->fp, 64) != 0) j++;
+        if (j == n_fps) return -1;      /* not asked, repeated or out of order */
+        j++;
+        out->n_rows = r + 1;
+    }
+    return 0;
+}
+
+int nodus_dnac_node_addrs_decode(const uint8_t *raw, size_t raw_len,
+                                 const uint8_t (*fps)[64], size_t n_fps,
+                                 nodus_dnac_node_addrs_t *out)
+{
+    cbor_decoder_t dec;
+    size_t         mc;
+    v3d_keys_t     ks;
+    cbor_item_t    k;
+    unsigned       have = 0;
+
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!raw || !fps || n_fps < 1 || n_fps > NODUS_DNAC_NODE_ADDRS_MAX_FPS)
+        return -1;
+    for (size_t i = 1; i < n_fps; i++)
+        if (memcmp(fps[i - 1], fps[i], 64) >= 0) return -1;
+    memset(&ks, 0, sizeof(ks));
+    if (find_response_map(raw, raw_len, &dec, &mc) != 0) return -1;
+    if (mc > V3D_MAX_KEYS || mc > v3d_left(&dec) / 2) return -1;
+    for (size_t i = 0; i < mc; i++) {
+        if (v3d_key(&dec, &ks, &k) != 0) goto bad;
+        if (KEY_EQ(k, "h")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->height) != 0) goto bad;
+            have |= 1u;
+        } else if (KEY_EQ(k, "rows")) {
+            if (na_rows(&dec, fps, n_fps, out) != 0) goto bad;
+            have |= 2u;
+        } else if (v3d_skip(&dec, 0) != 0) {
+            goto bad;
+        }
+    }
+    if (dec.error || have != 3u) goto bad;
+    return 0;
+bad:
+    memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+int nodus_client_dnac_node_addrs(nodus_client_t *client,
+                                 const uint8_t (*fps)[64], size_t n_fps,
+                                 nodus_dnac_node_addrs_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!nodus_client_is_ready(client) || !out) return -1;
+
+    /* a request is at most 64 x 66 bytes of hashes and a short header */
+    uint8_t *buf = malloc(CLIENT_BUF_SIZE);
+    if (!buf) return -1;
+    uint32_t txn = atomic_fetch_add(&client->next_txn, 1);
+    nodus_pending_t *req = alloc_pending(client, txn);
+    if (!req) { free(buf); return -1; }
+
+    size_t len = 0;
+    if (nodus_dnac_node_addrs_request_encode(txn, client->token, fps, n_fps,
+                                             buf, CLIENT_BUF_SIZE,
+                                             &len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    if (send_request(client, buf, len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    free(buf);
+
+    nodus_tier2_msg_t *resp = (nodus_tier2_msg_t *)req->response;
+    if (!wait_response(client, req, client->config.request_timeout_ms)) {
+        free_pending(client, req); return NODUS_ERR_TIMEOUT;
+    }
+    if (resp->type == 'e') {
+        /* an older node: NODUS_CLIENT_ERR_METHOD_UNSUPPORTED */
+        int rc = dnac_msig_error_rc(resp);
+        free_pending(client, req);
+        return rc;
+    }
+    int drc = nodus_dnac_node_addrs_decode(req->raw_response,
+                                           req->raw_response_len, fps, n_fps,
+                                           out);
+    free_pending(client, req);
+    return drc == 0 ? 0 : NODUS_ERR_PROTOCOL_ERROR;
+}
+
 /* ── HF-4 queries (wire: nodus.h) — the v3d_* hostile-reply discipline:
  *    duplicate keys, truncation and wrong types refuse the reply ─────── */
 

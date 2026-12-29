@@ -9415,6 +9415,150 @@ static void handle_dnac_storage_rows_loop(nodus_witness_t *w,
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * dnac_node_addrs — the addresses nodes announce, by key hash (wire:
+ * nodus.h; plan docs/plans/approved/2026-12-29-wallet-node-list.md 7.1)
+ *
+ * Runs on the witness loop, where dnac_roster reads the same address book.
+ * Its whole work is at most NODUS_DNAC_NODE_ADDRS_MAX_FPS look-ups in
+ * memory (nodus_witness_p2p_node_addr: one binary search of the bonded set
+ * and one look-up of a signed record, both by the ID in the hash) and one
+ * indexed read of the committed height. No signature is checked, no key is
+ * hashed, no bonded key is walked, and nothing is allocated: the request
+ * and the answer are fixed-size structures of at most 64 entries.
+ * ════════════════════════════════════════════════════════════════════ */
+
+static int na_request_decode(const uint8_t *payload, size_t len,
+                             nodus_node_addrs_req_t *out,
+                             int *ec, char *em, size_t cap)
+{
+    cbor_decoder_t d;
+    size_t         n = 0;
+    bool           have_fps = false;
+
+    if (!out) SR_BAD("no request");
+    memset(out, 0, sizeof(*out));
+    if (!payload || decode_args(payload, len, &d, &n) != 0)
+        SR_BAD("missing args map");
+    /* A raised decoder reports the end of the input as an error, so a value
+     * that is owed and missing is refused below through d.error (see
+     * nodus_storage_rows_request_decode). */
+    cbor_decoder_set_max_items(&d, NODUS_MAX_FRAME_TCP);
+    for (size_t i = 0; i < n; i++) {
+        cbor_item_t key = cbor_decode_next(&d);
+        if (key.type != CBOR_ITEM_TSTR)
+            SR_BAD("an argument key is not text");
+        if (key.tstr.len == 3 && memcmp(key.tstr.ptr, "fps", 3) == 0) {
+            cbor_item_t a = cbor_decode_next(&d);
+            /* the count is checked at the header, before any element */
+            if (have_fps || a.type != CBOR_ITEM_ARRAY || a.count < 1 ||
+                a.count > NODUS_DNAC_NODE_ADDRS_MAX_FPS)
+                SR_BAD("fps is not one array of 1..64");
+            for (size_t j = 0; j < a.count; j++) {
+                cbor_item_t b = cbor_decode_next(&d);
+                if (b.type != CBOR_ITEM_BSTR || b.bstr.len != 64)
+                    SR_BAD("a hash is not a byte string of 64 bytes");
+                memcpy(out->fps[j], b.bstr.ptr, 64);
+            }
+            out->n_fps = a.count;
+            have_fps = true;
+        } else {
+            cbor_decode_skip(&d);
+        }
+    }
+    if (d.error || !have_fps) SR_BAD("missing or invalid fps");
+    for (size_t j = 1; j < out->n_fps; j++)
+        if (memcmp(out->fps[j - 1], out->fps[j], 64) >= 0)
+            SR_BAD("fps are not strictly ascending");
+    return 0;
+}
+
+int nodus_node_addrs_request_decode(const uint8_t *payload, size_t len,
+                                    nodus_node_addrs_req_t *out,
+                                    int *ec, char *em, size_t cap)
+{
+    int rc = na_request_decode(payload, len, out, ec, em, cap);
+
+    if (rc != 0 && out)
+        memset(out, 0, sizeof(*out));      /* a refused request leaves nothing */
+    return rc;
+}
+
+int nodus_node_addrs_reply_encode(uint32_t txn_id, uint64_t height,
+                                  const nodus_dnac_node_addr_t *rows,
+                                  size_t n_rows, uint8_t *buf, size_t cap,
+                                  size_t *len_out)
+{
+    cbor_encoder_t enc;
+    size_t         len;
+
+    if (len_out) *len_out = 0;
+    if (!buf || !len_out || (n_rows > 0 && !rows) ||
+        n_rows > NODUS_DNAC_NODE_ADDRS_MAX_FPS)
+        return -1;
+    cbor_encoder_init(&enc, buf, cap);
+    enc_dnac_response(&enc, txn_id, "dnac_node_addrs", 2);
+    cbor_encode_cstr(&enc, "h");    cbor_encode_uint(&enc, height);
+    cbor_encode_cstr(&enc, "rows"); cbor_encode_array(&enc, n_rows);
+    for (size_t i = 0; i < n_rows; i++) {
+        cbor_encode_map(&enc, 3);
+        cbor_encode_cstr(&enc, "fp");   cbor_encode_bstr(&enc, rows[i].fp, 64);
+        cbor_encode_cstr(&enc, "addr"); cbor_encode_cstr(&enc, rows[i].addr);
+        cbor_encode_cstr(&enc, "web");  cbor_encode_uint(&enc, rows[i].web);
+    }
+    len = cbor_encoder_len(&enc);
+    if (len == 0) return -1;
+    *len_out = len;
+    return 0;
+}
+
+static void handle_dnac_node_addrs(nodus_witness_t *w,
+                                   struct nodus_tcp_conn *conn,
+                                   const uint8_t *payload, size_t len,
+                                   uint32_t txn_id)
+{
+    nodus_node_addrs_req_t req;
+    nodus_dnac_node_addr_t rows[NODUS_DNAC_NODE_ADDRS_MAX_FPS];
+    uint8_t buf[NODUS_NODE_ADDRS_FRAME_MAX];
+    size_t  n_rows = 0, flen = 0;
+    uint64_t h = 0;
+    int     ec = 0;
+    char    em[96];
+
+    if (nodus_node_addrs_request_decode(payload, len, &req, &ec, em,
+                                        sizeof(em)) != 0) {
+        send_error(conn, txn_id, ec, em);
+        return;
+    }
+    if (nodus_witness_v2_tip_height(w, &h) != 0) {
+        QGP_LOG_WARN(LOG_TAG, "dnac_node_addrs: the committed height is "
+                     "unreadable");
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                   "the committed height is unreadable");
+        return;
+    }
+    /* A node with no 4004 host knows no address: every hash is "unknown". */
+    for (size_t i = 0; w->p2p && i < req.n_fps; i++) {
+        nodus_dnac_node_addr_t *r = &rows[n_rows];
+        char    addr[NODUS_P2P_NODE_ADDR_CAP];
+        uint8_t web = 0;
+
+        if (!nodus_witness_p2p_node_addr(w->p2p, req.fps[i], addr, &web))
+            continue;                        /* left out: "unknown" */
+        memcpy(r->fp, req.fps[i], 64);
+        snprintf(r->addr, sizeof(r->addr), "%s", addr);
+        r->web = web ? 1 : 0;
+        n_rows++;
+    }
+    if (nodus_node_addrs_reply_encode(txn_id, h, rows, n_rows, buf,
+                                      sizeof(buf), &flen) != 0) {
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                   "response buffer overflow");
+        return;
+    }
+    nodus_read_reply_send(conn, buf, flen);
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Dispatch router
  * ════════════════════════════════════════════════════════════════════ */
 
@@ -9501,6 +9645,8 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
         handle_dnac_balance(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_roster") == 0) {
         handle_dnac_roster(w, conn, txn_id);
+    } else if (strcmp(method, "dnac_node_addrs") == 0) {
+        handle_dnac_node_addrs(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_v3_block") == 0) {
         handle_dnac_v3_block(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_light_block") == 0) {

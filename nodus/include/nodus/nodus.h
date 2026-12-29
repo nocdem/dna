@@ -2222,6 +2222,94 @@ int nodus_client_dnac_storage_rows(nodus_client_t *client, unsigned t,
                                    nodus_dnac_storage_rows_t *out,
                                    uint8_t **raw_out, int *server_err_out);
 
+/* ── dnac_node_addrs: the addresses nodes announce, by key hash ──────────
+ *
+ * Plan docs/plans/approved/2026-12-29-wallet-node-list.md 7.1. A client that
+ * knows which nodes belong to the chain (the verified registry and member
+ * rows hold the SHA3-512 hash of each node's key) asks any node where those
+ * nodes can be reached. The answer is a hint: the pin check of the
+ * connection decides who is reached (2026-09-25 decision), so no signature
+ * travels.
+ *
+ *   Request   "a": { "fps": array of 1..NODUS_DNAC_NODE_ADDRS_MAX_FPS
+ *                           bstr(64), strictly ascending }
+ *   Response  "r": { "h":    uint   this node's committed height,
+ *                    "rows": array of 0..64 maps, strictly ascending by "fp":
+ *                      { "fp":   bstr(64) one of the hashes asked,
+ *                        "addr": tstr     dotted IPv4, ":", port 1..65535 -
+ *                                         the 4004 address of the signed
+ *                                         record the node holds,
+ *                        "web":  uint     0 not known, 1 the node announces
+ *                                         a browser entry } }
+ *   Errors    PROTOCOL_ERROR (a malformed request; also the fixed text
+ *             NODUS_DNAC_UNKNOWN_METHOD_MSG of an older node),
+ *             INTERNAL_ERROR.
+ *
+ * A hash that is not bonded, has no signed record, or whose record is not a
+ * public IPv4 address (netaddress.go:253-259 "Routable") is LEFT OUT: left
+ * out means "unknown", never "absent". The answer is at most 64 rows of at
+ * most 102 bytes (6528) plus the envelope: under 6.6 KB. "web" is 1 only when the node's own
+ * 4004 NodeInfo "rpc_address" is exactly "wss://" + the IPv4 address of the
+ * row + ":443" (the announcement of a node that has a browser entry); a
+ * node that is not connected to the answering one, an older node and a node
+ * without an entry all read 0 - there is NO "has none". It is a node's own
+ * statement; it only orders the wallet's tests.
+ *
+ * Who may ask: every authenticated session; one unit of its budget. Work of
+ * the node: at most 64 look-ups in memory, no signature, no database.
+ *
+ * The decoder is STRICT (the v3d_* discipline): "h" and "rows" each exactly
+ * once; a repeated key (also inside a row), a wrong type, a missing "fp",
+ * "addr" or "web", more rows than hashes asked, a row that is not one of the
+ * hashes asked or is not in strictly ascending order, an address that is not
+ * a canonical dotted IPv4 with a port of 1..65535 (no leading zeros, no
+ * spaces), truncation - each refuses the WHOLE answer (`out` zeroed). Any
+ * "web" value other than 1 reads as 0. Unknown keys are skipped. It
+ * allocates nothing. It does not judge the address: the wallet checks again
+ * that it is public. */
+#define NODUS_DNAC_NODE_ADDRS_MAX_FPS   64u
+/** "255.255.255.255:65535" and the NUL. */
+#define NODUS_DNAC_NODE_ADDR_CAP        24u
+
+typedef struct {
+    uint8_t fp[64];                          /* one of the hashes asked    */
+    char    addr[NODUS_DNAC_NODE_ADDR_CAP];  /* "a.b.c.d:port"             */
+    uint8_t web;                             /* 0 or 1                     */
+} nodus_dnac_node_addr_t;
+
+typedef struct {
+    uint64_t               height;           /* "h"                        */
+    size_t                 n_rows;
+    nodus_dnac_node_addr_t rows[NODUS_DNAC_NODE_ADDRS_MAX_FPS];
+} nodus_dnac_node_addrs_t;
+
+/** Encode the request frame. `fps` is `n_fps` (1..NODUS_DNAC_NODE_ADDRS_
+ *  MAX_FPS) 64-byte hashes, strictly ascending.
+ *  @return 0 and `*len_out`; -1 on NULL, a bound, an order or a buffer too
+ *  small. */
+int nodus_dnac_node_addrs_request_encode(
+        uint32_t txn, const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        const uint8_t (*fps)[64], size_t n_fps,
+        uint8_t *buf, size_t cap, size_t *len_out);
+
+/** Decode a raw response against the hashes asked (`fps`, `n_fps`: the
+ *  request's, strictly ascending). STRICT, see above.
+ *  @return 0; -1 malformed (`out` zeroed). */
+int nodus_dnac_node_addrs_decode(const uint8_t *raw, size_t raw_len,
+                                 const uint8_t (*fps)[64], size_t n_fps,
+                                 nodus_dnac_node_addrs_t *out);
+
+/** Ask a node for the addresses of `n_fps` nodes (one request).
+ *  @return 0 and `*out` (rows may be empty: every hash unknown to that node);
+ *  NODUS_CLIENT_ERR_METHOD_UNSUPPORTED for a node without the method (an
+ *  older node: PROTOCOL_ERROR + NODUS_DNAC_UNKNOWN_METHOD_MSG - the caller
+ *  can tell it from a refusal of this session); the node's other NODUS_ERR_*
+ *  code; NODUS_ERR_TIMEOUT; NODUS_ERR_PROTOCOL_ERROR for a reply the decoder
+ *  refuses; -1 invalid arguments / not ready / send. */
+int nodus_client_dnac_node_addrs(nodus_client_t *client,
+                                 const uint8_t (*fps)[64], size_t n_fps,
+                                 nodus_dnac_node_addrs_t *out);
+
 /**
  * Read the node's committed version-3 tip through the dnac_supply RPC
  * (scan-v3 — the ADDITIVE "tip" key; the nodus_client_dnac_chain_id32

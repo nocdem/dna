@@ -155,6 +155,28 @@
  *  (3c) (BUGS.md P-03) block sync's StopPeerForError for that filler,
  *       which holds no index, stops it at the next poll (asked twice, one
  *       stop); every other peer stays.
+ * Part 4 — dnac_node_addrs ON REAL HOSTS (N2 of the wallet node-list plan,
+ *  docs/plans/approved/2026-12-29-wallet-node-list.md 7.1, 7.2, 12.1): a seat
+ *  B (key 1, an address book, a public external address, no browser entry),
+ *  two connected peers A (key 0, announces its entry) and C (key 2, none),
+ *  and the signed records the test puts into B's book:
+ *  (4a) THE LOOK-UP BY HASH (nodus_witness_p2p_node_addr): a bonded key with
+ *       a record gives the RECORD's "a.b.c.d:port"; web 1 for the connected
+ *       peer whose NodeInfo says exactly "wss://<that IP>:443", 0 for a peer
+ *       that says nothing, for one not connected and for B itself (own hash,
+ *       own record); left out: a key with no record, a record naming a
+ *       private IPv4 address, an outside key (the book refuses its record),
+ *       a hash whose first 32 bytes are a bonded key's and whose last 32
+ *       are not, an unknown hash.
+ *  (4b) THE HANDLER, through the dispatcher: 64 ascending hashes make exactly
+ *       64 look-ups and no walk over the bonded set (the counters
+ *       nodus_witness_p2p_node_addr_calls / _bonded_at_calls); the client
+ *       decoder reads the answer: the four rows that have an address, "h" =
+ *       the committed height, at most 6600 bytes.
+ *  (4c) A peer that leaves reads web 0 again, its address unchanged.
+ *  (4d) A storage node (member of the planted S(3E), in a transaction rolled
+ *       back) is looked up like a validator; after the rollback it is left
+ *       out although its record is still held.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * Compile flags: none beyond a default build (CMT_SOFTWARE_VERSION, which
@@ -203,7 +225,9 @@
  *     (2g)'s answers are forged: that a REAL peer's changed total or bad
  *     bundle reaches the joiner is the path (2e) takes for a good one.
  *  6. The address book file and PEX are not exercised (pex = false on
- *     every host here; test_p2p_addrbook / test_p2p_pex own them).
+ *     every host here but B of part 4, which has PEX on only to HOLD an
+ *     address book: no record travels over it; test_p2p_addrbook /
+ *     test_p2p_pex own them).
  *  7. (2d) proves the relay with a REFUSAL (an undecodable envelope): a
  *     seat's SIGNED approval over a valid envelope is test_cc_appr's
  *     (the verdict) and test_cc_collect's (the relay, byte-exact), not
@@ -232,6 +256,15 @@
  *     order; the test reads it from B and does not fix it.
  *     The 30 s bound covers 127 loopback handshakes and the switch's dial
  *     randomizer (up to 3 s); it is not tuned to a measurement.
+ * 10. Part 4's records are put into B's book by the test, signed with the
+ *     real keys and accepted by the book's own signature check (worker
+ *     thread, R-P2P-43): they are not records a peer pushed over PEX, which
+ *     the scenario H1 of the plan runs for real. The addresses 203.0.113.x
+ *     are text (a documentation range): every socket listens on 127.0.0.1.
+ *     The counters prove the handler made one look-up per hash and never
+ *     called nodus_witness_p2p_bonded_at; they cannot see another way of
+ *     walking the set, which is excluded by reading the handler.
+ *     Part 4 adds A4/, C4/ and B4/ under the temporary directory.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -260,6 +293,11 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_p2p.h"
+#include "witness/nodus_witness_handlers.h"     /* dnac_node_addrs (part 4) */
+#include "witness/nodus_witness_read_svc.h"     /* the reply capture (part 4) */
+#include "crypto/nodus_sign.h"                  /* signed ADDR records (part 4) */
+#include "protocol/nodus_tier2.h"
+#include "dnac/cmt_p2p_addrbook.h"
 #include "witness/nodus_witness_v2_gen.h"
 #include "witness/nodus_witness_v2_join.h"
 #include "witness/nodus_witness_v2_bundle.h"    /* the served bytes (2e) */
@@ -2310,6 +2348,397 @@ out:
     return rc;
 }
 
+/* ══ part 4 — dnac_node_addrs on real hosts (N2 of the wallet node-list plan,
+ *    docs/plans/approved/2026-12-29-wallet-node-list.md 7.1, 7.2, 12.1) ═══ */
+
+/* A host as host_new builds it, with an external address and a browser entry
+ * port (0 = none). */
+static nodus_witness_p2p_t *p4_host(nodus_witness_t *w, const nodus_identity_t *id,
+                                    const uint8_t chain[32],
+                                    const nodus_p2p_config_t *cfg,
+                                    const char *dir, const char *ext,
+                                    uint16_t ws) {
+    nodus_witness_p2p_params_t prm;
+
+    memset(&prm, 0, sizeof(prm));
+    prm.identity = id;
+    prm.chain_id = chain;
+    prm.cfg = cfg;
+    prm.listen_ip = "127.0.0.1";
+    prm.listen_port = 0;
+    prm.external_ip = ext;
+    prm.ws_port = ws;
+    prm.data_path = dir;
+    prm.seq_dir = dir;
+    prm.open_listener = true;
+    prm.n_workers = 0;
+    return nodus_witness_p2p_new(w, &prm);
+}
+
+/* The ADDR record of key `who` at ip:port (seq `seq`), signed by `who`, put
+ * into the book of `p`. The book checks the signature on a worker thread
+ * (R-P2P-43), so a good record answers PENDING and is in the book only after
+ * the host has been polled. @return the book's answer. */
+static int p4_put(nodus_witness_p2p_t *p, const uint8_t chain[32], int who,
+                  const char *ip, uint16_t port, uint64_t seq) {
+    static uint8_t rec[CMT_P2P_ADDR_REC_SIZE];
+    static nodus_identity_t idw;
+    nodus_sig_t sig;
+    cmt_p2p_netaddr_t src;
+    cmt_p2p_ip_t ipv;
+    uint8_t fp[64];
+    char id[CMT_P2P_ID_CAP];
+
+    if (ident_make(&idw, who) != 0 || key_id(who, id) != 0 ||
+        qgp_sha3_512(g_ks[who].pk, QGP_DSA87_PUBLICKEYBYTES, fp) != 0 ||
+        !cmt_p2p_ip_parse(ip, strlen(ip), &ipv) ||
+        cmt_p2p_addr_rec_payload(chain, fp, &ipv, port, seq, rec) != CMT_OK ||
+        nodus_sign_witness_addr(&sig, rec, CMT_P2P_ADDR_REC_PAYLOAD_SIZE,
+                                &idw.sk) != 0 ||
+        cmt_p2p_netaddr_new(id, &ipv, port, &src) != CMT_OK)
+        return -1;
+    memcpy(rec + CMT_P2P_ADDR_REC_PAYLOAD_SIZE, sig.bytes,
+           CMT_P2P_ADDR_REC_SIG_SIZE);
+    return cmt_p2p_addrbook_add_signed(nodus_witness_p2p_host(p)->book, NULL,
+                                       &src, rec, CMT_P2P_ADDR_REC_SIZE, NULL);
+}
+
+static bool p4_accepted(int arc) {
+    return arc == CMT_P2P_AB_OK || arc == CMT_P2P_AB_PENDING;
+}
+
+/* The book of `p` holds a record for the identity key `k`. */
+static bool p4_held(nodus_witness_p2p_t *p, int k) {
+    char id[CMT_P2P_ID_CAP];
+
+    return key_id(k, id) == 0 &&
+           cmt_p2p_addrbook_record(nodus_witness_p2p_host(p)->book, id, NULL) != NULL;
+}
+
+typedef struct {
+    nodus_witness_p2p_t *p;
+    int                  keys[8];
+    int                  n;
+} p4_held_t;
+
+static bool pred_p4_held(void *ctx) {
+    p4_held_t *x = (p4_held_t *)ctx;
+
+    for (int i = 0; i < x->n; i++)
+        if (!p4_held(x->p, x->keys[i])) return false;
+    return true;
+}
+
+static void p4_fp(int k, uint8_t fp[64]) {
+    (void)qgp_sha3_512(g_ks[k].pk, QGP_DSA87_PUBLICKEYBYTES, fp);
+}
+
+/* node_addr for key `k` at `p`: false, or true with `addr` and `web`. */
+static bool p4_ask(nodus_witness_p2p_t *p, int k, char addr[NODUS_P2P_NODE_ADDR_CAP],
+                   uint8_t *web) {
+    uint8_t fp[64];
+
+    p4_fp(k, fp);
+    return nodus_witness_p2p_node_addr(p, fp, addr, web);
+}
+
+static int p4_cmp64(const void *a, const void *b) { return memcmp(a, b, 64); }
+
+/* A request of `n` ascending hashes through the real dispatcher; the node's
+ * one answer frame is decoded by the client decoder into `out`.
+ * @return 0; 1 not one 'r' frame; 2 the decoder refused it. */
+static int p4_call(nodus_witness_t *w, const uint8_t (*fps)[64], size_t n,
+                   nodus_dnac_node_addrs_t *out, size_t *frame_len) {
+    static uint8_t req[8192];
+    uint8_t token[NODUS_SESSION_TOKEN_LEN];
+    nodus_read_capture_t cap;
+    nodus_tcp_conn_t *conn = calloc(1, sizeof(*conn));
+    nodus_tier2_msg_t m;
+    size_t len = 0;
+    int rc = 1;
+
+    memset(token, 0x42, sizeof(token));
+    if (conn == NULL ||
+        nodus_dnac_node_addrs_request_encode(77, token, fps, n, req,
+                                             sizeof(req), &len) != 0) {
+        free(conn);
+        return 1;
+    }
+    nodus_read_capture_begin(&cap);
+    nodus_witness_handle_dnac(w, conn, req, len, "dnac_node_addrs", 77);
+    nodus_read_capture_end();
+    free(conn);
+    memset(&m, 0, sizeof(m));
+    if (cap.n == 1 &&
+        nodus_t2_decode(cap.frames[0].data, cap.frames[0].len, &m) == 0 &&
+        m.type == 'r') {
+        if (frame_len) *frame_len = cap.frames[0].len;
+        rc = nodus_dnac_node_addrs_decode(cap.frames[0].data, cap.frames[0].len,
+                                          fps, n, out) == 0 ? 0 : 2;
+    }
+    nodus_t2_msg_free(&m);
+    nodus_read_capture_free(&cap);
+    return rc;
+}
+
+/* The row of `out` for key `k`, or NULL. */
+static const nodus_dnac_node_addr_t *p4_row(const nodus_dnac_node_addrs_t *out, int k) {
+    uint8_t fp[64];
+
+    p4_fp(k, fp);
+    for (size_t i = 0; i < out->n_rows; i++)
+        if (memcmp(out->rows[i].fp, fp, 64) == 0) return &out->rows[i];
+    return NULL;
+}
+
+/* part 4 — a seat B (key 1) on the derived chain, its address book holding
+ * the signed records the test puts in, two connected peers (A, key 0, with a
+ * browser entry; C, key 2, without), and the real handler answering through
+ * the dispatcher:
+ *  (4a) THE LOOK-UP BY HASH, validators: a bonded key with a record gives
+ *       "a.b.c.d:port" of the RECORD; web 1 for the connected peer that
+ *       announces exactly "wss://<that IP>:443", web 0 for one that
+ *       announces nothing, for one that is not connected and for ourselves
+ *       (no entry); our own hash is answered from our own signed record. A
+ *       key with no record, a record naming a private IPv4 address, an
+ *       outside key (its record is refused by the book and it is not
+ *       bonded), a hash whose first 32 bytes are a bonded key's and whose
+ *       last 32 are not, and an unknown hash are all left out.
+ *  (4b) THE HANDLER: a request of 64 ascending hashes — the seven committee
+ *       keys, five keys that are not, 52 invented — makes exactly 64 calls of
+ *       the look-up and NO call of the walk over the bonded set
+ *       (nodus_witness_p2p_bonded_at_calls does not move); the answer decodes
+ *       with the client decoder, holds exactly the four rows of (4a) that
+ *       have an address, ascending, with "h" = the committed height, and is
+ *       at most 6600 bytes.
+ *  (4c) A PEER THAT LEAVES reads web 0 again, its address unchanged.
+ *  (4d) A STORAGE NODE: a member of the frozen storage set S(3E) (planted as
+ *       part2_storage does, in one transaction, rolled back) is bonded and
+ *       its record is looked up like a validator's; after the rollback it is
+ *       bonded no more and is left out although its record is still in the
+ *       book.
+ * It can lie if: the committee keys' records are put in by the test (they are
+ * real signatures by the real keys, accepted by the book's own check, but not
+ * ones a peer pushed over PEX — H1 uses real ones); the peers' NodeInfos
+ * announce a text the host built from the external address the test gave them
+ * (203.0.113.x, a documentation range that is only text here: the sockets
+ * listen on 127.0.0.1); and (4d)'s S(3E) is the planted fixture of
+ * part2_storage, whose set the reader re-derives (a wrong hash would fail the
+ * bonded check, not pass it). */
+static int part4(void) {
+    int rc = 0;
+    gfx_t g;
+    static nodus_identity_t idA, idC;
+    static nodus_dnac_node_addrs_t out;
+    static uint8_t fps[64][64];
+    nodus_witness_p2p_t *B = NULL, *A = NULL, *C = NULL;
+    nodus_p2p_config_t cfgB, cfgX;
+    char dA[128], dC[128], ida[CMT_P2P_ID_CAP], idc[CMT_P2P_ID_CAP];
+    char addr[NODUS_P2P_NODE_ADDR_CAP], want[48];
+    uint8_t web = 9, fp[64];
+    dial_obs_t obs;
+    drv_t d[3];
+    p4_held_t hd;
+    has_t h;
+    bool in_tx = false;
+    sqlite3 *db;
+    size_t flen = 0;
+    int nd;
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+    uint64_t tip = 0;
+
+    memset(&g, 0, sizeof(g));
+    CHECK(gfx_open(&g, 1, "B4") == 0, "(4) the derived version-3 chain (seat = key 1)");
+    db = g.w->db;
+    CHECK(ident_make(&idA, 0) == 0 && ident_make(&idC, 2) == 0 &&
+          key_id(0, ida) == 0 && key_id(2, idc) == 0, "(4) identities");
+    CHECK(subdir("A4", dA, sizeof(dA)) == 0 && subdir("C4", dC, sizeof(dC)) == 0,
+          "(4) dirs");
+
+    /* B: PEX on (an address book), our own address public, no browser entry */
+    cfg_local(&cfgB);
+    cfgB.pex = true;
+    B = p4_host(g.w, &g.srv->identity, g.chain32, &cfgB, g.dir, "203.0.113.21", 0);
+    CHECK(B != NULL, "(4) host B");
+    g.w->p2p = B;
+    /* A and C: witness-free hosts, PEX off; A announces its entry */
+    cfg_local(&cfgX);
+    A = p4_host(NULL, &idA, g.chain32, &cfgX, dA, "203.0.113.20", 4001);
+    C = p4_host(NULL, &idC, g.chain32, &cfgX, dC, "203.0.113.22", 0);
+    CHECK(A != NULL && C != NULL, "(4) hosts A and C");
+    memset(d, 0, sizeof(d));
+    d[0].p = B; d[1].p = A; d[2].p = C;
+    nd = 3;
+
+    h.p = B; h.id = ida;
+    CHECK(dial_once(A, B, &obs) == 0, "(4) A dials B");
+    CHECK(drive(d, nd, pred_has, &h, WAIT_MS), "(4) A connected to B");
+    h.id = idc;
+    CHECK(dial_once(C, B, &obs) == 0, "(4) C dials B");
+    CHECK(drive(d, nd, pred_has, &h, WAIT_MS), "(4) C connected to B");
+
+    /* the signed records B holds: A, C, an unconnected key 5, key 3 at a
+     * PRIVATE address; key 4 has none; an outside key's is refused */
+    CHECK(p4_accepted(p4_put(B, g.chain32, 0, "203.0.113.20", 5004, 1)) &&
+          p4_accepted(p4_put(B, g.chain32, 2, "203.0.113.22", 5004, 1)) &&
+          p4_accepted(p4_put(B, g.chain32, 5, "203.0.113.25", 5004, 1)) &&
+          p4_accepted(p4_put(B, g.chain32, 3, "10.0.0.9", 5004, 1)),
+          "(4a) the records of the bonded keys are accepted by the book");
+    CHECK(!p4_accepted(p4_put(B, g.chain32, K_C, "203.0.113.30", 5004, 1)),
+          "(4a) an outside key's record is refused by the book (not bonded)");
+    hd.p = B; hd.n = 4;
+    hd.keys[0] = 0; hd.keys[1] = 2; hd.keys[2] = 5; hd.keys[3] = 3;
+    CHECK(drive(d, nd, pred_p4_held, &hd, WAIT_MS),
+          "(4a) the four records are in B's book");
+    CHECK(!p4_held(B, 4) && !p4_held(B, K_C), "(4a) key 4 and the outside key have none");
+
+    /* (4a) the look-up */
+    web = 9;
+    CHECK(p4_ask(B, 0, addr, &web) && strcmp(addr, "203.0.113.20:5004") == 0 &&
+          web == 1,
+          "(4a) A: the record's address, web 1 (connected, announces its entry)");
+    web = 9;
+    CHECK(p4_ask(B, 2, addr, &web) && strcmp(addr, "203.0.113.22:5004") == 0 &&
+          web == 0, "(4a) C: connected, announces nothing: web 0");
+    web = 9;
+    CHECK(p4_ask(B, 5, addr, &web) && strcmp(addr, "203.0.113.25:5004") == 0 &&
+          web == 0, "(4a) key 5: not connected: web 0");
+    snprintf(want, sizeof(want), "203.0.113.21:%u",
+             (unsigned)nodus_witness_p2p_listen_port(B));
+    web = 9;
+    CHECK(p4_ask(B, 1, addr, &web) && strcmp(addr, want) == 0 && web == 0,
+          "(4a) B's own hash: B's own signed address, web 0 (no entry)");
+    web = 9;
+    CHECK(!p4_ask(B, 3, addr, &web) && web == 0,
+          "(4a) a record naming a private address is left out");
+    CHECK(!p4_ask(B, 4, addr, &web), "(4a) a bonded key with no record is left out");
+    CHECK(!p4_ask(B, K_C, addr, &web), "(4a) an outside key is left out");
+    p4_fp(0, fp);
+    fp[63] ^= 0x01;
+    CHECK(!nodus_witness_p2p_node_addr(B, fp, addr, &web),
+          "(4a) first 32 bytes are A's, last 32 are not: left out");
+    p4_fp(0, fp);
+    fp[40] ^= 0x80;
+    CHECK(!nodus_witness_p2p_node_addr(B, fp, addr, &web),
+          "(4a) a change inside the second half: left out");
+    memset(fp, 0, sizeof(fp));
+    CHECK(!nodus_witness_p2p_node_addr(B, fp, addr, &web), "(4a) an unknown hash is left out");
+    CHECK(!nodus_witness_p2p_node_addr(NULL, fp, addr, &web) &&
+          !nodus_witness_p2p_node_addr(B, NULL, addr, &web),
+          "(4a) a missing argument is refused");
+
+    /* (4b) the handler: 64 hashes, 64 look-ups, no walk */
+    {
+        static const int keys[] = { 0, 1, 2, 3, 4, 5, 6, K_C, K_D, K_E, K_P, K_Q };
+        const size_t nk = sizeof(keys) / sizeof(keys[0]);
+        uint64_t calls0, walk0, h0 = 0;
+
+        for (size_t i = 0; i < nk; i++) p4_fp(keys[i], fps[i]);
+        for (size_t i = nk; i < 64; i++) {
+            uint8_t pre[4] = { 'p', '4', (uint8_t)i, 0x21 };
+            (void)qgp_sha3_512(pre, sizeof(pre), fps[i]);
+        }
+        qsort(fps, 64, 64, p4_cmp64);
+        for (size_t i = 1; i < 64; i++)
+            CHECK(memcmp(fps[i - 1], fps[i], 64) < 0, "(4b) the 64 hashes are distinct");
+        CHECK(nodus_witness_v2_tip_height(g.w, &h0) == 0, "(4b) the committed height");
+        calls0 = nodus_witness_p2p_node_addr_calls(B);
+        walk0 = nodus_witness_p2p_bonded_at_calls(B);
+        CHECK(p4_call(g.w, (const uint8_t (*)[64])fps, 64, &out, &flen) == 0,
+              "(4b) the node answers one 'r' frame and the client decoder reads it");
+        CHECK(nodus_witness_p2p_node_addr_calls(B) - calls0 == 64,
+              "(4b) exactly one look-up for each of the 64 hashes");
+        CHECK(nodus_witness_p2p_bonded_at_calls(B) == walk0,
+              "(4b) no walk over the bonded set by position");
+        CHECK(flen <= 6600, "(4b) the answer is at most 6.6 KB");
+        CHECK(out.height == h0, "(4b) h is the node's committed height");
+        CHECK(out.n_rows == 4 && p4_row(&out, 0) != NULL && p4_row(&out, 1) != NULL &&
+              p4_row(&out, 2) != NULL && p4_row(&out, 5) != NULL,
+              "(4b) exactly the four hashes that have a public address");
+        CHECK(p4_row(&out, 3) == NULL && p4_row(&out, 4) == NULL &&
+              p4_row(&out, 6) == NULL && p4_row(&out, K_C) == NULL &&
+              p4_row(&out, K_D) == NULL && p4_row(&out, K_E) == NULL &&
+              p4_row(&out, K_P) == NULL && p4_row(&out, K_Q) == NULL,
+              "(4b) the private-address key, the key with no record, key 6 (no "
+              "record) and the five outside keys are not in it");
+        CHECK(strcmp(p4_row(&out, 0)->addr, "203.0.113.20:5004") == 0 &&
+              p4_row(&out, 0)->web == 1 &&
+              strcmp(p4_row(&out, 2)->addr, "203.0.113.22:5004") == 0 &&
+              p4_row(&out, 2)->web == 0 &&
+              strcmp(p4_row(&out, 5)->addr, "203.0.113.25:5004") == 0 &&
+              p4_row(&out, 5)->web == 0 &&
+              strcmp(p4_row(&out, 1)->addr, want) == 0 && p4_row(&out, 1)->web == 0,
+              "(4b) the rows carry the addresses and web values of (4a)");
+        /* a smaller request through the same handler */
+        CHECK(p4_call(g.w, (const uint8_t (*)[64])fps, 1, &out, &flen) == 0 &&
+              out.height == h0, "(4b) one hash is answered too");
+    }
+
+    /* (4c) A leaves: its record stays, web is 0 again */
+    nodus_witness_p2p_free(A);
+    A = NULL;
+    d[1].p = NULL;
+    h.id = ida;
+    CHECK(drive(d, nd, pred_gone, &h, WAIT_MS), "(4c) B saw A go");
+    web = 9;
+    CHECK(p4_ask(B, 0, addr, &web) && strcmp(addr, "203.0.113.20:5004") == 0 &&
+          web == 0, "(4c) A's address is unchanged and web is 0: it is not connected");
+
+    /* (4d) a storage node: the planted S(3E), as part2_storage plants it */
+    {
+        static const int set_e[]  = { K_P };
+        static const int set_2e[] = { K_C, K_D };
+        static const int set_3e[] = { K_C, K_S, 1, K_Q };
+
+        CHECK(nodus_witness_v2_tip_height(g.w, &tip) == 0 && tip < E,
+              "(4d) FIXTURE GUARD: the tip is below the first storage boundary");
+        CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK,
+              "(4d) begin");
+        in_tx = true;
+        CHECK(plant_storage_row(db, K_C, (int)DNA_V2_STORAGE_ACTIVE) == 0 &&
+              plant_storage_row(db, K_D, (int)DNA_V2_STORAGE_ACTIVE) == 0 &&
+              plant_storage_row(db, K_S, (int)DNA_V2_STORAGE_EXITING) == 0 &&
+              plant_storage_row(db, K_P, (int)DNA_V2_STORAGE_ACTIVE) == 0 &&
+              plant_storage_row(db, 1, (int)DNA_V2_STORAGE_ACTIVE) == 0,
+              "(4d) registry rows");
+        CHECK(plant_tip_block(db, 3 * E + 1) == 0 &&
+              plant_storage_set(db, E, set_e, 1) == 0 &&
+              plant_storage_set(db, 2 * E, set_2e, 2) == 0 &&
+              plant_storage_set(db, 3 * E, set_3e, 4) == 0,
+              "(4d) the tip and S(E), S(2E), S(3E)");
+        nodus_witness_p2p_refresh_bonded(B);
+        {
+            char idk[CMT_P2P_ID_CAP];
+
+            CHECK(key_id(K_C, idk) == 0 && nodus_witness_p2p_is_bonded(B, idk) &&
+                  !nodus_witness_p2p_is_validator_bonded(B, idk),
+                  "(4d) K_C is bonded as a storage member only");
+        }
+        CHECK(p4_accepted(p4_put(B, g.chain32, K_C, "203.0.113.30", 5004, 1)),
+              "(4d) the book now accepts K_C's record");
+        hd.n = 1; hd.keys[0] = K_C;
+        CHECK(drive(d, nd, pred_p4_held, &hd, WAIT_MS), "(4d) K_C's record is in the book");
+        web = 9;
+        CHECK(p4_ask(B, K_C, addr, &web) && strcmp(addr, "203.0.113.30:5004") == 0 &&
+              web == 0, "(4d) a storage node: its record's address, web 0");
+
+        CHECK(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK,
+              "(4d) rollback");
+        in_tx = false;
+        nodus_witness_p2p_refresh_bonded(B);
+        CHECK(p4_held(B, K_C), "(4d) the record is still in the book");
+        CHECK(!p4_ask(B, K_C, addr, &web),
+              "(4d) rolled back: K_C is not bonded, left out although its "
+              "record is held");
+    }
+out:
+    if (in_tx) (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    nodus_witness_p2p_free(A);
+    nodus_witness_p2p_free(C);
+    gfx_close(&g);                        /* frees B */
+    return rc;
+}
+
 int main(void) {
     int rc = 0;
 
@@ -2325,6 +2754,7 @@ int main(void) {
     if (part1() != 0) rc = 1;
     if (rc == 0 && part2() != 0) rc = 1;
     if (rc == 0 && part3() != 0) rc = 1;
+    if (rc == 0 && part4() != 0) rc = 1;
     if (rc == 0) {
         rmrf(g_root);
         fprintf(stderr, "test_witness_p2p: all %d checks passed\n", g_checks);
