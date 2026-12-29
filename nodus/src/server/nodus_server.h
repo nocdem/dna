@@ -668,6 +668,24 @@ _Static_assert(NODUS_CHAIN_RATE_UNIT_BYTES == NODUS_SIG_BYTES,
 /** Units a dnac_spend of `len` bytes costs: ⌈len / 4627⌉, at least 1. */
 uint32_t nodus_chain_spend_units(size_t len);
 
+/** Wallet node list plan 7.3 N-c: one `dnac_light_block` request costs 10
+ *  units of the session's budget (30 of them in 10 s) instead of 1. A light
+ *  block is the heaviest answer of the wallet's methods (up to 950 KB), and
+ *  a session that asks without pause must not take more than a few a second;
+ *  the honest wallet asks 3 to 6 blocks in an opening. A build setting: the
+ *  measurement may change it. */
+#ifndef NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS
+#define NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS 10u
+#endif
+_Static_assert(NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS >= 1u &&
+               NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS <= NODUS_CHAIN_RATE_BUDGET,
+               "a light block request must fit a fresh window of the budget");
+
+/** Units a chain request `method` of payload length `len` costs: a
+ *  dnac_spend its size (nodus_chain_spend_units), a dnac_light_block
+ *  NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS, any other one unit. */
+uint32_t nodus_chain_request_units(const char *method, size_t len);
+
 /** Charge `units` to the session's chain budget at monotonic time
  *  `now_ms` (rate_check_put shape): a window older than
  *  NODUS_CHAIN_RATE_WINDOW_MS starts over; if the units do not fit what is

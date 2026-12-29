@@ -198,6 +198,7 @@
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_runtime.h"
 #include "witness/nodus_witness_state_proof.h"
+#include "witness/nodus_witness_handlers.h"      /* F2: the strangers' byte charge */
 #include "nodus/nodus.h"
 #include "nodus/nodus_types.h"
 #include "protocol/nodus_cbor.h"
@@ -1621,6 +1622,10 @@ typedef struct {
     int              calls;
     int              slot[4];
     uint64_t         serial[4];
+    /* 0: the request goes through nodus_witness_state_proof_handle as before;
+     * 1: as a STRANGER's, 2: as a MEMBER's (nodus_witness_state_proof_handle_
+     * class), from the made-up address 198.51.100.5 */
+    int              mode;
 } ipc_ctx_t;
 
 static void ipc_dispatch(void *ctx, struct nodus_tcp_conn *conn,
@@ -1634,10 +1639,22 @@ static void ipc_dispatch(void *ctx, struct nodus_tcp_conn *conn,
     }
     c->calls++;
     c->now += 2000000000LL;
-    nodus_witness_state_proof_handle(c->w, conn, payload, len, txn, c->now);
+    if (c->mode == 0) {
+        nodus_witness_state_proof_handle(c->w, conn, payload, len, txn, c->now);
+        return;
+    }
+    /* the address the split node's witness IPC preface would have put on the
+     * connection (nodus_witness_ipc.c) */
+    conn->client_bucket_set = true;
+    conn->client_bucket.family = 4;
+    memset(conn->client_bucket.key, 0, sizeof(conn->client_bucket.key));
+    conn->client_bucket.key[0] = 198; conn->client_bucket.key[1] = 51;
+    conn->client_bucket.key[2] = 100; conn->client_bucket.key[3] = 5;
+    nodus_witness_state_proof_handle_class(c->w, conn, payload, len, txn, c->now,
+                                           c->mode == 1 ? 1u : 0u, c->mode == 1);
 }
 
-typedef struct { int frames; uint32_t txn; int is_reply; int err; } ipc_cli_t;
+typedef struct { int frames; uint32_t txn; int is_reply; int err; size_t len; } ipc_cli_t;
 
 static void ipc_cli_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                           size_t len, void *ctx) {
@@ -1646,6 +1663,7 @@ static void ipc_cli_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
     (void)conn;
     memset(&m, 0, sizeof(m));
     c->frames++;
+    c->len = len;
     if (nodus_t2_decode(payload, len, &m) == 0) {
         c->txn = m.txn_id;
         c->is_reply = m.type == 'r';
@@ -1791,6 +1809,119 @@ static int test_ipc_delivery(fixture_t *fx, const rows_t *rows) {
 
     nodus_tcp_close(&cli2);
     nodus_witness_ipc_free(ipc);
+    free(req);
+    return 0;
+}
+
+/* ══ F2. a stranger's proof is charged to the byte limits at delivery ═════
+ *
+ * Wallet node list plan 7.3 N-b, N-e. The size of a proof is known only after
+ * a reader built it: the loop charges it when it delivers it. A real proof of
+ * a real populated chain, a real IPC connection carrying the made-up address
+ * 198.51.100.5 (the preface's), the production delivery (poll):
+ *  - asked as a STRANGER's (nodus_witness_state_proof_handle_class, stranger
+ *    true) the answer's frame size reaches the strangers' byte bucket
+ *    (nodus_fair_adm_counters.bytes_charged == the bytes the client got) and
+ *    the address has a slot that is not idle (the share's own byte bucket);
+ *  - asked as a MEMBER's it is not charged (the counter does not move).
+ * Falsely: the byte count would be right if the client's frame were not the
+ * proof but an error of the same length - the check that the frame is a reply
+ * (is_reply) closes it; and an address slot is looked at with now = 0, where
+ * every entry that was ever charged is active, so it shows that a slot was
+ * made and charged, not that the share would refuse. Break: delete the
+ * nodus_witness_adm_charge call in deliver() of nodus_witness_state_proof.c
+ * (0 charged), or drop the `t.stranger` test there (the member's answer is
+ * charged too). */
+static int test_proof_charge(fixture_t *fx, const rows_t *rows) {
+    char sock[200];
+    uint8_t first[64], f11[8192], f22[8192];
+    size_t n_first = 0, l11 = 0, l22 = 0, np = 0;
+    nodus_state_proof_req_t *req = malloc(sizeof(*req));
+    uint8_t token[NODUS_SESSION_TOKEN_LEN];
+    nodus_state_proof_limits_t lim = { 2, 1000 };
+    ipc_ctx_t ic;
+    nodus_tcp_t cli;
+    ipc_cli_t s;
+    nodus_fair_adm_t *adm;
+    uint64_t charged;
+    CHECK(req != NULL, "allocation");
+    snprintf(sock, sizeof(sock), "%s/witness.sock", fx->dir);
+    memset(token, 0, sizeof(token));
+    memset(&ic, 0, sizeof(ic));
+    memset(&s, 0, sizeof(s));
+    for (int i = 0; i < NODUS_PK_BYTES; i++) g_ipc_own.bytes[i] = (uint8_t)(i * 7 + 3);
+
+    pick_keys(2, &rows[2], 3, 4, req, &np);
+    {
+        const uint8_t *kp[NODUS_STATE_PROOF_MAX_KEYS];
+        for (size_t i = 0; i < req->n_keys; i++) kp[i] = req->keys[i];
+        CHECK(nodus_dnac_state_proof_request_encode(11, token, req->leg, kp,
+                  req->key_len, req->n_keys, f11, sizeof(f11), &l11) == 0 &&
+              nodus_dnac_state_proof_request_encode(22, token, req->leg, kp,
+                  req->key_len, req->n_keys, f22, sizeof(f22), &l22) == 0,
+              "the two request frames");
+    }
+    {   /* {"q": "ipc_tool"} */
+        cbor_encoder_t e;
+        cbor_encoder_init(&e, first, sizeof(first));
+        cbor_encode_map(&e, 1);
+        cbor_encode_cstr(&e, "q"); cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_TOOL);
+        n_first = cbor_encoder_len(&e);
+        CHECK(n_first > 0, "first frame");
+    }
+    CHECK(nodus_witness_state_proof_enable(fx->w, &lim) == 0, "the service is enabled");
+    adm = nodus_witness_fair_adm(fx->w);
+    CHECK(adm != NULL && nodus_fair_adm_counters(adm).bytes_charged == 0,
+          "an admission state with nothing charged");
+    ic.w = fx->w;
+    ic.mode = 1;                                         /* a stranger's */
+    {
+        nodus_witness_ipc_handlers_t h;
+        memset(&h, 0, sizeof(h));
+        h.dispatch_dnac = ipc_dispatch;
+        h.cc_collect = ipc_cc_collect_stub;
+        h.status = ipc_status_stub;
+        h.own_pk = ipc_own_pk;
+        h.ctx = &ic;
+        nodus_witness_ipc_t *ipc = nodus_witness_ipc_new_tools(&h);
+        CHECK(ipc != NULL && nodus_witness_ipc_listen(ipc, sock) == 0,
+              "a real IPC listener");
+        CHECK(nodus_tcp_init(&cli, -1) == 0, "client transport");
+        cli.on_frame = ipc_cli_frame;
+        cli.cb_ctx = &s;
+        nodus_tcp_conn_t *c = nodus_tcp_unix_connect(&cli, sock, NODUS_TCP_UNIX_UID_SELF);
+        CHECK(c != NULL, "the client connects");
+        nodus_tcp_send(c, first, n_first);
+        nodus_tcp_send(c, f11, l11);
+        ipc_pump(ipc, &cli, 30);
+        CHECK(ic.calls == 1 && wait_published(fx->w, 1), "the stranger's proof is built");
+        nodus_witness_state_proof_poll(fx->w);           /* the delivery */
+        for (int i = 0; i < 4000 && s.frames < 1; i++) ipc_pump(ipc, &cli, 1);
+        CHECK(s.frames == 1 && s.is_reply && s.txn == 11 && s.len > 0,
+              "the client got the proof (a reply, not an error)");
+        charged = nodus_fair_adm_counters(adm).bytes_charged;
+        CHECK(charged == (uint64_t)s.len,
+              "the stranger's proof was charged to the strangers' bytes: exactly "
+              "the frame the client received");
+        CHECK(nodus_fair_adm_addr_active(adm, 0) == 1,
+              "and its address holds a slot with the bytes in it");
+
+        /* the same request as a MEMBER's: not charged */
+        ic.mode = 2;
+        nodus_tcp_send(c, f22, l22);
+        ipc_pump(ipc, &cli, 30);
+        CHECK(ic.calls == 2 && wait_published(fx->w, 1), "the member's proof is built");
+        nodus_witness_state_proof_poll(fx->w);
+        for (int i = 0; i < 4000 && s.frames < 2; i++) ipc_pump(ipc, &cli, 1);
+        CHECK(s.frames == 2 && s.is_reply && s.txn == 22, "the client got the second proof");
+        CHECK(nodus_fair_adm_counters(adm).bytes_charged == charged,
+              "a member's proof is not charged");
+        nodus_tcp_close(&cli);
+        nodus_witness_ipc_free(ipc);
+    }
+    nodus_witness_state_proof_disable(fx->w);
+    nodus_fair_adm_free(fx->w->fair_adm);
+    fx->w->fair_adm = NULL;
     free(req);
     return 0;
 }
@@ -2224,6 +2355,7 @@ int main(void) {
         rc = test_proofs(&fx, rows);
         if (!rc) rc = test_service(&fx, rows);
         if (!rc) rc = test_ipc_delivery(&fx, rows);
+        if (!rc) rc = test_proof_charge(&fx, rows);
         if (!rc) rc = test_snapshot_and_anchor(&fx);   /* mutates the chain */
         for (int leg = 1; leg <= 8; leg++) rows_free(&rows[leg]);
         fx_close(&fx);

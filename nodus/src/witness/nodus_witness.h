@@ -753,6 +753,12 @@ typedef struct nodus_witness {
      *  light nodes use. Created on first use, freed by nodus_witness_close.
      *  Loop-thread only; node-local, never read by a consensus path. */
     struct nodus_fair_adm *fair_adm;
+    /** Wallet node list plan 7.3 N-a (nodus_witness_handlers.h "Finished light
+     *  blocks kept ready"): the newest finished light blocks, built once each
+     *  by the block-saved hook. Created on first use, freed by
+     *  nodus_witness_close. Loop-thread only; node-local, never read by a
+     *  consensus path. */
+    struct nodus_lb_kept *lb_kept;
     /** The database handle the proof service was last started against (by
      *  address only, as read_db_seen): a replaced handle restarts it, a failed
      *  start is not retried on the same handle. Loop-thread only. */

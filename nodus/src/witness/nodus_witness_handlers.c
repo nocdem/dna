@@ -5852,8 +5852,12 @@ static void handle_dnac_v3_block(nodus_witness_t *w,
  * nodus_witness_cmt_store.h:477). A read fault (CMT_FAULT) or an encode
  * failure → NODUS_ERR_INTERNAL_ERROR, never a partial answer.
  *
- * THE BUILD IS A PURE READ: no write, no clock, no cache; the answer is a
- * function of the committed block and state stores. BOUNDED: the encoder
+ * THE BUILD IS A PURE READ: no write, no clock, no cache of its own; the
+ * answer is a function of the committed block and state stores. (The finished
+ * heights the node keeps ready - "Finished light blocks kept ready" in the
+ * header, wallet node list plan 7.3 N-a, departure D5 from decision item B4 -
+ * are made by the very same code, lbk_encode_at, by the NODE, once each, when
+ * the block above is saved; no request can cause their build.) BOUNDED: the encoder
  * sizes its buffer from cmt_pb_light_block_upper_bound (cmt_light_block.c,
  * encode) and the frame adds only the envelope; a frame above
  * NODUS_MAX_FRAME_TCP is refused INTERNAL. Every large struct is heap.
@@ -5906,40 +5910,17 @@ static int lbk_fail(int *err_code, char *err_msg, size_t err_cap,
     return -1;
 }
 
-int nodus_witness_light_block_build(nodus_cmt_store_t *store,
-                                    const uint8_t *payload, size_t len,
-                                    uint32_t txn_id,
-                                    uint8_t **out, size_t *out_len,
-                                    int *err_code, char *err_msg,
-                                    size_t err_cap)
+/* The request: "a": {"h": u64}, "h" exactly once. The refusals are the
+ * build's own (PROTOCOL_ERROR). */
+static int lbk_decode_height(const uint8_t *payload, size_t len,
+                             uint64_t *h_out, int *err_code, char *err_msg,
+                             size_t err_cap)
 {
-    cbor_decoder_t          dec;
-    size_t                  args_count = 0;
-    uint64_t                h = 0;
-    bool                    have_h = false;
-    int64_t                 bs_height, bs_base;
-    nodus_cmt_block_meta_t *meta = NULL;
-    cmt_commit_sig_t       *sigs = NULL;
-    cmt_validator_t        *vals_storage = NULL;
-    cmt_commit_t            commit;
-    cmt_validator_set_t     vals;
-    cmt_signed_header_t     sh;
-    cmt_light_block_t       lb;
-    uint8_t                *lb_bytes = NULL, *frame = NULL;
-    size_t                  lb_len = 0;
-    bool                    found = false;
-    int                     crc;
-    int                     rc = -1;
+    cbor_decoder_t dec;
+    size_t         args_count = 0;
+    uint64_t       h = 0;
+    bool           have_h = false;
 
-    if (out) *out = NULL;
-    if (out_len) *out_len = 0;
-    if (!store || !store->db || !payload || !out || !out_len ||
-        !err_code || !err_msg || err_cap == 0)
-        return -1;
-    *err_code = 0;
-    err_msg[0] = '\0';
-
-    /* the request: "a": {"h": u64}, "h" exactly once */
     if (decode_args(payload, len, &dec, &args_count) != 0)
         return lbk_fail(err_code, err_msg, err_cap, 0,
                         NODUS_ERR_PROTOCOL_ERROR, "missing args map");
@@ -5963,33 +5944,43 @@ int nodus_witness_light_block_build(nodus_cmt_store_t *store,
     if (dec.error || !have_h)
         return lbk_fail(err_code, err_msg, err_cap, 0,
                         NODUS_ERR_PROTOCOL_ERROR, "missing or invalid height");
+    *h_out = h;
+    return 0;
+}
 
-    /* Only COMMITTED state is an answer (nodus_witness_v3_block_build's
-     * rule): an open transaction on the borrowed connection would let the
-     * reads below see a block that is not committed yet. */
-    if (sqlite3_get_autocommit(store->db) == 0)
-        return lbk_fail(err_code, err_msg, err_cap, h,
-                        NODUS_ERR_INTERNAL_ERROR,
-                        "a ledger transaction is in progress");
+/* The identity of a height's header, for the continuity check of the kept
+ * blocks: its own block id hash and the hash it names as its predecessor. */
+typedef struct {
+    uint8_t id[CMT_PB_HASH_MAX];
+    size_t  id_len;
+    uint8_t last[CMT_PB_HASH_MAX];
+    size_t  last_len;
+} lbk_ids_t;
 
-    /* rpc/core/env.go:173-191 getHeight, with h = 0 as the nil pointer */
-    bs_height = nodus_cmt_bs_height(store);
-    bs_base   = nodus_cmt_bs_base(store);
-    if (h == 0) {
-        if (bs_height <= 0)
-            return lbk_fail(err_code, err_msg, err_cap, h,
-                            NODUS_ERR_NOT_FOUND, "no block stored");
-        h = (uint64_t)bs_height;                       /* env.go:190      */
-    } else {
-        if (bs_height < 0 || h > (uint64_t)bs_height)  /* env.go:179-182  */
-            return lbk_fail(err_code, err_msg, err_cap, h,
-                            NODUS_ERR_HEIGHT_TOO_HIGH,
-                            "height above the latest stored block");
-        if (h < (uint64_t)(bs_base > 0 ? bs_base : 0)) /* env.go:183-187  */
-            return lbk_fail(err_code, err_msg, err_cap, h,
-                            NODUS_ERR_NOT_FOUND,
-                            "height below the lowest stored block");
-    }
+/* The LightBlock proto bytes of the resolved height `h` (1 .. bs_height): the
+ * three loads and the encode of the build, WITHOUT the request, the frame or
+ * the transaction check. Shared by the build and by the kept blocks so that a
+ * kept answer is made by the very code the present answer is made by.
+ * `ids` may be NULL. On success `*lb_out` is malloc'd (the caller frees). */
+static int lbk_encode_at(nodus_cmt_store_t *store, uint64_t h, int64_t bs_height,
+                         uint8_t **lb_out, size_t *lb_len_out, lbk_ids_t *ids,
+                         int *err_code, char *err_msg, size_t err_cap)
+{
+    nodus_cmt_block_meta_t *meta = NULL;
+    cmt_commit_sig_t       *sigs = NULL;
+    cmt_validator_t        *vals_storage = NULL;
+    cmt_commit_t            commit;
+    cmt_validator_set_t     vals;
+    cmt_signed_header_t     sh;
+    cmt_light_block_t       lb;
+    uint8_t                *lb_bytes = NULL;
+    size_t                  lb_len = 0;
+    bool                    found = false;
+    int                     crc;
+    int                     rc = -1;
+
+    *lb_out = NULL;
+    *lb_len_out = 0;
 
     meta         = calloc(1, sizeof(*meta));
     sigs         = calloc(CMT_VALSET_MAX, sizeof(*sigs));
@@ -6077,41 +6068,351 @@ int nodus_witness_light_block_build(nodus_cmt_store_t *store,
         goto done;
     }
 
-    /* the frame: {"t","y":"r","q","r": {"h": u64, "lb": bstr}} */
-    {
-        size_t         cap = lb_len + NODUS_LIGHT_BLOCK_ENVELOPE_MAX;
-        cbor_encoder_t fe;
-        size_t         flen;
-
-        frame = malloc(cap);
-        if (!frame) {
-            lbk_fail(err_code, err_msg, err_cap, h, NODUS_ERR_INTERNAL_ERROR,
-                     "allocation failed");
-            goto done;
-        }
-        cbor_encoder_init(&fe, frame, cap);
-        enc_dnac_response(&fe, txn_id, "dnac_light_block", 2);
-        cbor_encode_cstr(&fe, "h");  cbor_encode_uint(&fe, h);
-        cbor_encode_cstr(&fe, "lb"); cbor_encode_bstr(&fe, lb_bytes, lb_len);
-        flen = cbor_encoder_len(&fe);
-        if (flen == 0) {
-            lbk_fail(err_code, err_msg, err_cap, h, NODUS_ERR_INTERNAL_ERROR,
-                     "response buffer overflow");
-            goto done;
-        }
-        *out = frame;
-        *out_len = flen;
-        frame = NULL;
+    if (ids) {
+        memcpy(ids->id, meta->block_id.hash, sizeof(ids->id));
+        ids->id_len = meta->block_id.hash_len;
+        memcpy(ids->last, meta->header.last_block_id.hash, sizeof(ids->last));
+        ids->last_len = meta->header.last_block_id.hash_len;
     }
+    *lb_out = lb_bytes;
+    *lb_len_out = lb_len;
+    lb_bytes = NULL;
     rc = 0;
 
 done:
-    free(frame);
     free(lb_bytes);
     free(vals_storage);
     free(sigs);
     free(meta);
     return rc;
+}
+
+/* The frame: {"t","y":"r","q","r": {"h": u64, "lb": bstr}}, malloc'd. The
+ * ONE encoder of this answer: the build and the kept blocks both use it. */
+static int lbk_frame(uint32_t txn_id, uint64_t h, const uint8_t *lb_bytes,
+                     size_t lb_len, uint8_t **out, size_t *out_len,
+                     int *err_code, char *err_msg, size_t err_cap)
+{
+    size_t         cap = lb_len + NODUS_LIGHT_BLOCK_ENVELOPE_MAX;
+    cbor_encoder_t fe;
+    size_t         flen;
+    uint8_t       *frame = malloc(cap);
+
+    if (!frame)
+        return lbk_fail(err_code, err_msg, err_cap, h,
+                        NODUS_ERR_INTERNAL_ERROR, "allocation failed");
+    cbor_encoder_init(&fe, frame, cap);
+    enc_dnac_response(&fe, txn_id, "dnac_light_block", 2);
+    cbor_encode_cstr(&fe, "h");  cbor_encode_uint(&fe, h);
+    cbor_encode_cstr(&fe, "lb"); cbor_encode_bstr(&fe, lb_bytes, lb_len);
+    flen = cbor_encoder_len(&fe);
+    if (flen == 0) {
+        free(frame);
+        return lbk_fail(err_code, err_msg, err_cap, h,
+                        NODUS_ERR_INTERNAL_ERROR, "response buffer overflow");
+    }
+    *out = frame;
+    *out_len = flen;
+    return 0;
+}
+
+int nodus_witness_light_block_build(nodus_cmt_store_t *store,
+                                    const uint8_t *payload, size_t len,
+                                    uint32_t txn_id,
+                                    uint8_t **out, size_t *out_len,
+                                    int *err_code, char *err_msg,
+                                    size_t err_cap)
+{
+    uint64_t h = 0;
+    int64_t  bs_height, bs_base;
+    uint8_t *lb_bytes = NULL;
+    size_t   lb_len = 0;
+
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!store || !store->db || !payload || !out || !out_len ||
+        !err_code || !err_msg || err_cap == 0)
+        return -1;
+    *err_code = 0;
+    err_msg[0] = '\0';
+
+    if (lbk_decode_height(payload, len, &h, err_code, err_msg, err_cap) != 0)
+        return -1;
+
+    /* Only COMMITTED state is an answer (nodus_witness_v3_block_build's
+     * rule): an open transaction on the borrowed connection would let the
+     * reads below see a block that is not committed yet. */
+    if (sqlite3_get_autocommit(store->db) == 0)
+        return lbk_fail(err_code, err_msg, err_cap, h,
+                        NODUS_ERR_INTERNAL_ERROR,
+                        "a ledger transaction is in progress");
+
+    /* rpc/core/env.go:173-191 getHeight, with h = 0 as the nil pointer */
+    bs_height = nodus_cmt_bs_height(store);
+    bs_base   = nodus_cmt_bs_base(store);
+    if (h == 0) {
+        if (bs_height <= 0)
+            return lbk_fail(err_code, err_msg, err_cap, h,
+                            NODUS_ERR_NOT_FOUND, "no block stored");
+        h = (uint64_t)bs_height;                       /* env.go:190      */
+    } else {
+        if (bs_height < 0 || h > (uint64_t)bs_height)  /* env.go:179-182  */
+            return lbk_fail(err_code, err_msg, err_cap, h,
+                            NODUS_ERR_HEIGHT_TOO_HIGH,
+                            "height above the latest stored block");
+        if (h < (uint64_t)(bs_base > 0 ? bs_base : 0)) /* env.go:183-187  */
+            return lbk_fail(err_code, err_msg, err_cap, h,
+                            NODUS_ERR_NOT_FOUND,
+                            "height below the lowest stored block");
+    }
+
+    if (lbk_encode_at(store, h, bs_height, &lb_bytes, &lb_len, NULL, err_code,
+                      err_msg, err_cap) != 0)
+        return -1;
+    if (lbk_frame(txn_id, h, lb_bytes, lb_len, out, out_len, err_code, err_msg,
+                  err_cap) != 0) {
+        free(lb_bytes);
+        return -1;
+    }
+    free(lb_bytes);
+    return 0;
+}
+
+/* ── the kept finished blocks (header: "Finished light blocks kept ready") ── */
+
+/* One kept answer. `frame0` is the complete frame for transaction number 0
+ * (one CBOR byte): the frame of another number differs ONLY in the encoding
+ * of that number, whose length depends on its value, so a frame is made by
+ * splicing the encoded number in (nodus_witness_lb_kept_frame). The first
+ * four bytes are checked when the entry is made: map(4), "t", the number. */
+struct nodus_lb_kept_entry {
+    int64_t   h;
+    lbk_ids_t ids;
+    uint8_t  *frame0;
+    size_t    frame0_len;
+};
+
+#define LBK_FRAME_PREFIX 3u      /* map(4), the text "t"                      */
+#define LBK_TXN0_LEN     1u      /* the number 0 as one CBOR byte             */
+
+struct nodus_lb_kept {
+    const void                *db;      /* the database handle they were built on */
+    struct nodus_lb_kept_entry e[NODUS_LB_KEPT_MAX];
+};
+
+static void lbk_entry_free(struct nodus_lb_kept_entry *e)
+{
+    free(e->frame0);
+    memset(e, 0, sizeof(*e));
+}
+
+static void lbk_clear(struct nodus_lb_kept *k)
+{
+    for (size_t i = 0; i < NODUS_LB_KEPT_MAX; i++) lbk_entry_free(&k->e[i]);
+}
+
+/* The size of the CBOR encoding of the unsigned number `v`. */
+static size_t lbk_uint_len(uint32_t v)
+{
+    return v < 24u ? 1u : v < 256u ? 2u : v < 65536u ? 3u : 5u;
+}
+
+int nodus_witness_lb_keep(nodus_witness_t *w, nodus_cmt_store_t *store,
+                          bool catching_up)
+{
+    struct nodus_lb_kept *k;
+    int64_t   bs_height, h;
+    uint8_t  *lb = NULL, *frame0 = NULL;
+    size_t    lb_len = 0, frame0_len = 0;
+    lbk_ids_t ids;
+    int       ec = 0;
+    char      em[96];
+
+    if (!w || !store || !store->db) return 0;
+    k = w->lb_kept;
+    if (catching_up) {
+        /* nothing is kept while the node catches up, and what was kept is
+         * dropped: after the catch-up the first block saved starts it anew */
+        if (k) lbk_clear(k);
+        return 0;
+    }
+    bs_height = nodus_cmt_bs_height(store);
+    if (bs_height < 2) return 0;        /* a finished height needs a block above */
+    h = bs_height - 1;
+
+    if (!k) {
+        k = calloc(1, sizeof(*k));
+        if (!k) return -1;
+        w->lb_kept = k;
+    }
+    /* a replaced database handle: the chain may be another one */
+    if (k->db != (const void *)store->db) {
+        lbk_clear(k);
+        k->db = store->db;
+    }
+    /* keep exactly the newest NODUS_LB_KEPT_MAX finished heights:
+     * bs_height - NODUS_LB_KEPT_MAX .. bs_height - 1. An entry above that
+     * (the store went back) or below it goes. */
+    for (size_t i = 0; i < NODUS_LB_KEPT_MAX; i++) {
+        struct nodus_lb_kept_entry *e = &k->e[i];
+        if (e->frame0 && (e->h >= bs_height ||
+                          e->h < bs_height - (int64_t)NODUS_LB_KEPT_MAX))
+            lbk_entry_free(e);
+    }
+    /* the slot of this height is emptied FIRST: a build that fails leaves it
+     * empty, never holding a block of an older chain */
+    lbk_entry_free(&k->e[(size_t)(h % (int64_t)NODUS_LB_KEPT_MAX)]);
+
+    if (sqlite3_get_autocommit(store->db) == 0) return -1;   /* not between blocks */
+    memset(&ids, 0, sizeof(ids));
+    if (lbk_encode_at(store, (uint64_t)h, bs_height, &lb, &lb_len, &ids, &ec, em,
+                      sizeof(em)) != 0)
+        return -1;
+    if (lbk_frame(0, (uint64_t)h, lb, lb_len, &frame0, &frame0_len, &ec, em,
+                  sizeof(em)) != 0) {
+        free(lb);
+        return -1;
+    }
+    free(lb);
+    /* the splice of the transaction number relies on the encoding of the
+     * first four bytes; if the encoder ever changes them, nothing is kept */
+    if (frame0_len < LBK_FRAME_PREFIX + LBK_TXN0_LEN || frame0[0] != 0xA4 ||
+        frame0[1] != 0x61 || frame0[2] != 't' || frame0[3] != 0x00) {
+        free(frame0);
+        QGP_LOG_WARN(LOG_TAG, "%s", "dnac_light_block: the frame does not "
+                     "begin as the kept blocks expect, nothing is kept");
+        return -1;
+    }
+    /* continuity: the block below, if it is kept, must be the one this block
+     * names as its predecessor; if it is not, the chain changed under the
+     * node and nothing of the old chain stays */
+    {
+        struct nodus_lb_kept_entry *prev =
+            &k->e[(size_t)((h - 1) % (int64_t)NODUS_LB_KEPT_MAX)];
+        if (prev->frame0 && prev->h == h - 1 &&
+            (prev->ids.id_len != ids.last_len ||
+             memcmp(prev->ids.id, ids.last, ids.last_len) != 0)) {
+            QGP_LOG_WARN(LOG_TAG, "dnac_light_block: kept block %lld is not "
+                         "the predecessor of block %lld, kept blocks dropped",
+                         (long long)(h - 1), (long long)h);
+            lbk_clear(k);
+        }
+    }
+    {
+        struct nodus_lb_kept_entry *e =
+            &k->e[(size_t)(h % (int64_t)NODUS_LB_KEPT_MAX)];
+        e->h = h;
+        e->ids = ids;
+        e->frame0 = frame0;
+        e->frame0_len = frame0_len;
+    }
+    return 0;
+}
+
+void nodus_witness_lb_keep_after_save(nodus_witness_t *w)
+{
+    nodus_cmt_node_t *n;
+    bool catching_up;
+
+    if (!w || !w->v2_successor) return;
+    n = (nodus_cmt_node_t *)w->cmt_node;
+    if (!n || !n->store_ready) return;
+    /* the check the state-sync-aware jobs use: the reactor still waits for
+     * block sync (nodus_witness_v2_shadow.c step, the storage reporter) */
+    catching_up = w->cmt_conr && cmt_conr_wait_sync((const cmt_conr_t *)w->cmt_conr);
+    if (nodus_witness_lb_keep(w, &n->store, catching_up) != 0)
+        QGP_LOG_DEBUG(LOG_TAG, "%s", "dnac_light_block: the newest finished "
+                      "height was not kept");
+}
+
+/* A request longer than this is not looked at for a kept height: the present
+ * way (admission first) answers it. A valid request is under 100 bytes. */
+#define LBK_PEEK_MAX_LEN 1024u
+
+const nodus_lb_kept_entry_t *
+nodus_witness_lb_kept_find(nodus_witness_t *w, nodus_cmt_store_t *store,
+                           const uint8_t *payload, size_t len,
+                           uint32_t txn_id, size_t *frame_len)
+{
+    struct nodus_lb_kept *k;
+    uint64_t h = 0;
+    int      ec = 0;
+    char     em[64];
+    int64_t  bs_height, bs_base;
+    const struct nodus_lb_kept_entry *e;
+
+    if (!w || !store || !store->db || !payload || len > LBK_PEEK_MAX_LEN)
+        return NULL;
+    k = w->lb_kept;
+    if (!k || k->db != (const void *)store->db) return NULL;
+    if (w->cmt_conr && cmt_conr_wait_sync((const cmt_conr_t *)w->cmt_conr))
+        return NULL;
+    /* a malformed request is not a kept request: the present way refuses it
+     * with its own message (lbk_decode_height logs at DEBUG only) */
+    if (lbk_decode_height(payload, len, &h, &ec, em, sizeof(em)) != 0 || h == 0)
+        return NULL;
+    bs_height = nodus_cmt_bs_height(store);
+    bs_base   = nodus_cmt_bs_base(store);
+    /* only a FINISHED height inside the store: the newest height (its seen
+     * commit differs) and a pruned one are answered by the present way */
+    if (bs_height < 2 || h >= (uint64_t)bs_height ||
+        h < (uint64_t)(bs_base > 0 ? bs_base : 0))
+        return NULL;
+    e = &k->e[h % NODUS_LB_KEPT_MAX];
+    if (!e->frame0 || e->h != (int64_t)h) return NULL;
+    if (frame_len)
+        *frame_len = e->frame0_len - LBK_TXN0_LEN + lbk_uint_len(txn_id);
+    return e;
+}
+
+int nodus_witness_lb_kept_frame(const nodus_lb_kept_entry_t *e,
+                                uint32_t txn_id, uint8_t **out, size_t *out_len)
+{
+    cbor_encoder_t enc;
+    uint8_t        num[8];
+    size_t         nlen, flen;
+    uint8_t       *frame;
+
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!e || !e->frame0 || !out || !out_len) return -1;
+    cbor_encoder_init(&enc, num, sizeof(num));
+    cbor_encode_uint(&enc, txn_id);
+    nlen = cbor_encoder_len(&enc);
+    if (nlen == 0 || nlen != lbk_uint_len(txn_id)) return -1;
+    flen = e->frame0_len - LBK_TXN0_LEN + nlen;
+    frame = malloc(flen);
+    if (!frame) return -1;
+    memcpy(frame, e->frame0, LBK_FRAME_PREFIX);
+    memcpy(frame + LBK_FRAME_PREFIX, num, nlen);
+    memcpy(frame + LBK_FRAME_PREFIX + nlen,
+           e->frame0 + LBK_FRAME_PREFIX + LBK_TXN0_LEN,
+           e->frame0_len - LBK_FRAME_PREFIX - LBK_TXN0_LEN);
+    *out = frame;
+    *out_len = flen;
+    return 0;
+}
+
+uint64_t nodus_witness_lb_kept_height(const nodus_lb_kept_entry_t *e)
+{
+    return e ? (uint64_t)e->h : 0;
+}
+
+size_t nodus_witness_lb_kept_count(const nodus_witness_t *w)
+{
+    size_t n = 0;
+    if (!w || !w->lb_kept) return 0;
+    for (size_t i = 0; i < NODUS_LB_KEPT_MAX; i++)
+        if (w->lb_kept->e[i].frame0) n++;
+    return n;
+}
+
+void nodus_witness_lb_kept_free(nodus_witness_t *w)
+{
+    if (!w || !w->lb_kept) return;
+    lbk_clear(w->lb_kept);
+    free(w->lb_kept);
+    w->lb_kept = NULL;
 }
 
 /* The bucket in its GCRA form (theoretical arrival time): `tat_ns` is the
@@ -6200,12 +6501,41 @@ static void handle_dnac_light_block(nodus_witness_t *w,
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
         return;
     }
+    /* A finished height that is KEPT (N-a, wallet node list plan 7.3): the
+     * answer is in memory and costs no build, so it is outside the node-wide
+     * 4 builds. A member is admitted by its own limits as for any request
+     * (3 a second, 1 for each key); a stranger only by bytes (N-b, N-e): the
+     * frame's exact size is charged before it is sent. What is not kept (the
+     * newest height, a height below the newest 32, a malformed request) takes
+     * the present way below, unchanged. */
+    {
+        size_t kept_len = 0;
+        const nodus_lb_kept_entry_t *kept =
+            nodus_witness_lb_kept_find(w, &n->store, payload, len, txn_id,
+                                       &kept_len);
+        if (kept) {
+            if (!nodus_witness_admit_kept(w, conn, txn_id, kept_len, NULL))
+                return;
+            if (nodus_witness_lb_kept_frame(kept, txn_id, &frame, &frame_len)
+                != 0) {
+                send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                           "internal error");
+                return;
+            }
+            nodus_read_reply_send(conn, frame, frame_len);
+            free(frame);
+            return;
+        }
+    }
     /* Package 3 (plan §5.11): the members' part, the strangers' part and the
-     * member's own limit, counted by its key. Inside the node-wide total
+     * member's own limit, counted by its key. For a stranger also the byte
+     * limit and the share of its address (wallet node list plan 7.3 N-b, N-e):
+     * a request they refuse starts no build. Inside the node-wide total
      * below, which is unchanged (decision B4): a refusal comes before any
      * read of the store. */
+    bool member = false;
     if (!nodus_witness_admit_request(w, conn, NODUS_ADM_LIGHT_BLOCK, txn_id,
-                                     NULL))
+                                     &member))
         return;
     if (nodus_witness_light_block_serve(&g_light_block_limiter, now_ns,
                                         &n->store, payload, len, txn_id,
@@ -6215,8 +6545,17 @@ static void handle_dnac_light_block(nodus_witness_t *w,
                    ecode ? emsg : "internal error");
         return;
     }
-    nodus_tcp_send(conn, frame, frame_len);
+    nodus_read_reply_send(conn, frame, frame_len);
     free(frame);
+    /* The answer's size is known only now: a stranger is charged after the
+     * build, with the exact size of what was sent. The admission let it in
+     * while the byte bucket held anything, so a stranger gets at most the
+     * limit plus this one answer. */
+    if (!member) {
+        nodus_adm_addr_t addr;
+        nodus_witness_adm_charge(w, nodus_witness_requester_addr(conn, &addr)
+                                        ? &addr : NULL, frame_len);
+    }
 }
 
 /* ════════════════════════════════════════════════════════════════════
@@ -6495,6 +6834,7 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
 #ifdef NODUS_EVM_ENABLED
     int64_t  now_ns = 0;
     unsigned keep_idle = 0;
+    bool     member = false;
     if (nodus_witness_state_proof_enabled(w)) {
         /* the node's MONOTONIC wait clock, for the admission only (the light
          * block's rule); a clock fault refuses without touching the limiter */
@@ -6508,17 +6848,20 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
         }
         /* Package 3 (plan §5.11): the members' part, the member's own
          * limit, and the reader a stranger may not take - before the
-         * request is even decoded. The service's own node-wide limiter
-         * below stays the total. */
-        bool member = false;
+         * request is even decoded. For a stranger also the byte limit and
+         * the share of its address (wallet node list plan 7.3 N-b, N-e). The
+         * service's own node-wide limiter below stays the total. The size of
+         * the answer is known only when a reader has built it: the service
+         * charges a stranger's answer to the byte limit when it delivers it
+         * on this loop (nodus_witness_state_proof_poll). */
         if (!nodus_witness_admit_request(w, conn, NODUS_ADM_PROOF, txn_id,
                                          &member))
             return;
         if (!member)
             keep_idle = nodus_witness_stranger_reader_reserve(w);
     }
-    nodus_witness_state_proof_handle_ex(w, conn, payload, len, txn_id, now_ns,
-                                        keep_idle);
+    nodus_witness_state_proof_handle_class(w, conn, payload, len, txn_id,
+                                           now_ns, keep_idle, !member);
 #else
     (void)w; (void)payload; (void)len;
     send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
@@ -8425,7 +8768,31 @@ _Static_assert(NODUS_STATE_PROOF_PRODUCTION_BURST >=
                NODUS_ADM_PROOF_MEMBER_BURST + NODUS_ADM_PROOF_STRANGER_BURST,
                "the proof service's bucket holds the members' and the "
                "strangers' bursts together");
+/* wallet node list plan 7.3 N-d: the members' and the strangers' rates
+ * together are the proof service's rate (5 a second: 1.5 + 3.5) */
+_Static_assert((int64_t)NODUS_STATE_PROOF_PRODUCTION_RATE * 1000 >=
+               (int64_t)NODUS_ADM_PROOF_MEMBER_MILLI +
+               (int64_t)NODUS_ADM_PROOF_STRANGER_MILLI,
+               "the proof service's rate carries the members' and the "
+               "strangers' rates together");
 #endif
+/* wallet node list plan 7.3 N-b / N-e: the burst of an address admits one
+ * block of the largest size (its light block bytes and its frame), and the
+ * strangers' burst holds the address's */
+_Static_assert((int64_t)NODUS_ADM_ADDR_BYTES_BURST >=
+               (int64_t)NODUS_ADM_LIGHT_BLOCK_LARGEST +
+               (int64_t)NODUS_LIGHT_BLOCK_ENVELOPE_MAX,
+               "an address's byte burst admits one block of the largest size");
+_Static_assert((int64_t)NODUS_ADM_STRANGER_BYTES_BURST >=
+               (int64_t)NODUS_ADM_ADDR_BYTES_BURST,
+               "the strangers' byte burst holds an address's");
+_Static_assert(NODUS_ADM_STRANGER_BYTES_PER_SEC > 0 &&
+               NODUS_ADM_ADDR_BYTES_PER_SEC > 0 &&
+               NODUS_ADM_ADDR_PROOF_MILLI > 0 && NODUS_ADM_ADDR_ROWS_MILLI > 0 &&
+               NODUS_ADM_ADDR_PROOF_BURST >= 1 && NODUS_ADM_ADDR_ROWS_BURST >= 1 &&
+               NODUS_ADM_ADDR_TABLE >= NODUS_ADM_ADDR_PROBE,
+               "the strangers' limits are positive and the address table "
+               "holds a probe");
 
 /* one member cannot take the members' bucket (header) */
 #define ADM_KEY_BELOW(KEY_MILLI, KEY_BURST, MILLI, BURST) \
@@ -8448,12 +8815,24 @@ typedef struct {
     int64_t key_tat[NODUS_ADM_KINDS];       /* this member's own limits      */
 } adm_member_t;
 
+/* One address of the share table (N-e): its three buckets in the GCRA form.
+ * A slot is FREE when it was never used or when all three buckets are full
+ * again (every tat at or before now): such an entry is the same as no entry. */
+typedef struct {
+    bool    used;
+    uint8_t family;
+    uint8_t key[8];
+    int64_t bytes_tat, proof_tat, rows_tat;
+} adm_addr_t;
+
 struct nodus_fair_adm {
     nodus_adm_limits_t        lim;
     adm_member_t             *m;            /* sorted by fp, unique          */
     size_t                    n;
     int64_t                   m_tat[NODUS_ADM_KINDS];   /* members' buckets  */
     int64_t                   s_tat[NODUS_ADM_KINDS];   /* strangers'        */
+    int64_t                   str_bytes_tat; /* N-b: the strangers' bytes    */
+    adm_addr_t               *addr;         /* N-e: lim.addr.table slots, or NULL */
     bool                      hl_busy;      /* one hash list read at a time  */
     nodus_fair_adm_counters_t c;
     /* nodus_witness_fair_adm_refresh */
@@ -8503,6 +8882,16 @@ void nodus_adm_limits_default(nodus_adm_limits_t *lim)
                  NODUS_ADM_HASHLIST_MILLI, NODUS_ADM_HASHLIST_BURST, 0, 0,
                  NODUS_ADM_KEY_HASHLIST_MILLI, NODUS_ADM_KEY_HASHLIST_BURST);
     lim->stranger_reader_reserve = NODUS_ADM_STRANGER_READER_RESERVE;
+    /* wallet node list plan 7.3: N-b and N-e */
+    lim->stranger_bytes_per_sec = NODUS_ADM_STRANGER_BYTES_PER_SEC;
+    lim->stranger_bytes_burst   = NODUS_ADM_STRANGER_BYTES_BURST;
+    lim->addr.bytes_per_sec     = NODUS_ADM_ADDR_BYTES_PER_SEC;
+    lim->addr.bytes_burst       = NODUS_ADM_ADDR_BYTES_BURST;
+    lim->addr.proof_interval_ns = adm_interval(NODUS_ADM_ADDR_PROOF_MILLI);
+    lim->addr.proof_burst       = NODUS_ADM_ADDR_PROOF_BURST;
+    lim->addr.rows_interval_ns  = adm_interval(NODUS_ADM_ADDR_ROWS_MILLI);
+    lim->addr.rows_burst        = NODUS_ADM_ADDR_ROWS_BURST;
+    lim->addr.table             = NODUS_ADM_ADDR_TABLE;
 }
 
 /* The bucket in its GCRA form (theoretical arrival time), as the light block
@@ -8521,6 +8910,8 @@ static bool adm_gcra_take(int64_t tat, int64_t interval, uint32_t burst,
     return true;
 }
 
+static int64_t adm_bytes_ns(int64_t bytes, int64_t per_sec);
+
 nodus_fair_adm_t *nodus_fair_adm_new(const nodus_adm_limits_t *lim)
 {
     nodus_adm_limits_t d;
@@ -8534,9 +8925,32 @@ nodus_fair_adm_t *nodus_fair_adm_new(const nodus_adm_limits_t *lim)
         if (lim->kind[k].member_interval_ns <= 0 ||
             lim->kind[k].member_burst < 2)
             return NULL;
+    /* the strangers' limits (wallet node list plan 7.3): a negative value or
+     * a table above 64 K slots is a setting that cannot be meant */
+    if (lim->stranger_bytes_per_sec < 0 || lim->stranger_bytes_burst < 0 ||
+        (lim->stranger_bytes_per_sec > 0 && lim->stranger_bytes_burst <= 0) ||
+        lim->addr.bytes_per_sec < 0 || lim->addr.bytes_burst < 0 ||
+        (lim->addr.bytes_per_sec > 0 && lim->addr.bytes_burst <= 0) ||
+        lim->addr.proof_interval_ns < 0 || lim->addr.rows_interval_ns < 0 ||
+        (lim->addr.proof_interval_ns > 0 && lim->addr.proof_burst == 0) ||
+        (lim->addr.rows_interval_ns > 0 && lim->addr.rows_burst == 0) ||
+        lim->addr.table > 65536u)
+        return NULL;
+    /* a charge never puts a byte bucket more than NODUS_ADM_DEBT_MAX_NS ahead
+     * (adm_bytes_take), so a burst that takes longer than that to refill could
+     * never be used up: the limit would silently not hold */
+    if (adm_bytes_ns(lim->stranger_bytes_burst, lim->stranger_bytes_per_sec) >
+            NODUS_ADM_DEBT_MAX_NS ||
+        adm_bytes_ns(lim->addr.bytes_burst, lim->addr.bytes_per_sec) >
+            NODUS_ADM_DEBT_MAX_NS)
+        return NULL;
     struct nodus_fair_adm *a = calloc(1, sizeof(*a));
     if (!a) return NULL;
     a->lim = *lim;
+    if (lim->addr.table) {
+        a->addr = calloc(lim->addr.table, sizeof(*a->addr));
+        if (!a->addr) { free(a); return NULL; }
+    }
     return a;
 }
 
@@ -8544,6 +8958,7 @@ void nodus_fair_adm_free(nodus_fair_adm_t *a)
 {
     if (!a) return;
     free(a->m);
+    free(a->addr);
     free(a);
 }
 
@@ -8663,6 +9078,263 @@ nodus_adm_result_t nodus_fair_adm_admit(nodus_fair_adm_t *a,
 void nodus_fair_adm_hashlist_done(nodus_fair_adm_t *a)
 {
     if (a) a->hl_busy = false;
+}
+
+/* ── the strangers' byte bucket (N-b) and the share of an address (N-e) ────
+ * Wallet node list plan 7.3. A byte bucket is the same GCRA as the others
+ * with the unit "the time `bytes` take at the rate": `tat` is the instant at
+ * which it is full again, a bucket holds `burst` bytes at most, and a charge
+ * moves `tat` on by the time of the bytes. Unlike a count it may go into DEBT
+ * (tat further ahead than the burst): that is how an answer whose size is
+ * known only after it was built (a built block, a proof, rows) is charged.
+ *
+ * THE CHARGING RULE (the bound the plan asks for: no sequence of requests
+ * gets more than the limit plus one answer for each request in work):
+ *   - a kept block: its exact frame size is known, so it is checked to FIT
+ *     and charged at once, before it is sent (nodus_fair_adm_admit_kept);
+ *   - a built block, a proof, rows: the request is let in while the bucket
+ *     holds ANYTHING (tokens > 0, nodus_fair_adm_admit_from) and charged with
+ *     the real size after the answer exists. The charge is made on THIS LOOP,
+ *     to the strangers' bytes and to the asker's address, for the bytes sent:
+ *     a built block right after its send (handle_dnac_light_block); a proof
+ *     and a rows answer when the service delivers it (deliver() in
+ *     nodus_witness_state_proof.c and nodus_witness_read_svc.c, the address
+ *     and the class travel in the completion tag). Nothing is charged for a
+ *     dropped job, a connection that has gone, an error answer, or a member.
+ *     Between admission and charge only requests that are in work are
+ *     uncharged: a built block runs on this loop, so one; a proof, one for
+ *     each proof reader; rows, one for each job of the read service. Each of
+ *     them can overdraw the bucket by its own answer, never more. The debt
+ *     then delays the next request by its own time, and is capped at
+ *     NODUS_ADM_DEBT_MAX_NS. */
+
+/* the time `bytes` take at `per_sec` */
+static int64_t adm_bytes_ns(int64_t bytes, int64_t per_sec)
+{
+    const int64_t cap = INT64_MAX / 1000000000LL;      /* no overflow */
+    if (bytes <= 0 || per_sec <= 0) return 0;
+    if (bytes > cap) bytes = cap;
+    return bytes * 1000000000LL / per_sec;
+}
+
+/* Does the bucket hold room for `bytes` at `now`? bytes <= 0: anything at all. */
+static bool adm_bytes_room(int64_t tat, int64_t per_sec, int64_t burst,
+                           int64_t now, int64_t bytes)
+{
+    if (now < 0 || per_sec <= 0 || burst <= 0) return false;
+    const int64_t used  = tat > now ? tat - now : 0;
+    const int64_t avail = adm_bytes_ns(burst, per_sec) - used;
+    if (avail <= 0) return false;
+    return bytes <= 0 || adm_bytes_ns(bytes, per_sec) <= avail;
+}
+
+static int64_t adm_bytes_take(int64_t tat, int64_t per_sec, int64_t now,
+                              int64_t bytes)
+{
+    int64_t t = (tat > now ? tat : now) + adm_bytes_ns(bytes, per_sec);
+    if (t > now + NODUS_ADM_DEBT_MAX_NS) t = now + NODUS_ADM_DEBT_MAX_NS;
+    return t;
+}
+
+static bool adm_addr_idle(const adm_addr_t *e, int64_t now)
+{
+    return e->bytes_tat <= now && e->proof_tat <= now && e->rows_tat <= now;
+}
+
+/* The slot of `k`, or a free one claimed for it, or NULL when the table is
+ * full of addresses that are active. The table is a fixed array searched over
+ * NODUS_ADM_ADDR_PROBE slots from the address's hash: bounded memory (the
+ * constant NODUS_ADM_ADDR_TABLE), bounded work. An address that gets no slot
+ * is treated as one that is not known (it has no share of its own). */
+static adm_addr_t *adm_addr_get(struct nodus_fair_adm *a,
+                                const nodus_adm_addr_t *k, int64_t now)
+{
+    if (!a->addr || !k || now < 0) return NULL;
+    const uint32_t n = a->lim.addr.table;
+    uint32_t h = 2166136261u;                          /* FNV-1a, node-local */
+    h = (h ^ k->family) * 16777619u;
+    for (size_t i = 0; i < sizeof(k->key); i++) h = (h ^ k->key[i]) * 16777619u;
+    adm_addr_t *spare = NULL;
+    for (uint32_t p = 0; p < NODUS_ADM_ADDR_PROBE && p < n; p++) {
+        adm_addr_t *e = &a->addr[(h + p) % n];
+        if (e->used && e->family == k->family &&
+            memcmp(e->key, k->key, sizeof(e->key)) == 0)
+            return e;
+        if (!spare && (!e->used || adm_addr_idle(e, now))) spare = e;
+    }
+    if (!spare) {
+        a->c.addr_no_slot++;
+        return NULL;
+    }
+    memset(spare, 0, sizeof(*spare));
+    spare->used = true;
+    spare->family = k->family;
+    memcpy(spare->key, k->key, sizeof(spare->key));
+    return spare;
+}
+
+/* Has the address a share left for a request of `kind`: a token of its own in
+ * the bucket of the kind (proofs, rows) and something in its byte bucket? */
+static bool adm_addr_within(const struct nodus_fair_adm *a, const adm_addr_t *e,
+                            nodus_adm_kind_t kind, int64_t now)
+{
+    const nodus_adm_share_t *s = &a->lim.addr;
+    int64_t nt;
+    if (s->bytes_per_sec > 0 &&
+        !adm_bytes_room(e->bytes_tat, s->bytes_per_sec, s->bytes_burst, now, 0))
+        return false;
+    if (kind == NODUS_ADM_PROOF && s->proof_interval_ns > 0 &&
+        !adm_gcra_take(e->proof_tat, s->proof_interval_ns, s->proof_burst, now, &nt))
+        return false;
+    if (kind == NODUS_ADM_ROWS && s->rows_interval_ns > 0 &&
+        !adm_gcra_take(e->rows_tat, s->rows_interval_ns, s->rows_burst, now, &nt))
+        return false;
+    return true;
+}
+
+static void adm_addr_take(const struct nodus_fair_adm *a, adm_addr_t *e,
+                          nodus_adm_kind_t kind, int64_t now)
+{
+    const nodus_adm_share_t *s = &a->lim.addr;
+    int64_t nt;
+    if (kind == NODUS_ADM_PROOF && s->proof_interval_ns > 0 &&
+        adm_gcra_take(e->proof_tat, s->proof_interval_ns, s->proof_burst, now, &nt))
+        e->proof_tat = nt;
+    if (kind == NODUS_ADM_ROWS && s->rows_interval_ns > 0 &&
+        adm_gcra_take(e->rows_tat, s->rows_interval_ns, s->rows_burst, now, &nt))
+        e->rows_tat = nt;
+}
+
+/* "The strangers' bucket is full": nobody of the strangers has used this kind
+ * or the bytes lately, i.e. the node has capacity to spare for them. */
+static bool adm_strangers_full(const struct nodus_fair_adm *a,
+                               nodus_adm_kind_t kind, int64_t now)
+{
+    if (a->s_tat[kind] > now) return false;
+    return a->lim.stranger_bytes_per_sec <= 0 || a->str_bytes_tat <= now;
+}
+
+nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
+                                             nodus_adm_kind_t kind,
+                                             const uint8_t *fp,
+                                             const nodus_adm_addr_t *addr,
+                                             int64_t now_ns)
+{
+    if (!a || (int)kind < 0 || kind >= NODUS_ADM_KINDS) return NODUS_ADM_REFUSED_RATE;
+    /* members, and the hash list (members only), as before */
+    if ((fp && adm_find(a, fp)) || kind == NODUS_ADM_HASHLIST)
+        return nodus_fair_adm_admit(a, kind, fp, now_ns);
+
+    const bool bytes_on = a->lim.stranger_bytes_per_sec > 0;
+    /* N-b: the size is not known yet; the bucket must hold anything */
+    if (bytes_on &&
+        !adm_bytes_room(a->str_bytes_tat, a->lim.stranger_bytes_per_sec,
+                        a->lim.stranger_bytes_burst, now_ns, 0)) {
+        a->c.refused_bytes[kind]++;
+        return NODUS_ADM_REFUSED_BYTES;
+    }
+    /* N-e: the address's own share, else only while the node is idle for
+     * strangers (their bucket of this kind and their bytes are full) */
+    adm_addr_t *e = NULL;
+    bool within = false;
+    if (a->addr) {
+        e = addr ? adm_addr_get(a, addr, now_ns) : NULL;
+        within = e && adm_addr_within(a, e, kind, now_ns);
+        if (!within && !adm_strangers_full(a, kind, now_ns)) {
+            a->c.refused_share[kind]++;
+            return NODUS_ADM_REFUSED_SHARE;
+        }
+    }
+    const nodus_adm_result_t r = nodus_fair_adm_admit(a, kind, NULL, now_ns);
+    if (r != NODUS_ADM_OK) return r;
+    if (a->addr) {
+        if (within) adm_addr_take(a, e, kind, now_ns);
+        else a->c.over_share_served[kind]++;
+    }
+    return r;
+}
+
+nodus_adm_result_t nodus_fair_adm_admit_kept(nodus_fair_adm_t *a,
+                                             const uint8_t *fp,
+                                             const nodus_adm_addr_t *addr,
+                                             uint64_t bytes, int64_t now_ns)
+{
+    if (!a) return NODUS_ADM_REFUSED_RATE;
+    if (fp && adm_find(a, fp)) {
+        /* a member: its own limits, exactly as for a block that is built; no
+         * build is taken (the caller does not reach the 4-builds limiter) */
+        const nodus_adm_result_t r =
+            nodus_fair_adm_admit(a, NODUS_ADM_LIGHT_BLOCK, fp, now_ns);
+        if (r == NODUS_ADM_OK) a->c.kept_admitted[NODUS_ADM_MEMBER]++;
+        return r;
+    }
+    const bool bytes_on = a->lim.stranger_bytes_per_sec > 0;
+    const int64_t cost = bytes > (uint64_t)INT32_MAX ? INT32_MAX : (int64_t)bytes;
+    /* N-b: the whole frame must fit the strangers' bucket */
+    if (bytes_on &&
+        !adm_bytes_room(a->str_bytes_tat, a->lim.stranger_bytes_per_sec,
+                        a->lim.stranger_bytes_burst, now_ns, cost)) {
+        a->c.refused_bytes[NODUS_ADM_LIGHT_BLOCK]++;
+        return NODUS_ADM_REFUSED_BYTES;
+    }
+    /* N-e: it must fit the address's byte bucket, else the strangers' bytes
+     * must be full (idle) */
+    adm_addr_t *e = NULL;
+    bool within = false;
+    const bool share_bytes = a->addr && a->lim.addr.bytes_per_sec > 0;
+    if (a->addr) {
+        e = addr ? adm_addr_get(a, addr, now_ns) : NULL;
+        within = e && (!share_bytes ||
+                       adm_bytes_room(e->bytes_tat, a->lim.addr.bytes_per_sec,
+                                      a->lim.addr.bytes_burst, now_ns, cost));
+        if (!within && bytes_on && a->str_bytes_tat > now_ns) {
+            a->c.refused_share[NODUS_ADM_LIGHT_BLOCK]++;
+            return NODUS_ADM_REFUSED_SHARE;
+        }
+    }
+    if (bytes_on)
+        a->str_bytes_tat = adm_bytes_take(a->str_bytes_tat,
+                                          a->lim.stranger_bytes_per_sec,
+                                          now_ns, cost);
+    if (a->addr) {
+        if (within && share_bytes)
+            e->bytes_tat = adm_bytes_take(e->bytes_tat, a->lim.addr.bytes_per_sec,
+                                          now_ns, cost);
+        else if (!within)
+            a->c.over_share_served[NODUS_ADM_LIGHT_BLOCK]++;
+    }
+    a->c.admitted[NODUS_ADM_STRANGER][NODUS_ADM_LIGHT_BLOCK]++;
+    a->c.kept_admitted[NODUS_ADM_STRANGER]++;
+    a->c.bytes_charged += (uint64_t)cost;
+    return NODUS_ADM_OK;
+}
+
+void nodus_fair_adm_charge_bytes(nodus_fair_adm_t *a,
+                                 const nodus_adm_addr_t *addr,
+                                 uint64_t bytes, int64_t now_ns)
+{
+    if (!a || bytes == 0 || now_ns < 0) return;
+    const int64_t cost = bytes > (uint64_t)INT32_MAX ? INT32_MAX : (int64_t)bytes;
+    if (a->lim.stranger_bytes_per_sec > 0)
+        a->str_bytes_tat = adm_bytes_take(a->str_bytes_tat,
+                                          a->lim.stranger_bytes_per_sec,
+                                          now_ns, cost);
+    if (a->addr && addr && a->lim.addr.bytes_per_sec > 0) {
+        adm_addr_t *e = adm_addr_get(a, addr, now_ns);
+        if (e)
+            e->bytes_tat = adm_bytes_take(e->bytes_tat, a->lim.addr.bytes_per_sec,
+                                          now_ns, cost);
+    }
+    a->c.bytes_charged += (uint64_t)cost;
+}
+
+size_t nodus_fair_adm_addr_active(const nodus_fair_adm_t *a, int64_t now_ns)
+{
+    size_t n = 0;
+    if (!a || !a->addr) return 0;
+    for (uint32_t i = 0; i < a->lim.addr.table; i++)
+        if (a->addr[i].used && !adm_addr_idle(&a->addr[i], now_ns)) n++;
+    return n;
 }
 
 nodus_fair_adm_counters_t nodus_fair_adm_counters(const nodus_fair_adm_t *a)
@@ -8815,29 +9487,41 @@ void nodus_witness_fair_adm_hashlist_done(nodus_witness_t *w)
     if (w) nodus_fair_adm_hashlist_done(w->fair_adm);
 }
 
-bool nodus_witness_admit_request(nodus_witness_t *w,
-                                 struct nodus_tcp_conn *conn,
-                                 nodus_adm_kind_t kind, uint32_t txn_id,
-                                 bool *member_out)
+bool nodus_witness_requester_addr(const struct nodus_tcp_conn *conn,
+                                  nodus_adm_addr_t *out)
+{
+    nodus_ws_ip_bucket_t b;
+    if (!conn || !out) return false;
+    if (conn->client_bucket_set) {
+        /* the split node: the address the core's transport saw, sent in the
+         * witness IPC preface (nodus_witness_ipc.c) */
+        b = conn->client_bucket;
+    } else if (conn->ip[0] && nodus_ws_ip_bucket(conn->ip, &b) == 0) {
+        /* the one-program node: the connection's own address text (the socket
+         * peer, or the real client of a WebSocket Upgrade, nodus_tcp.c) */
+    } else {
+        return false;                    /* "unix", empty, or not an address */
+    }
+    memset(out, 0, sizeof(*out));
+    out->family = b.family;
+    if (b.family == 6)
+        return true;                     /* every IPv6 client is ONE address */
+    memcpy(out->key, b.key, sizeof(out->key));
+    return b.family == 4;
+}
+
+void nodus_witness_adm_charge(nodus_witness_t *w, const nodus_adm_addr_t *addr,
+                              uint64_t bytes)
 {
     int64_t now_ns = 0;
-    uint8_t fp[64];
-    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
-    if (member_out) *member_out = false;
-    if (!a || !adm_now(w, &now_ns)) {
-        QGP_LOG_WARN(LOG_TAG, "%s", "fair admission: no state or the "
-                     "monotonic clock is unreadable, request refused");
-        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
-        return false;
-    }
-    const bool have = nodus_witness_requester_fp(w, conn, fp);
-    (void)nodus_witness_fair_adm_refresh(w, now_ns);
-    const nodus_adm_result_t r = nodus_fair_adm_admit(a, kind, have ? fp : NULL,
-                                                      now_ns);
-    if (member_out) *member_out = have && nodus_fair_adm_is_member(a, fp);
+    if (!w || !w->fair_adm || bytes == 0 || !adm_now(w, &now_ns)) return;
+    nodus_fair_adm_charge_bytes(w->fair_adm, addr, bytes, now_ns);
+}
+
+static void adm_refuse(struct nodus_tcp_conn *conn, uint32_t txn_id,
+                       nodus_adm_result_t r)
+{
     switch (r) {
-    case NODUS_ADM_OK:
-        return true;
     case NODUS_ADM_REFUSED_KEY:
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
                    "per-key rate limit reached, retry later");
@@ -8850,11 +9534,71 @@ bool nodus_witness_admit_request(nodus_witness_t *w,
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
                    "a hash list is being read, retry later");
         break;
+    case NODUS_ADM_REFUSED_BYTES:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "byte limit for strangers reached, ask another node");
+        break;
+    case NODUS_ADM_REFUSED_SHARE:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "the share of this address is used, ask another node");
+        break;
     default:
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
                    "rate limit reached, ask another node");
         break;
     }
+}
+
+bool nodus_witness_admit_request(nodus_witness_t *w,
+                                 struct nodus_tcp_conn *conn,
+                                 nodus_adm_kind_t kind, uint32_t txn_id,
+                                 bool *member_out)
+{
+    int64_t now_ns = 0;
+    uint8_t fp[64];
+    nodus_adm_addr_t addr;
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (member_out) *member_out = false;
+    if (!a || !adm_now(w, &now_ns)) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "fair admission: no state or the "
+                     "monotonic clock is unreadable, request refused");
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
+        return false;
+    }
+    const bool have = nodus_witness_requester_fp(w, conn, fp);
+    const bool known = nodus_witness_requester_addr(conn, &addr);
+    (void)nodus_witness_fair_adm_refresh(w, now_ns);
+    const nodus_adm_result_t r = nodus_fair_adm_admit_from(
+        a, kind, have ? fp : NULL, known ? &addr : NULL, now_ns);
+    if (member_out) *member_out = have && nodus_fair_adm_is_member(a, fp);
+    if (r == NODUS_ADM_OK) return true;
+    adm_refuse(conn, txn_id, r);
+    return false;
+}
+
+bool nodus_witness_admit_kept(nodus_witness_t *w, struct nodus_tcp_conn *conn,
+                              uint32_t txn_id, uint64_t bytes,
+                              bool *member_out)
+{
+    int64_t now_ns = 0;
+    uint8_t fp[64];
+    nodus_adm_addr_t addr;
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (member_out) *member_out = false;
+    if (!a || !adm_now(w, &now_ns)) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "fair admission: no state or the "
+                     "monotonic clock is unreadable, request refused");
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
+        return false;
+    }
+    const bool have = nodus_witness_requester_fp(w, conn, fp);
+    const bool known = nodus_witness_requester_addr(conn, &addr);
+    (void)nodus_witness_fair_adm_refresh(w, now_ns);
+    const nodus_adm_result_t r = nodus_fair_adm_admit_kept(
+        a, have ? fp : NULL, known ? &addr : NULL, bytes, now_ns);
+    if (member_out) *member_out = have && nodus_fair_adm_is_member(a, fp);
+    if (r == NODUS_ADM_OK) return true;
+    adm_refuse(conn, txn_id, r);
     return false;
 }
 
@@ -9370,6 +10114,11 @@ static void handle_dnac_storage_rows(nodus_witness_t *w,
                    ec ? em : "internal error");
         return;
     }
+    /* The byte charge of a stranger's rows is made by the read service when
+     * it delivers this answer on the loop (deliver() in
+     * nodus_witness_read_svc.c), to the strangers' bytes and to the asker's
+     * address: the size is known only after this build and the reader's
+     * context has no admission state. Nothing is charged here. */
     nodus_read_reply_send(conn, frame, flen);
     free(frame);
 }

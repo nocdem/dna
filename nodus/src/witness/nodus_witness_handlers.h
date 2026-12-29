@@ -199,6 +199,80 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
                                     int *err_code, char *err_msg,
                                     size_t err_cap);
 
+/* ── Finished light blocks kept ready (plan docs/plans/approved/2026-12-29-
+ * wallet-node-list.md 7.3 N-a and D5) ────────────────────────────────────
+ *
+ * The NODUS_LB_KEPT_MAX newest FINISHED heights are built once each, when
+ * the block above them is saved, and held in memory as the light block's
+ * bytes. A height is finished when the block above it is stored: its commit
+ * is then the canonical one, the very bytes the build answers for it today
+ * (blocks.go:166-174: the seen commit only at the newest height). So the tip
+ * is never kept, and nothing is kept while the node is catching up.
+ *
+ * Decision 2026-10-16-dnac-light-block-rpc.md B4 rejected a cache because
+ * "the attacker picks a new height each time". Here no request can cause a
+ * build of a kept height: the node builds it itself, one height per saved
+ * block, and a height that is not kept is answered by the present way with
+ * the present limits (departure D5 of the plan, named with its approval).
+ *
+ * NODE-LOCAL: no kept block reaches a block, a vote, a root or replication;
+ * the store is only READ; the only clock is none. Memory is bounded by
+ * NODUS_LB_KEPT_MAX answers of at most NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES
+ * (949 929 bytes at 128 validators, about 7.4 KB per validator): 1.7 MB at 7
+ * validators, 7.6 MB at 32, 30 MB at 128. Loop thread only. */
+#ifndef NODUS_LB_KEPT_MAX
+#define NODUS_LB_KEPT_MAX 32
+#endif
+
+/** One kept answer (opaque; owned by the witness). */
+typedef struct nodus_lb_kept_entry nodus_lb_kept_entry_t;
+
+/** The job the block-saved hook runs (nodus_witness_cmt_node.c): keep height
+ *  tip - 1. Returns nothing and never reaches the block: a failure is logged
+ *  and that height is simply not kept. Without a version-3 chain, a consensus
+ *  node with its store, or while the node waits for block sync, nothing is
+ *  kept (and what was kept is dropped). */
+void nodus_witness_lb_keep_after_save(nodus_witness_t *w);
+
+/** The same job with the store and the catching-up state given (the hook's
+ *  body; tests call it). Keeps height `bs_height - 1` of `store` when it is
+ *  at least 1: builds it ONCE with the build's own code, drops the entries
+ *  outside the newest NODUS_LB_KEPT_MAX finished heights, and drops ALL of
+ *  them when the store's database handle changed, when the entry below the
+ *  new one is not the block this one names as its predecessor (the chain
+ *  changed under the node), or when `catching_up`. @return 0 kept or nothing
+ *  to keep, -1 the height could not be built (the slot is left empty). */
+int nodus_witness_lb_keep(nodus_witness_t *w, nodus_cmt_store_t *store,
+                          bool catching_up);
+
+/** The kept answer for the request `payload`, or NULL when the request is
+ *  not for a kept height (malformed, h = 0, the newest height, a height below
+ *  the store's base, or one that is not kept): the caller then takes the
+ *  present way, which answers every one of those exactly as before. Reads
+ *  nothing from the store but its in-memory height and base. `*frame_len` is
+ *  the exact size of the frame nodus_witness_lb_kept_frame makes for
+ *  `txn_id`. */
+const nodus_lb_kept_entry_t *
+nodus_witness_lb_kept_find(nodus_witness_t *w, nodus_cmt_store_t *store,
+                           const uint8_t *payload, size_t len,
+                           uint32_t txn_id, size_t *frame_len);
+
+/** The complete T2 response frame of a kept entry for `txn_id` (malloc'd):
+ *  the bytes nodus_witness_light_block_build answers for the same height,
+ *  made by the same encoder. @return 0 / -1. */
+int nodus_witness_lb_kept_frame(const nodus_lb_kept_entry_t *e,
+                                uint32_t txn_id, uint8_t **out,
+                                size_t *out_len);
+
+/** The height of a kept entry (tests). */
+uint64_t nodus_witness_lb_kept_height(const nodus_lb_kept_entry_t *e);
+
+/** How many entries are kept right now (tests, the measurement). */
+size_t nodus_witness_lb_kept_count(const nodus_witness_t *w);
+
+/** Free every kept answer (nodus_witness_close). NULL-safe. */
+void nodus_witness_lb_kept_free(nodus_witness_t *w);
+
 /* ── dnac_light_evidence — the evidence submission method (HF-10 WP2) ───
  *
  * Plan docs/plans/approved/2026-12-04-hf10.md §5.4, P-17. A light client
@@ -371,8 +445,18 @@ typedef enum {
     NODUS_ADM_REFUSED_RATE        = 1,   /* the class's bucket is empty     */
     NODUS_ADM_REFUSED_KEY         = 2,   /* the member's own limit          */
     NODUS_ADM_REFUSED_NOT_MEMBER  = 3,   /* hash list, a stranger           */
-    NODUS_ADM_REFUSED_BUSY        = 4    /* a hash list is already read     */
+    NODUS_ADM_REFUSED_BUSY        = 4,   /* a hash list is already read     */
+    NODUS_ADM_REFUSED_BYTES       = 5,   /* the strangers' byte limit (N-b) */
+    NODUS_ADM_REFUSED_SHARE       = 6    /* above the address's share and the
+                                          * strangers' bucket is not full (N-e) */
 } nodus_adm_result_t;
+
+/* The internet address a stranger is counted by (N-e): IPv4 whole, IPv6 as
+ * ONE address (family 6, key zero). */
+typedef struct {
+    uint8_t family;      /* 4 or 6 */
+    uint8_t key[8];      /* IPv4: 4 bytes + 4 zero; IPv6: zero */
+} nodus_adm_addr_t;
 
 /* A bucket: one answer per `interval_ns`, `burst` answers at most; interval
  * 0 = the bucket gives nothing. */
@@ -385,10 +469,30 @@ typedef struct {
     uint32_t key_burst;
 } nodus_adm_kind_limits_t;
 
+/* The share of ONE internet address inside the strangers' part (plan 7.3
+ * N-e): bytes, proofs and row requests, each a bucket of its own. `table` 0 =
+ * the share is off. */
+typedef struct {
+    int64_t  bytes_per_sec;       /* 0 = no byte share                       */
+    int64_t  bytes_burst;         /* bytes                                    */
+    int64_t  proof_interval_ns;   /* 0 = no proof share                       */
+    uint32_t proof_burst;
+    int64_t  rows_interval_ns;    /* 0 = no row-request share                 */
+    uint32_t rows_burst;
+    uint32_t table;               /* addresses held at once, 0 = share off    */
+} nodus_adm_share_t;
+
 typedef struct {
     nodus_adm_kind_limits_t kind[NODUS_ADM_KINDS];
     /** Idle reader threads a stranger's request must leave free. */
     unsigned stranger_reader_reserve;
+    /** N-b: bytes a second to ALL strangers together, whatever the kind
+     *  (kept blocks, built blocks, proofs, rows); 0 = off. A stranger's
+     *  answer is charged to it; a member's is not. */
+    int64_t  stranger_bytes_per_sec;
+    int64_t  stranger_bytes_burst;
+    /** N-e: what one address may use of the strangers' part. */
+    nodus_adm_share_t addr;
 } nodus_adm_limits_t;
 
 /* answers per 1000 seconds, so that 1.5 a second is a whole number */
@@ -402,12 +506,17 @@ typedef struct {
 #ifndef NODUS_ADM_LB_STRANGER_MILLI
 #define NODUS_ADM_LB_STRANGER_MILLI   1000       /* 4 - 3 */
 #endif
-/* Plan §5.11: proofs 2 a second, 1.5 of them for members. */
+/* Plan §5.11: proofs 2 a second, 1.5 of them for members. Wallet node list
+ * plan 7.3 N-d: 5 a second in all (NODUS_STATE_PROOF_PRODUCTION_RATE), 1.5
+ * for members as before and 3.5 for strangers. 3.5 is a STARTING value for
+ * low load: with 100 000 recent transactions one proof takes 330 ms and the
+ * strangers get about 3 a second at most (plan 7.3, measurement M7a); the
+ * rate the sharing still works at is decided by M7b and built in here. */
 #ifndef NODUS_ADM_PROOF_MEMBER_MILLI
 #define NODUS_ADM_PROOF_MEMBER_MILLI  1500
 #endif
 #ifndef NODUS_ADM_PROOF_STRANGER_MILLI
-#define NODUS_ADM_PROOF_STRANGER_MILLI 500       /* 2 - 1.5 */
+#define NODUS_ADM_PROOF_STRANGER_MILLI 3500      /* 5 - 1.5 */
 #endif
 /* Plan §5.11: hash lists 1 a second, members only. */
 #ifndef NODUS_ADM_HASHLIST_MILLI
@@ -445,16 +554,36 @@ typedef struct {
  * members' bucket still holds an answer, and a member would be refused there
  * although plan §5.11 promises it one. nodus_witness_handlers.c asserts the
  * sums at compile time: light blocks 3 + 1 = 4 = the B4 bucket (decision
- * 2026-10-16-dnac-light-block-rpc.md, unchanged), proofs 2 + 1 = 3 =
- * NODUS_STATE_PROOF_PRODUCTION_BURST. Strangers' own bursts are therefore 1 for
- * these two kinds. */
+ * 2026-10-16-dnac-light-block-rpc.md, unchanged), proofs 2 + 4 = 6 =
+ * NODUS_STATE_PROOF_PRODUCTION_BURST (wallet node list plan 7.3 N-d). The
+ * strangers' own burst of light blocks is therefore 1; it limits only the
+ * answers that are BUILT (a kept height is limited by bytes, N-b). */
+#ifndef NODUS_ADM_LB_MEMBER_BURST
 #define NODUS_ADM_LB_MEMBER_BURST      3
+#endif
+#ifndef NODUS_ADM_LB_STRANGER_BURST
 #define NODUS_ADM_LB_STRANGER_BURST    1
+#endif
+#ifndef NODUS_ADM_PROOF_MEMBER_BURST
 #define NODUS_ADM_PROOF_MEMBER_BURST   2
-#define NODUS_ADM_PROOF_STRANGER_BURST 1
+#endif
+/* Wallet node list plan 7.3 N-d: the strangers' burst of proofs is 4 (was 1),
+ * so the proof service's common bucket holds 2 + 4 = 6
+ * (NODUS_STATE_PROOF_PRODUCTION_BURST, nodus_witness_state_proof.h). */
+#ifndef NODUS_ADM_PROOF_STRANGER_BURST
+#define NODUS_ADM_PROOF_STRANGER_BURST 4
+#endif
+#ifndef NODUS_ADM_ROWS_MEMBER_BURST
 #define NODUS_ADM_ROWS_MEMBER_BURST    8
-#define NODUS_ADM_ROWS_STRANGER_BURST  2
+#endif
+/* N-e: one list refresh asks four tables at once, so the strangers' burst for
+ * rows goes from 2 to 4. */
+#ifndef NODUS_ADM_ROWS_STRANGER_BURST
+#define NODUS_ADM_ROWS_STRANGER_BURST  4
+#endif
+#ifndef NODUS_ADM_HASHLIST_BURST
 #define NODUS_ADM_HASHLIST_BURST       2
+#endif
 /* One member's own bursts and rates (NODUS_ADM_KEY_*) are below the members'
  * bucket of their kind, so one member can neither take it all at one instant
  * nor hold it empty (plan §5.11: "one member cannot take it all");
@@ -463,6 +592,74 @@ typedef struct {
 #define NODUS_ADM_KEY_PROOF_BURST      1
 #define NODUS_ADM_KEY_ROWS_BURST       4
 #define NODUS_ADM_KEY_HASHLIST_BURST   1
+
+/* ── Wallet node list plan 7.3: what strangers (wallets) may use ──────────
+ * Every number below is a STARTING value of the plan (N-b, N-e) that the
+ * measurements M6, M7a and M7b may change, so each can be replaced with -D at
+ * build time and, in a test or the measuring program, through
+ * nodus_witness_fair_adm_configure. N-a is NODUS_LB_KEPT_MAX above, N-c is
+ * NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS (nodus_server.h), N-d is the two proof
+ * rates and the two proof bursts above together with
+ * NODUS_STATE_PROOF_PRODUCTION_RATE / _BURST (nodus_witness_state_proof.h:
+ * the proof service's own total, which handlers.c asserts against them).
+ *
+ * N-b. Bytes a second for ALL answers of the four kinds to strangers
+ * together: kept blocks, built blocks, proofs and rows. The operator was told
+ * "her node saniyede en çok 2 MB hat harcar" (plan 7.3). Burst = one second. */
+#ifndef NODUS_ADM_STRANGER_BYTES_PER_SEC
+#define NODUS_ADM_STRANGER_BYTES_PER_SEC  2000000
+#endif
+#ifndef NODUS_ADM_STRANGER_BYTES_BURST
+#define NODUS_ADM_STRANGER_BYTES_BURST    2000000
+#endif
+/* The light block of a full validator set (CMT_VALSET_MAX = 128) is at most
+ * cmt_pb_light_block_upper_bound(128, 128) = 949 929 bytes (shared/dnac/
+ * cmt_light_block.c); test_light_block_rpc.c pins that this equals the codec's
+ * bound. The wire ceiling NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES (1 MiB) is above it. */
+#define NODUS_ADM_LIGHT_BLOCK_LARGEST  949929u
+/* N-e. One internet address gets one tenth of the strangers' part: bytes,
+ * proofs and row requests. The divisor is a setting of its own so that the
+ * measuring program can try others (plan 6.6 M7b). The bursts are the plan's:
+ * 1 000 000 bytes admit one block of the largest size (949 929 bytes plus its
+ * frame), 4 proofs, 4 row requests (one list refresh asks four tables). */
+#ifndef NODUS_ADM_ADDR_SHARE_DIV
+#define NODUS_ADM_ADDR_SHARE_DIV          10
+#endif
+#ifndef NODUS_ADM_ADDR_BYTES_PER_SEC
+#define NODUS_ADM_ADDR_BYTES_PER_SEC \
+    (NODUS_ADM_STRANGER_BYTES_PER_SEC / NODUS_ADM_ADDR_SHARE_DIV)
+#endif
+#ifndef NODUS_ADM_ADDR_BYTES_BURST
+#define NODUS_ADM_ADDR_BYTES_BURST        1000000
+#endif
+#ifndef NODUS_ADM_ADDR_PROOF_MILLI
+#define NODUS_ADM_ADDR_PROOF_MILLI \
+    (NODUS_ADM_PROOF_STRANGER_MILLI / NODUS_ADM_ADDR_SHARE_DIV)   /* 350 */
+#endif
+#ifndef NODUS_ADM_ADDR_PROOF_BURST
+#define NODUS_ADM_ADDR_PROOF_BURST        4
+#endif
+#ifndef NODUS_ADM_ADDR_ROWS_MILLI
+#define NODUS_ADM_ADDR_ROWS_MILLI \
+    (NODUS_ADM_ROWS_STRANGER_MILLI / NODUS_ADM_ADDR_SHARE_DIV)    /* 800 */
+#endif
+#ifndef NODUS_ADM_ADDR_ROWS_BURST
+#define NODUS_ADM_ADDR_ROWS_BURST         4
+#endif
+/* The table of addresses is a fixed array: memory is bounded by this
+ * constant (4096 slots of 40 bytes = 160 KB), never by what clients send.
+ * A slot whose three buckets are full again is free to reuse, so only an
+ * address that was active in the last seconds holds one (a full byte bucket
+ * takes burst / rate = 5 s, a proof bucket 4 / 0.35 = 11.4 s). When more
+ * addresses than that are active at once, the newcomer finds no slot and is
+ * handled as an address that is not known: it gets no share of its own and is
+ * served only while the strangers' bucket is full. */
+#ifndef NODUS_ADM_ADDR_TABLE
+#define NODUS_ADM_ADDR_TABLE              4096u
+#endif
+/* How many slots a lookup looks at (the table is a hash of the address with
+ * linear probing over this many slots): the work of one admission is bounded. */
+#define NODUS_ADM_ADDR_PROBE              8u
 
 /** The members' capacity: set(H) and set(H-E), 1024 each (DNA_V2_STORAGE_SET_CAP). */
 #define NODUS_ADM_MEMBERS_MAX  2048u
@@ -503,8 +700,77 @@ typedef struct {
     uint64_t refused_busy;
     uint64_t borrowed[NODUS_ADM_KINDS];        /* strangers served from the
                                                 * members' full bucket       */
+    /* wallet node list plan 7.3 */
+    uint64_t refused_bytes[NODUS_ADM_KINDS];   /* strangers: N-b, by kind     */
+    uint64_t refused_share[NODUS_ADM_KINDS];   /* strangers: N-e, by kind     */
+    uint64_t kept_admitted[2];                 /* [class] kept light blocks   */
+    uint64_t over_share_served[NODUS_ADM_KINDS]; /* above the share, served
+                                                  * because the bucket was full */
+    uint64_t bytes_charged;                    /* N-b: bytes charged in all   */
+    uint64_t addr_no_slot;                     /* an address that found no
+                                                * slot (table full of active
+                                                * addresses)                  */
 } nodus_fair_adm_counters_t;
 nodus_fair_adm_counters_t nodus_fair_adm_counters(const nodus_fair_adm_t *a);
+
+/** Addresses the table holds right now (not idle), for the measurement. */
+size_t nodus_fair_adm_addr_active(const nodus_fair_adm_t *a, int64_t now_ns);
+
+/** Admission with the strangers' limits of wallet node list plan 7.3. A
+ *  member (`fp` in the members) is admitted exactly as by
+ *  nodus_fair_adm_admit. A stranger, in this order, changes nothing on a
+ *  refusal:
+ *   1. N-b: the strangers' byte bucket must hold something (the size of the
+ *      answer is not known yet: it is charged afterwards, see
+ *      nodus_fair_adm_charge_bytes) - else REFUSED_BYTES;
+ *   2. N-e: its address (NULL = not known) must have a token of its own in
+ *      the bucket of this kind (proofs, rows) and something in its byte
+ *      bucket; if not, or if the address is not known or found no slot, the
+ *      request is served ONLY while the strangers' bucket of this kind and
+ *      the strangers' byte bucket are both full (the node is idle for them) -
+ *      else REFUSED_SHARE;
+ *   3. the strangers' own bucket of the kind, then the one token they may
+ *      borrow from the members' full bucket, exactly as nodus_fair_adm_admit
+ *      (REFUSED_RATE).
+ *  The address's token is taken only when the request was admitted. With the
+ *  byte limit off (limits.stranger_bytes_per_sec 0) step 1 is skipped, with the
+ *  share off (limits.addr.table 0) step 2 is. */
+nodus_adm_result_t nodus_fair_adm_admit_from(nodus_fair_adm_t *a,
+                                             nodus_adm_kind_t kind,
+                                             const uint8_t *fp,
+                                             const nodus_adm_addr_t *addr,
+                                             int64_t now_ns);
+
+/** Admission of a KEPT light block, whose size is known before it is sent:
+ *  `bytes` is the whole frame. A member is admitted as by
+ *  nodus_fair_adm_admit(LIGHT_BLOCK) (its own limits; no build is taken - the
+ *  caller does not reach the 4-builds limiter). A stranger takes no light
+ *  block token of its own (the kept answer needs no build); only the bytes
+ *  count: the strangers' bucket must hold `bytes` (REFUSED_BYTES), its
+ *  address's byte bucket must hold them or the strangers' byte bucket must be
+ *  full (REFUSED_SHARE), and both are charged at once. */
+nodus_adm_result_t nodus_fair_adm_admit_kept(nodus_fair_adm_t *a,
+                                             const uint8_t *fp,
+                                             const nodus_adm_addr_t *addr,
+                                             uint64_t bytes, int64_t now_ns);
+
+/** Charge `bytes` of an answer to a stranger after it was built (a built
+ *  light block, a proof, rows): to the strangers' byte bucket and, when
+ *  `addr` has a slot, to the address's. The bucket may go into debt: the
+ *  admission above lets a request in while the bucket holds anything, so
+ *  the strangers get at most the limit plus ONE answer for each request that
+ *  is in work (a built block: 1; proofs: the readers; rows: the read
+ *  service's readers and queue). Debt is bounded to NODUS_ADM_DEBT_MAX_NS. */
+void nodus_fair_adm_charge_bytes(nodus_fair_adm_t *a,
+                                 const nodus_adm_addr_t *addr,
+                                 uint64_t bytes, int64_t now_ns);
+
+/* The longest time until a byte bucket is full again, whatever was charged (a
+ * bound against overflow and against a lock-out for longer than a minute). A
+ * burst that needs longer than this to refill is refused as a setting
+ * (nodus_fair_adm_new returns NULL): it could never be used up. In force: 1 s
+ * for all strangers, 5 s for one address. */
+#define NODUS_ADM_DEBT_MAX_NS  (60LL * 1000000000LL)
 
 /* ── the witness binding ─────────────────────────────────────────────── */
 
@@ -548,6 +814,28 @@ bool nodus_witness_admit_request(nodus_witness_t *w,
                                  struct nodus_tcp_conn *conn,
                                  nodus_adm_kind_t kind, uint32_t txn_id,
                                  bool *member_out);
+
+/** The same for a KEPT light block of `bytes` frame bytes
+ *  (nodus_fair_adm_admit_kept). */
+bool nodus_witness_admit_kept(nodus_witness_t *w, struct nodus_tcp_conn *conn,
+                              uint32_t txn_id, uint64_t bytes,
+                              bool *member_out);
+
+/** The internet address `conn`'s client is counted by. The split node's
+ *  connection carries it from the witness IPC preface (conn->client_bucket);
+ *  on the one-program node it is the connection's own address text
+ *  (conn->ip: the socket peer, or the real client of a WebSocket Upgrade).
+ *  Every IPv6 address is the one address (family 6, key zero): one range
+ *  holds very many addresses and no wallet comes over IPv6. @return false
+ *  when the address is not known (no text, "unix", does not parse). */
+bool nodus_witness_requester_addr(const struct nodus_tcp_conn *conn,
+                                  nodus_adm_addr_t *out);
+
+/** Charge a stranger's answer of `bytes` (loop thread): `addr` NULL = not
+ *  known. NULL-safe. nodus_witness_admit_request must have admitted the
+ *  request as a stranger's. */
+void nodus_witness_adm_charge(nodus_witness_t *w, const nodus_adm_addr_t *addr,
+                              uint64_t bytes);
 
 /** A hash list read has ended (read service). NULL-safe. */
 void nodus_witness_fair_adm_hashlist_done(nodus_witness_t *w);

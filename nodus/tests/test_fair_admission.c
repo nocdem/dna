@@ -65,11 +65,57 @@
  *     is free, and another member gets that place (break: delete the
  *     ipc_key_sessions test in ipc_session_conn).
  *
+ *  F. The strangers' byte limit and the share of one address (wallet node list
+ *     plan docs/plans/approved/2026-12-29-wallet-node-list.md 7.3 N-b, N-e;
+ *     nodus_fair_adm_admit_from / _admit_kept / _charge_bytes, time injected,
+ *     the plan's numbers written out in plan_limits): the burst of an address
+ *     admits ONE block of the largest size (949 929 bytes and its frame) and
+ *     its second is refused for the share; a second address is served; the
+ *     strangers' bytes are then used up (REFUSED_BYTES, a different reason
+ *     from the share's); a member is not limited by them; above its share an
+ *     address is served only while the strangers' bucket is full (nobody else
+ *     asks), and not again right after; an address that is not known has no
+ *     share of its own; one address asking for proofs without pause gets its
+ *     burst of 4 and no more while a second address is served in the same
+ *     second; the same for 4 row requests; the charge after the answer: a
+ *     request is let in while the bucket holds anything, so 1 900 000 and then
+ *     1 000 000 charged leave the strangers in debt of 900 000 bytes (the
+ *     limit plus ONE answer), refused until 0.45 s have paid it, and a member
+ *     is admitted in debt; the table of 8 addresses: with all 8 active the
+ *     ninth finds no slot and is treated as unknown, and the slots are free
+ *     again when their buckets are full; both limits off give the old
+ *     answers; a negative rate and a table above 64 K slots are refused.
+ *  G. The binding (nodus_witness_requester_addr, nodus_witness_admit_request,
+ *     nodus_witness_adm_charge) with the node's wait clock replaced by a test
+ *     clock (a node shell with `mono`): an IPv4 text is the address whole; two
+ *     IPv6 clients of different ranges, and a /64 from the witness IPC
+ *     preface, are the ONE IPv6 address; an IPv4-mapped IPv6 text is its IPv4
+ *     address; "unix" and an empty text are no address; through the real
+ *     admission one IPv4 address asking without pause gets 4 proofs and then a
+ *     refusal that says "share", a second address is served; four proofs from
+ *     one IPv6 range leave nothing for another range; a member (its key on
+ *     the connection) is admitted beside strangers that are refused; rows
+ *     a charge of 3 MB puts the strangers' bytes into debt and they refuse
+ *     ("byte limit"), and the node is normal again once the debt is paid.
+ *  C also pins the delivery of rows: the answer of a STRANGER's rows request,
+ *  built on a reader thread, is charged to the strangers' bytes by the read
+ *  service's deliver() (exactly its frame size) and a member's is not.
+ *  H. Rows charged to the ADDRESS (split node, real read service, a shell
+ *     clock): a stranger's rows answer asked from 198.51.100.8 (the preface's
+ *     "ip") lowers the strangers' bytes by exactly the frame sent; with the
+ *     address's byte burst set to exactly that frame, the same address is
+ *     then refused for its SHARE ("share" in the text) while the strangers'
+ *     bucket is not full; a member's rows answer charges nothing; a job whose
+ *     connection went away before the answer was delivered charges nothing
+ *     (the job is delivered, counted, and the bytes counter does not move).
+ *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Default limits except where a case relaxes them (C relaxes the rates, not
- *  the rules). Build epoch length (24 E = P blocks are inserted for table 6).
- *  register_witness_test (NODUS_WITNESS_INTERNAL_API); unix sockets under a
- *  /tmp directory, no TCP port.
+ *  the rules; B, C and D switch the share of an address off, F and G write
+ *  the plan's numbers out). Build epoch length (24 E = P blocks are inserted
+ *  for table 6). register_witness_test (NODUS_WITNESS_INTERNAL_API); unix
+ *  sockets under a /tmp directory, no TCP port. F and G need no clock but the
+ *  injected one; no sleeps except C's bounded waits.
  *
  * ── LEFT BEHIND ─────────────────────────────────────────────────────────
  *  /tmp/test_fair_admission_XXXXXX and /tmp/test_fair_admission2_XXXXXX,
@@ -85,11 +131,23 @@
  *  rounds and FAIL if they do not come (never pass on a timeout). The proof
  *  service's builds fail on this fixture (no tries): D proves admission and
  *  routing, not a proof.
+ *  F and G: both addresses could fall into ONE bucket, or none could be set,
+ *  and "the second address is served" would still pass for another reason
+ *  (the class bucket alone): so G1 checks the address each connection yields
+ *  on its own, F1 and F4 check the reason of each refusal (REFUSED_SHARE
+ *  against REFUSED_BYTES, "share" against "byte limit") and the counters. The
+ *  test clock is the node shell's and never moves by itself: a refill that
+ *  only works because real time passed cannot pass here. The share could be
+ *  vacuous if the strangers' bucket were always full: F1's second request
+ *  refused for the share and F2's over-share count show it is not. The
+ *  reader-thread charge (C) is exact only for the two-reader fixture of C.
  */
 
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_handlers.h"
+#include "witness/nodus_witness_cmt_node.h"      /* G: a node shell with the wait clock */
+#include "dnac/cmt_tmhash.h"                     /* CMT_OK */
 #include "witness/nodus_witness_host.h"
 #include "witness/nodus_witness_ipc.h"
 #include "witness/nodus_witness_read_svc.h"
@@ -392,6 +450,404 @@ static int test_pure(void) {
     return 0;
 }
 
+/* ── F: the strangers' byte limit and the share of an address (wallet node
+ *    list plan 7.3 N-b, N-e), the pure buckets, time injected ────────────── */
+
+/* The limits of the plan written out (not read from the -D defaults), so that
+ * every number below is the plan's whatever the build says: 2 000 000 bytes a
+ * second with a burst of 2 000 000 for all strangers; one tenth for an
+ * address: 200 000 bytes (burst 1 000 000), 0.35 proofs (burst 4), 0.8 row
+ * requests (burst 4); proofs 1.5 + 3.5 a second (bursts 2 + 4), rows 24 + 8
+ * (bursts 8 + 4); a table of 8 addresses (the probe is 8, so the whole table
+ * is always looked at). */
+static void plan_limits(nodus_adm_limits_t *l) {
+    nodus_adm_limits_default(l);
+    l->kind[NODUS_ADM_PROOF].member_interval_ns = NODUS_ADM_MILLI_NS(1500);
+    l->kind[NODUS_ADM_PROOF].member_burst = 2;
+    l->kind[NODUS_ADM_PROOF].stranger_interval_ns = NODUS_ADM_MILLI_NS(3500);
+    l->kind[NODUS_ADM_PROOF].stranger_burst = 4;
+    l->kind[NODUS_ADM_ROWS].stranger_interval_ns = NODUS_ADM_MILLI_NS(8000);
+    l->kind[NODUS_ADM_ROWS].stranger_burst = 4;
+    l->stranger_bytes_per_sec = 2000000;
+    l->stranger_bytes_burst   = 2000000;
+    l->addr.bytes_per_sec     = 200000;
+    l->addr.bytes_burst       = 1000000;
+    l->addr.proof_interval_ns = NODUS_ADM_MILLI_NS(350);
+    l->addr.proof_burst       = 4;
+    l->addr.rows_interval_ns  = NODUS_ADM_MILLI_NS(800);
+    l->addr.rows_burst        = 4;
+    l->addr.table             = 8;
+}
+
+static nodus_adm_addr_t v4(uint8_t d) {
+    nodus_adm_addr_t a;
+    memset(&a, 0, sizeof(a));
+    a.family = 4;
+    a.key[0] = 10; a.key[3] = d;
+    return a;
+}
+
+static int test_share(void) {
+    nodus_adm_limits_t lim;
+    nodus_fair_adm_t *a;
+    nodus_fair_adm_counters_t c;
+    const int64_t T = 100 * NS;
+    /* the largest light block's frame: its bytes (949 929) and the envelope */
+    const uint64_t BIG = (uint64_t)NODUS_ADM_LIGHT_BLOCK_LARGEST + 256u;
+    nodus_adm_addr_t A1 = v4(1), A2 = v4(2), A3 = v4(3);
+    ident_t *m1 = mk_ident(401);
+    uint8_t mem[1][64];
+
+    snprintf(g_ctx, sizeof(g_ctx), "F share");
+    plan_limits(&lim);
+    CHECK(m1 != NULL, "alloc");
+    memcpy(mem[0], m1->fp, 64);
+
+    /* F1. A kept block: the burst of an address admits ONE block of the
+     * largest size; a second address is served while the strangers' bytes
+     * hold it; then the strangers' bytes are used up. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, BIG, T) == NODUS_ADM_OK,
+          "F1: the largest block passes the burst of an address (1 000 000)");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, BIG, T) == NODUS_ADM_REFUSED_SHARE,
+          "F1: the second block of the same address is above its share and the "
+          "node is not idle for strangers");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A2, BIG, T) == NODUS_ADM_OK,
+          "F1: a second address is served: the strangers' 2 000 000 hold it");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A3, BIG, T) == NODUS_ADM_REFUSED_BYTES,
+          "F1: the strangers' bytes are used up (1 900 400 of 2 000 000)");
+    c = nodus_fair_adm_counters(a);
+    CHECK(c.kept_admitted[NODUS_ADM_STRANGER] == 2 && c.refused_share[NODUS_ADM_LIGHT_BLOCK] == 1 &&
+          c.refused_bytes[NODUS_ADM_LIGHT_BLOCK] == 1 && c.bytes_charged == 2 * BIG,
+          "F1: the counters name each refusal by its reason");
+    /* a member is not limited by the strangers' bytes, and takes no build */
+    CHECK(nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 1) == 0 &&
+          nodus_fair_adm_admit_kept(a, m1->fp, NULL, BIG, T) == NODUS_ADM_OK,
+          "F1: a member's kept block is admitted while the strangers' bytes are used up");
+    CHECK(nodus_fair_adm_counters(a).kept_admitted[NODUS_ADM_MEMBER] == 1,
+          "F1: counted as a member's");
+    nodus_fair_adm_free(a);
+
+    /* F2. Above its share an address is served only while the strangers'
+     * bucket is full: nobody else is asking. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, BIG, T) == NODUS_ADM_OK, "F2: first");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, BIG, T + NS / 2) == NODUS_ADM_OK,
+          "F2: half a second later the strangers' bytes (950 200 = 0.475 s) are "
+          "full again: the same address is served ABOVE its share");
+    CHECK(nodus_fair_adm_counters(a).over_share_served[NODUS_ADM_LIGHT_BLOCK] == 1,
+          "F2: counted as served above its share");
+    CHECK(nodus_fair_adm_admit_kept(a, NULL, &A1, BIG, T + NS / 2) == NODUS_ADM_REFUSED_SHARE,
+          "F2: and right after it the node is no longer idle for strangers");
+    nodus_fair_adm_free(a);
+
+    /* F3. An address that is not known has no share of its own. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, NULL, T) == NODUS_ADM_OK,
+          "F3: unknown address: the first is served (the buckets are full)");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, NULL, T) == NODUS_ADM_REFUSED_SHARE,
+          "F3: the second at once is not (it has no share of its own, the bucket is not full)");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, NULL, T + NS) == NODUS_ADM_OK,
+          "F3: a second later the strangers' bucket is full again: served");
+    nodus_fair_adm_free(a);
+
+    /* F4. Proofs: one address asking without pause gets its burst of 4, then
+     * is refused, while a second address is served in the same second. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    {
+        int got = 0;
+        for (int i = 0; i < 100; i++)
+            if (nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A1, T) == NODUS_ADM_OK)
+                got++;
+        CHECK(got == 4, "F4: one address gets the burst of 4 proofs and no more");
+    }
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A1, T) == NODUS_ADM_REFUSED_SHARE,
+          "F4: refused for its share (not for the strangers' rate)");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A2, T + 3 * NS / 10) == NODUS_ADM_OK,
+          "F4: another address is served 0.3 s later (3.5 a second refilled one)");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A1, T + 3 * NS / 10) == NODUS_ADM_REFUSED_SHARE,
+          "F4: the greedy address still is not");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A1, T + 12 * NS) == NODUS_ADM_OK,
+          "F4: afterwards (its 4 tokens at 0.35 a second take 11.4 s) it is served again");
+    nodus_fair_adm_free(a);
+
+    /* F5. Rows: a share of 0.8 request a second with a burst of 4. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    {
+        int got = 0;
+        for (int i = 0; i < 100; i++)
+            if (nodus_fair_adm_admit_from(a, NODUS_ADM_ROWS, NULL, &A1, T) == NODUS_ADM_OK)
+                got++;
+        CHECK(got == 4, "F5: one address gets the burst of 4 row requests");
+    }
+    nodus_fair_adm_free(a);
+
+    /* F6. The charge after the answer: a request is let in while the bucket
+     * holds anything, so the strangers get the limit plus ONE answer for each
+     * request in work, never more. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A1, T) == NODUS_ADM_OK,
+          "F6: first request");
+    nodus_fair_adm_charge_bytes(a, &A1, 1900000, T);
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A2, T) == NODUS_ADM_OK,
+          "F6: 100 000 bytes are left: the second request is let in (its size is not known yet)");
+    nodus_fair_adm_charge_bytes(a, &A2, 1000000, T);
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A3, T) == NODUS_ADM_REFUSED_BYTES,
+          "F6: in debt (2 900 000 charged: the limit plus one answer): refused");
+    CHECK(nodus_fair_adm_counters(a).bytes_charged == 2900000,
+          "F6: the charges are counted");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A3, T + 440000000LL) == NODUS_ADM_REFUSED_BYTES,
+          "F6: 0.44 s later the debt of 900 000 bytes (0.45 s) is not paid yet");
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, &A3, T + 460000000LL) == NODUS_ADM_OK,
+          "F6: 0.46 s later the bucket holds something again: normal");
+    /* a member is never limited by the strangers' bytes */
+    CHECK(nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 1) == 0, "member");
+    nodus_fair_adm_charge_bytes(a, &A3, 5000000, T + NS);          /* deep debt */
+    CHECK(nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, m1->fp, NULL, T + NS) == NODUS_ADM_OK,
+          "F6: a member is admitted while the strangers are in debt");
+    nodus_fair_adm_free(a);
+
+    /* F7. The table of addresses is bounded: with all 8 slots active the ninth
+     * address finds none and is treated as an address that is not known. */
+    a = nodus_fair_adm_new(&lim);
+    CHECK(a != NULL, "limits accepted");
+    for (uint8_t d = 1; d <= 8; d++) {
+        nodus_adm_addr_t x = v4((uint8_t)(10 + d));
+        CHECK(nodus_fair_adm_admit_kept(a, NULL, &x, 1000, T) == NODUS_ADM_OK, "F7: eight addresses");
+    }
+    CHECK(nodus_fair_adm_addr_active(a, T) == 8, "F7: eight slots are active");
+    {
+        nodus_adm_addr_t x = v4(99);
+        CHECK(nodus_fair_adm_admit_kept(a, NULL, &x, 1000, T) == NODUS_ADM_REFUSED_SHARE,
+              "F7: the ninth finds no slot: no share of its own, the bucket is not full");
+        CHECK(nodus_fair_adm_counters(a).addr_no_slot >= 1, "F7: counted");
+        CHECK(nodus_fair_adm_admit_kept(a, NULL, &x, 1000, T + NS) == NODUS_ADM_OK &&
+              nodus_fair_adm_addr_active(a, T + NS) <= 1,
+              "F7: a second later the slots are free again (every bucket is full)");
+    }
+    nodus_fair_adm_free(a);
+
+    /* F8. The limits can be switched off, and a setting that cannot be meant
+     * is refused. */
+    {
+        nodus_adm_limits_t off = lim;
+        off.stranger_bytes_per_sec = 0; off.stranger_bytes_burst = 0;
+        off.addr.table = 0;
+        a = nodus_fair_adm_new(&off);
+        CHECK(a != NULL, "F8: off is accepted");
+        int got = 0;
+        for (int i = 0; i < 100; i++)
+            if (nodus_fair_adm_admit_from(a, NODUS_ADM_PROOF, NULL, NULL, T) == NODUS_ADM_OK) got++;
+        CHECK(got == 5, "F8: with both off a stranger gets its own 4 and the one borrowed, as before");
+        nodus_fair_adm_free(a);
+        off = lim;
+        off.stranger_bytes_per_sec = -1;
+        CHECK(nodus_fair_adm_new(&off) == NULL, "F8: a negative byte rate is refused");
+        off = lim;
+        off.addr.table = 70000;
+        CHECK(nodus_fair_adm_new(&off) == NULL, "F8: a table above 64 K slots is refused");
+    }
+    free(m1);
+    return 0;
+}
+
+/* ── G: the witness binding of the share: the address of a connection, the
+ *    admission with the node's clock, the bytes handed over by the readers ── */
+
+static int64_t g_shell_now;
+static int shell_mono(void *ctx, int64_t *out) {
+    (void)ctx;
+    *out = g_shell_now;
+    return CMT_OK;
+}
+
+static int refusal_text(nodus_read_capture_t *cap, char *msg, size_t cap_len) {
+    nodus_tier2_msg_t m;
+    int code = -1;
+    memset(&m, 0, sizeof(m));
+    msg[0] = '\0';
+    if (cap->n >= 1 && nodus_t2_decode(cap->frames[0].data, cap->frames[0].len, &m) == 0) {
+        code = m.type == 'e' ? m.error_code : 0;
+        snprintf(msg, cap_len, "%s", m.error_msg);
+    }
+    nodus_t2_msg_free(&m);
+    return code;
+}
+
+/* one admission of `kind` from `conn` through the witness's own function:
+ * 1 admitted, 0 refused (the message in `msg`) */
+static int ask_kind(nodus_tcp_conn_t *conn, nodus_adm_kind_t kind, char *msg,
+                    size_t msg_cap, bool *member) {
+    nodus_read_capture_t cap;
+    bool ok;
+    nodus_read_capture_begin(&cap);
+    ok = nodus_witness_admit_request(g_w, conn, kind, 7, member);
+    nodus_read_capture_end();
+    msg[0] = '\0';
+    if (!ok) {
+        const int code = refusal_text(&cap, msg, msg_cap);
+        /* a refusal other than RATE_LIMITED is not what these cases look for:
+         * its code is put in the message, so that the check on the message
+         * fails and says what came */
+        if (code != NODUS_ERR_RATE_LIMITED)
+            snprintf(msg, msg_cap, "unexpected answer, code %d", code);
+    }
+    nodus_read_capture_free(&cap);
+    return ok ? 1 : 0;
+}
+
+static void set_ip(nodus_tcp_conn_t *c, const char *ip) {
+    snprintf(c->ip, sizeof(c->ip), "%s", ip);
+}
+
+static int test_binding(const ident_t *A) {
+    nodus_cmt_node_t *shell = calloc(1, sizeof(*shell));
+    nodus_tcp_conn_t *ca = calloc(1, sizeof(*ca)), *cb = calloc(1, sizeof(*cb)),
+                     *c6a = calloc(1, sizeof(*c6a)), *c6b = calloc(1, sizeof(*c6b)),
+                     *cm = calloc(1, sizeof(*cm));
+    nodus_adm_limits_t lim;
+    nodus_adm_addr_t ad;
+    char msg[128];
+    bool member = false;
+    void *saved_node = g_w->cmt_node;
+    const int64_t T = 1000 * NS;
+    int rc = 1;
+
+    snprintf(g_ctx, sizeof(g_ctx), "G binding");
+    CHECK(shell && ca && cb && c6a && c6b && cm, "alloc");
+    shell->mono = shell_mono;
+    g_w->cmt_node = shell;                 /* only the wait clock is read (adm_now) */
+    g_shell_now = T;
+
+    /* G1. The address a connection is counted by (header: IPv6 as one). */
+    set_ip(ca, "192.0.2.1");
+    CHECK(nodus_witness_requester_addr(ca, &ad) && ad.family == 4 &&
+          ad.key[0] == 192 && ad.key[1] == 0 && ad.key[2] == 2 && ad.key[3] == 1 &&
+          ad.key[4] == 0, "G1: an IPv4 text is the address whole");
+    set_ip(cb, "192.0.2.2");
+    {
+        nodus_adm_addr_t bd;
+        CHECK(nodus_witness_requester_addr(cb, &bd) && memcmp(&ad, &bd, sizeof(ad)) != 0,
+              "G1: two IPv4 clients are two addresses");
+    }
+    set_ip(c6a, "2001:db8:1::5");
+    set_ip(c6b, "2001:db8:2:77::9");
+    {
+        nodus_adm_addr_t x, y;
+        CHECK(nodus_witness_requester_addr(c6a, &x) && nodus_witness_requester_addr(c6b, &y) &&
+              x.family == 6 && memcmp(&x, &y, sizeof(x)) == 0,
+              "G1: two IPv6 clients of DIFFERENT ranges are the one address");
+    }
+    {
+        nodus_tcp_conn_t *c = calloc(1, sizeof(*c));
+        nodus_adm_addr_t x;
+        CHECK(c != NULL, "alloc");
+        set_ip(c, "::ffff:192.0.2.1");
+        CHECK(nodus_witness_requester_addr(c, &x) && memcmp(&x, &ad, sizeof(x)) == 0,
+              "G1: an IPv4-mapped IPv6 text is the IPv4 address it carries");
+        set_ip(c, "unix");
+        CHECK(!nodus_witness_requester_addr(c, &x), "G1: \"unix\" is not an address");
+        set_ip(c, "");
+        CHECK(!nodus_witness_requester_addr(c, &x), "G1: no text is not an address");
+        /* the split node: the witness IPC preface's address wins, IPv6 collapses */
+        set_ip(c, "unix");
+        c->client_bucket_set = true;
+        c->client_bucket.family = 6;
+        memset(c->client_bucket.key, 0xAB, sizeof(c->client_bucket.key));
+        CHECK(nodus_witness_requester_addr(c, &x) && x.family == 6 &&
+              x.key[0] == 0 && x.key[7] == 0, "G1: a /64 from the preface is the one IPv6 address");
+        c->client_bucket.family = 4;
+        memset(c->client_bucket.key, 0, sizeof(c->client_bucket.key));
+        c->client_bucket.key[0] = 198; c->client_bucket.key[1] = 51;
+        c->client_bucket.key[2] = 100; c->client_bucket.key[3] = 9;
+        CHECK(nodus_witness_requester_addr(c, &x) && x.family == 4 && x.key[0] == 198,
+              "G1: an IPv4 address from the preface");
+        free(c);
+    }
+
+    /* G2. Two addresses through the real admission: the greedy one is stopped
+     * by its share, the other is served; the clock is the shell's. */
+    plan_limits(&lim);
+    lim.addr.table = 64;
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "limits");
+    g_shell_now = T;
+    {
+        int got = 0;
+        for (int i = 0; i < 20; i++)
+            if (ask_kind(ca, NODUS_ADM_PROOF, msg, sizeof(msg), &member)) got++;
+        CHECK(got == 4, "G2: one address asking without pause gets 4 proofs");
+        CHECK(!ask_kind(ca, NODUS_ADM_PROOF, msg, sizeof(msg), &member) &&
+              strstr(msg, "share") != NULL, "G2: refused with the share's reason");
+    }
+    g_shell_now = T + 3 * NS / 10;
+    CHECK(ask_kind(cb, NODUS_ADM_PROOF, msg, sizeof(msg), &member) && !member,
+          "G2: the second address gets its answer (a stranger)");
+    CHECK(!ask_kind(ca, NODUS_ADM_PROOF, msg, sizeof(msg), &member),
+          "G2: the first still waits");
+
+    /* G3. All IPv6 clients are one address: 4 proofs from the first range,
+     * the fifth from another range is refused. */
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "fresh buckets");
+    g_shell_now = T + 100 * NS;
+    {
+        int got = 0;
+        for (int i = 0; i < 4; i++)
+            if (ask_kind(c6a, NODUS_ADM_PROOF, msg, sizeof(msg), &member)) got++;
+        CHECK(got == 4, "G3: four proofs from one IPv6 range");
+        CHECK(!ask_kind(c6b, NODUS_ADM_PROOF, msg, sizeof(msg), &member) &&
+              strstr(msg, "share") != NULL,
+              "G3: a client of ANOTHER range finds the part already used");
+        CHECK(ask_kind(ca, NODUS_ADM_PROOF, msg, sizeof(msg), &member),
+              "G3: an IPv4 address is served beside them");
+    }
+
+    /* G4. A member (its key on the connection, the split node's way) is not
+     * touched by any of it. */
+    cm->peer_id_set = true;
+    memcpy(cm->peer_id.bytes, A->fp, 64);
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "fresh buckets");
+    g_shell_now = T + 200 * NS;
+    {
+        int got = 0;
+        set_ip(cm, "192.0.2.50");
+        for (int i = 0; i < 2; i++)                    /* the key's burst is 1 for proofs */
+            if (ask_kind(cm, NODUS_ADM_PROOF, msg, sizeof(msg), &member) && member) got++;
+        CHECK(got == 1, "G4: A (set(H)) is a member and has its own limit");
+        for (int i = 0; i < 20; i++) (void)ask_kind(cb, NODUS_ADM_PROOF, msg, sizeof(msg), &member);
+        CHECK(nodus_fair_adm_counters(nodus_witness_fair_adm(g_w)).refused_share[NODUS_ADM_PROOF] > 0,
+              "G4: strangers were refused for their share meanwhile");
+    }
+
+    /* G5. A charge of 3 MB (what the delivery of rows answers makes,
+     * nodus_witness_adm_charge) puts the strangers' bytes into debt: they
+     * are refused for their bytes until it is paid. */
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "fresh buckets");
+    g_shell_now = T + 300 * NS;
+    CHECK(ask_kind(ca, NODUS_ADM_ROWS, msg, sizeof(msg), &member), "G5: a stranger's rows");
+    {
+        const uint64_t before = nodus_fair_adm_counters(nodus_witness_fair_adm(g_w)).bytes_charged;
+        nodus_witness_adm_charge(g_w, NULL, 3000000);
+        CHECK(!ask_kind(cb, NODUS_ADM_ROWS, msg, sizeof(msg), &member) &&
+              strstr(msg, "byte limit") != NULL,
+              "G5: the strangers' bytes are in debt");
+        CHECK(nodus_fair_adm_counters(nodus_witness_fair_adm(g_w)).bytes_charged == before + 3000000,
+              "G5: the whole 3 MB was charged, once");
+    }
+    g_shell_now = T + 305 * NS;                          /* 1 s of debt (3 MB - 2 MB) is long paid */
+    CHECK(ask_kind(cb, NODUS_ADM_ROWS, msg, sizeof(msg), &member), "G5: normal again");
+    rc = 0;
+
+    g_w->cmt_node = saved_node;
+    free(shell); free(ca); free(cb); free(c6a); free(c6b); free(cm);
+    return rc;
+}
+
 /* ── the split node's entry: a unix socket, the preface, the real handlers ── */
 
 #define NSESS 8
@@ -562,6 +1018,10 @@ static int relax_limits(void) {
         }
         lim.kind[k].key_interval_ns = 1000000; lim.kind[k].key_burst = 50;
     }
+    /* the share of an address has its own cases (F, G): these connections
+     * have no address (a unix socket, a bare connection), and an address that
+     * is not known is served only while the strangers' bucket is full */
+    lim.addr.table = 0;
     return nodus_witness_fair_adm_configure(g_w, &lim);
 }
 
@@ -596,6 +1056,11 @@ static int test_readers(nodus_witness_ipc_t *ipc, const char *sock, ident_t *A,
                                              NULL, 0, P_LEN, &r) == 0,
               "the two answers are rows frames");
     }
+    /* the size of the stranger's answer (the member's is not charged): handed
+     * over by its reader, charged at the next admission (the hash-list
+     * requests below) - see the check after them */
+    const size_t s1_answer_len = g_last_len[0];
+    CHECK(s1_answer_len > 0, "the stranger's answer has a size");
 
     snprintf(g_ctx, sizeof(g_ctx), "C hash lists");
     for (int i = 0; i < 3; i++) g_nframes[i] = 0;
@@ -632,12 +1097,165 @@ static int test_readers(nodus_witness_ipc_t *ipc, const char *sock, ident_t *A,
         nodus_fair_adm_counters_t c = nodus_fair_adm_counters(nodus_witness_fair_adm(g_w));
         CHECK(c.refused_busy == 1 && c.refused_not_member[NODUS_ADM_HASHLIST] == 1,
               "one refused busy, one refused as a stranger");
+        /* wallet node list plan 7.3 N-b: the stranger's rows were built on a
+         * reader thread; deliver() in nodus_witness_read_svc.c charged the
+         * frames it sent to the strangers' bytes on the loop. Exactly that one
+         * answer: the members' two answers and every refusal are not in it.
+         * Break: delete the nodus_witness_adm_charge call in that deliver()
+         * (0 is charged), or drop `t.rows_stranger` there (the members'
+         * answers are charged too). */
+        CHECK(c.bytes_charged == (uint64_t)s1_answer_len,
+              "the stranger's rows answer was charged to the strangers' bytes, once, "
+              "and a member's was not");
     }
     for (int i = 0; i < 4; i++) {
         if (g_sess[i]) nodus_tcp_disconnect(&g_raw, g_sess[i]);
         g_sess[i] = NULL;
     }
     for (int i = 0; i < 10; i++) pump(ipc);
+    return 0;
+}
+
+/* ── H: rows charged to the address (wallet node list plan 7.3 N-b, N-e) ── */
+
+/* a session whose preface carries the client's address ("ip"), as the core's
+ * transport sends it (nodus_chain_backend_ipc.c) */
+static int open_session_ip(int idx, nodus_witness_ipc_t *ipc, const char *sock,
+                           const ident_t *id, const char *ip) {
+    uint8_t first[NODUS_PK_BYTES + 160];
+    cbor_encoder_t e;
+    cbor_encoder_init(&e, first, sizeof(first));
+    cbor_encode_map(&e, 4);
+    cbor_encode_cstr(&e, "q");  cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_HELLO);
+    cbor_encode_cstr(&e, "pk"); cbor_encode_bstr(&e, id->pk, NODUS_PK_BYTES);
+    cbor_encode_cstr(&e, "tk"); cbor_encode_bstr(&e, id->tk, NODUS_SESSION_TOKEN_LEN);
+    cbor_encode_cstr(&e, "ip"); cbor_encode_cstr(&e, ip);
+    g_nframes[idx] = 0;
+    free(g_last[idx]);
+    g_last[idx] = NULL;
+    g_last_len[idx] = 0;
+    g_sess[idx] = nodus_tcp_unix_connect(&g_raw, sock, NODUS_TCP_UNIX_UID_SELF);
+    if (!g_sess[idx]) return -1;
+    if (nodus_tcp_send(g_sess[idx], first, cbor_encoder_len(&e)) != 0) return -1;
+    for (int i = 0; i < 10; i++) pump(ipc);
+    return 0;
+}
+
+static void h_limits(nodus_adm_limits_t *lim, int64_t str_per_sec, int64_t str_burst,
+                     int64_t addr_per_sec, int64_t addr_burst) {
+    nodus_adm_limits_default(lim);
+    for (int k = 0; k < NODUS_ADM_KINDS; k++) {
+        lim->kind[k].member_interval_ns = 1000000; lim->kind[k].member_burst = 50;
+        if (lim->kind[k].stranger_interval_ns) {
+            lim->kind[k].stranger_interval_ns = 1000000; lim->kind[k].stranger_burst = 50;
+        }
+        lim->kind[k].key_interval_ns = 1000000; lim->kind[k].key_burst = 50;
+    }
+    lim->stranger_bytes_per_sec = str_per_sec;
+    lim->stranger_bytes_burst   = str_burst;
+    lim->addr.bytes_per_sec     = addr_per_sec;
+    lim->addr.bytes_burst       = addr_burst;
+    lim->addr.proof_interval_ns = 0;
+    lim->addr.rows_interval_ns  = 0;      /* rows are limited here by bytes only */
+    lim->addr.table             = 16;
+}
+
+static int test_rows_address(nodus_witness_ipc_t *ipc, const char *sock, ident_t *A,
+                             ident_t *S1, ident_t *S2) {
+    nodus_cmt_node_t *shell = calloc(1, sizeof(*shell));
+    void *saved_node = g_w->cmt_node;
+    nodus_adm_limits_t lim;
+    nodus_fair_adm_t *adm;
+    size_t L;
+    char msg[128];
+    CHECK(shell != NULL, "alloc");
+    shell->mono = shell_mono;
+    g_w->cmt_node = shell;
+    g_shell_now = 5000 * NS;
+    snprintf(g_ctx, sizeof(g_ctx), "H rows to the address");
+
+    /* H1. a stranger's rows answer is charged to the strangers' bytes by
+     * exactly the frame sent, and its address gets a slot */
+    h_limits(&lim, 2000000, 2000000, 200000, 1000000);
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "limits");
+    adm = nodus_witness_fair_adm(g_w);
+    CHECK(open_session_ip(0, ipc, sock, S1, "198.51.100.7") == 0, "session");
+    CHECK(send_rows(0, 2, 0, 41, S1) == 0 && wait_frames(ipc, 0, 1) == 0 &&
+          last_error(0, NULL, 0) == 0, "H1: the stranger's rows are answered");
+    L = g_last_len[0];
+    CHECK(L > 0 && nodus_fair_adm_counters(adm).bytes_charged == (uint64_t)L,
+          "H1: the strangers' bytes were lowered by exactly the frame the client received");
+    CHECK(nodus_fair_adm_addr_active(adm, 0) == 1,
+          "H1: and the asker's address holds a slot with those bytes");
+
+    /* H2. a member's rows answer is charged to nobody */
+    CHECK(open_session_ip(1, ipc, sock, A, "198.51.100.9") == 0 &&
+          send_rows(1, 2, 0, 42, A) == 0 && wait_frames(ipc, 1, 1) == 0 &&
+          last_error(1, NULL, 0) == 0, "H2: a member's rows are answered");
+    CHECK(nodus_fair_adm_counters(adm).bytes_charged == (uint64_t)L,
+          "H2: the member's answer was not charged");
+
+    /* a burst that needs more than NODUS_ADM_DEBT_MAX_NS to refill is refused
+     * as a setting, for the address and for all strangers: a charge is cut at
+     * that time, so such a bucket would never run empty */
+    CHECK(L > 60, "H3: the frame is longer than 60 bytes (the two settings below)");
+    h_limits(&lim, 2000000, 2000000, 1, (int64_t)L);
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) != 0,
+          "H3: an address burst that never runs empty is refused");
+    h_limits(&lim, 1, (int64_t)L, 200000, 1000000);
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) != 0,
+          "H3: and so is a strangers' burst");
+
+    /* H3. the address's byte burst is exactly one such frame (refilled in about
+     * 10 s, and the test's clock stands still): after the answer it has nothing
+     * left, and the strangers' bucket (burst 10 frames) is not full */
+    h_limits(&lim, (int64_t)L, (int64_t)L * 10, ((int64_t)L + 9) / 10, (int64_t)L);
+    CHECK(nodus_witness_fair_adm_configure(g_w, &lim) == 0, "limits");
+    adm = nodus_witness_fair_adm(g_w);
+    CHECK(open_session_ip(2, ipc, sock, S2, "198.51.100.8") == 0 &&
+          send_rows(2, 2, 0, 41, S2) == 0 && wait_frames(ipc, 2, 1) == 0 &&
+          last_error(2, NULL, 0) == 0, "H3: the first rows of the address are answered");
+    CHECK(g_last_len[2] == L && nodus_fair_adm_counters(adm).bytes_charged == (uint64_t)L,
+          "H3: charged by exactly the frame");
+    CHECK(send_rows(2, 2, 0, 41, S2) == 0 && wait_frames(ipc, 2, 2) == 0 &&
+          last_error(2, msg, sizeof(msg)) == NODUS_ERR_RATE_LIMITED &&
+          strstr(msg, "share") != NULL,
+          "H3: the same address is refused for its SHARE: its bytes are used up "
+          "and the strangers' bucket is not full");
+    CHECK(nodus_fair_adm_counters(adm).refused_share[NODUS_ADM_ROWS] == 1 &&
+          nodus_fair_adm_counters(adm).bytes_charged == (uint64_t)L,
+          "H3: counted as a share refusal, nothing more charged");
+
+    /* H4. a job whose connection went away is delivered and charges nothing */
+    {
+        nodus_read_svc_t *svc = nodus_witness_read_svc_of(g_w);
+        const uint64_t delivered0 = nodus_read_svc_counters(svc).delivered;
+        CHECK(open_session_ip(3, ipc, sock, S1, "198.51.100.10") == 0, "session");
+        atomic_store(&g_hold, 1);
+        atomic_store(&g_in_hook, 0);
+        nodus_read_svc_set_stage_hook(hold_hook, NULL);
+        CHECK(send_rows(3, 2, 0, 43, S1) == 0 && wait_hook(ipc, 1) == 0,
+              "H4: the request holds a reader");
+        nodus_tcp_disconnect(&g_raw, g_sess[3]);
+        g_sess[3] = NULL;
+        for (int i = 0; i < 20; i++) pump(ipc);          /* the witness sees the close */
+        atomic_store(&g_hold, 0);
+        for (int i = 0; i < POLL_ROUNDS &&
+             nodus_read_svc_counters(svc).delivered == delivered0; i++) pump(ipc);
+        nodus_read_svc_set_stage_hook(NULL, NULL);
+        CHECK(nodus_read_svc_counters(svc).delivered == delivered0 + 1,
+              "H4: the job was delivered");
+        CHECK(nodus_fair_adm_counters(adm).bytes_charged == (uint64_t)L,
+              "H4: and nothing was charged: nobody was there to send it to");
+    }
+    for (int i = 0; i < 4; i++) {
+        if (g_sess[i]) nodus_tcp_disconnect(&g_raw, g_sess[i]);
+        g_sess[i] = NULL;
+    }
+    for (int i = 0; i < 10; i++) pump(ipc);
+    g_w->cmt_node = saved_node;
+    free(shell);
+    CHECK(relax_limits() == 0, "the wide buckets again");
     return 0;
 }
 
@@ -783,13 +1401,13 @@ static int test_proof(ident_t *A) {
                                             zero_tag, sizeof(zero_tag), 1, &ec,
                                             em, sizeof(em)) == 0)
                 served++;
-        CHECK(served == 2, "strangers are served 2: their part and the borrowed one");
+        CHECK(served == 5, "strangers are served 5: their burst of 4 and the borrowed one");
         CHECK(nodus_fair_adm_admit(adm, NODUS_ADM_PROOF, m1->fp, T) == NODUS_ADM_OK &&
               nodus_state_proof_submit_ex(svc, T, req, len, 900, zero_tag,
                                           sizeof(zero_tag), 0, &ec, em,
                                           sizeof(em)) == 0,
               "a member that arrives suddenly is served by both layers");
-        for (int i = 0; i < 4000 && nodus_state_proof_service_published(svc) < 3; i++)
+        for (int i = 0; i < 4000 && nodus_state_proof_service_published(svc) < 6; i++)
             usleep(1000);
         nodus_witness_state_proof_poll(g_w);
         nodus_witness_state_proof_disable(g_w);
@@ -1057,6 +1675,7 @@ static int test_places(void) {
 
 int main(void) {
     if (test_pure() != 0) return 1;
+    if (test_share() != 0) return 1;
 
     ident_t *A = mk_ident(201), *B = mk_ident(202), *Prev = mk_ident(203),
             *Old = mk_ident(204), *S1 = mk_ident(205), *S2 = mk_ident(206);
@@ -1094,7 +1713,9 @@ int main(void) {
     CHECK(relax_limits() == 0, "wide buckets for B, C and D");
     CHECK(test_class(ipc, wsock, A, Prev, Old) == 0, "B");
     CHECK(test_readers(ipc, wsock, A, B, S1, S2) == 0, "C");
+    CHECK(test_rows_address(ipc, wsock, A, S1, S2) == 0, "H");
     CHECK(test_proof(A) == 0, "D");
+    CHECK(test_binding(A) == 0, "G");
 
     nodus_witness_read_svc_disable(g_w);
     nodus_tcp_close(&g_raw);

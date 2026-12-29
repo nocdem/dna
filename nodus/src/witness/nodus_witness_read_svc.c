@@ -590,6 +590,12 @@ typedef struct {
     int      kind;
     uint32_t txn;       /* the request's txn: a dropped job still needs it */
     uint8_t  hashlist;  /* a table-6 read: the admission is told at the end */
+    /* wallet node list plan 7.3: a stranger's rows request: its answer is
+     * charged to the byte limits when it is delivered, with the address it
+     * was asked from (the way conn_tag_t of nodus_witness_state_proof.c does) */
+    uint8_t  rows_stranger;
+    uint8_t  addr_set;
+    nodus_adm_addr_t addr;
     conn_id_t id;
     uint8_t  token[NODUS_SESSION_TOKEN_LEN];
     uint8_t  pk[NODUS_PK_BYTES];
@@ -633,6 +639,22 @@ static void send_error_now(struct nodus_tcp_conn *conn, uint32_t txn,
         nodus_tcp_send(conn, buf, len);
 }
 
+/* Is the answer rows, not an error? The first frame is decoded as the client
+ * would (type 'r' against 'e'). */
+static bool answer_has_rows(const nodus_read_capture_t *ans)
+{
+    nodus_tier2_msg_t m;
+    bool rows;
+    memset(&m, 0, sizeof(m));
+    if (nodus_t2_decode(ans->frames[0].data, ans->frames[0].len, &m) != 0) {
+        nodus_t2_msg_free(&m);
+        return false;
+    }
+    rows = m.type == 'r';
+    nodus_t2_msg_free(&m);
+    return rows;
+}
+
 static void deliver(void *user, const void *tag, nodus_read_capture_t *ans,
                     int dropped)
 {
@@ -663,10 +685,25 @@ static void deliver(void *user, const void *tag, nodus_read_capture_t *ans,
                  * again" (nodus_light_provider.c, the benign class). */
                 send_error_now(c, t.txn, NODUS_ERR_RATE_LIMITED,
                                "the read service restarted, retry later");
-            else
+            else {
+                /* wallet node list plan 7.3 N-b, N-e: a STRANGER's rows
+                 * answer is charged to the strangers' bytes and to its
+                 * address's, for the bytes really sent (a frame that
+                 * nodus_tcp_send refused is not counted), here on the loop:
+                 * the size is known only now. An error answer carries no rows
+                 * and is not charged; the other methods, a member's rows, a
+                 * dropped job and a dead connection never reach this. */
+                const bool charge = t.rows_stranger && ans->n >= 1 &&
+                                    answer_has_rows(ans);
+                uint64_t sent = 0;
                 for (size_t i = 0; i < ans->n; i++)
-                    nodus_tcp_send(c, ans->frames[i].data,
-                                   ans->frames[i].len);
+                    if (nodus_tcp_send(c, ans->frames[i].data,
+                                       ans->frames[i].len) == 0)
+                        sent += ans->frames[i].len;
+                if (charge && sent)
+                    nodus_witness_adm_charge(w, t.addr_set ? &t.addr : NULL,
+                                             sent);
+            }
         }
     }
     if (ans) nodus_read_capture_free(ans);
@@ -779,6 +816,10 @@ static int route_common(nodus_witness_t *w, struct nodus_tcp_conn *conn,
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
     t.hashlist = hashlist ? 1 : 0;
+    if (stranger_rule && !member) {          /* the rows method, a stranger */
+        t.rows_stranger = 1;
+        t.addr_set = nodus_witness_requester_addr(conn, &t.addr) ? 1 : 0;
+    }
     if (conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
     } else if (w->req_sess_pk && w->req_sess_token && w->host &&

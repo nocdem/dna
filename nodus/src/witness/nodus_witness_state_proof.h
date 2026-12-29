@@ -273,19 +273,24 @@ int nodus_witness_state_proof_enable(nodus_witness_t *w,
 #define NODUS_STATE_PROOF_PRODUCTION_ENABLED  1
 #endif
 /** The compiled limits of the production start (plan §5.11, "The limits":
- *  proofs 2 readers, 2 a second), kept after the measurement of 2026-12-24. */
+ *  proofs 2 readers, 2 a second), kept after the measurement of 2026-12-24.
+ *  Wallet node list plan 7.3 N-d: 5 a second in all (1.5 for members as
+ *  before, 3.5 for strangers: NODUS_ADM_PROOF_MEMBER_MILLI and
+ *  NODUS_ADM_PROOF_STRANGER_MILLI in nodus_witness_handlers.h, which
+ *  handlers.c asserts against this total). A STARTING value for low load; the
+ *  measurements M7a and M7b may change it, so it is a build setting. */
 #ifndef NODUS_STATE_PROOF_PRODUCTION_READERS
 #define NODUS_STATE_PROOF_PRODUCTION_READERS  2u
 #endif
 #ifndef NODUS_STATE_PROOF_PRODUCTION_RATE
-#define NODUS_STATE_PROOF_PRODUCTION_RATE     2u
+#define NODUS_STATE_PROOF_PRODUCTION_RATE     5u
 #endif
 /** The node-wide bucket's burst: the members' burst 2 plus the strangers' burst
- *  1 of the fair admission (NODUS_ADM_PROOF_MEMBER_BURST +
+ *  4 of the fair admission (NODUS_ADM_PROOF_MEMBER_BURST +
  *  NODUS_ADM_PROOF_STRANGER_BURST; a _Static_assert in nodus_witness_handlers.c
- *  keeps them together). The sustained rate is still 2 a second. */
+ *  keeps them together). The sustained rate is NODUS_STATE_PROOF_PRODUCTION_RATE. */
 #ifndef NODUS_STATE_PROOF_PRODUCTION_BURST
-#define NODUS_STATE_PROOF_PRODUCTION_BURST    3u
+#define NODUS_STATE_PROOF_PRODUCTION_BURST    6u
 #endif
 
 /** The loop's per-pass start (nodus_witness_tick): with the production switch
@@ -325,6 +330,20 @@ void nodus_witness_state_proof_handle_ex(nodus_witness_t *w,
                                          const uint8_t *payload, size_t len,
                                          uint32_t txn_id, int64_t now_ns,
                                          unsigned keep_idle);
+
+/** The same with the asker's class given: for a `stranger`'s request the
+ *  answer's size is charged to the strangers' byte limit and to the byte share
+ *  of the asker's address when the loop delivers it (wallet node list plan 7.3
+ *  N-b, N-e; the size is known only after a reader built the answer, so the
+ *  charge is made then, for what was sent). The address is read from `conn`
+ *  here and travels in the completion tag, so a connection that has gone away
+ *  by then still names its address. `_ex` is this with stranger =
+ *  (keep_idle > 0). */
+void nodus_witness_state_proof_handle_class(nodus_witness_t *w,
+                                            struct nodus_tcp_conn *conn,
+                                            const uint8_t *payload, size_t len,
+                                            uint32_t txn_id, int64_t now_ns,
+                                            unsigned keep_idle, bool stranger);
 
 /** Who asked: the transport, the slot, the session generation and the serial
  *  the witness IPC listener stamps into conn->user_data at accept (the IPC

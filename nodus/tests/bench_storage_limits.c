@@ -7,7 +7,9 @@
  * limits", "What a proof costs"), §10 row T5. The values the program runs with
  * are the ones of nodus_witness_handlers.h (-D overridable).
  *
- * ── THREE MODES ─────────────────────────────────────────────────────────
+ * ── FOUR MODES (the fourth, `wallets`, is the measurement M7b of the wallet
+ *    node list plan 6.6; its description, options and commands are in the
+ *    block comment above run_wallets) ──────────────────────────────────────
  *  lightblock  M6 of docs/plans/2026-12-29-wallet-node-list-plan.md (6.6, 7.3):
  *         the time to BUILD one dnac_light_block answer on a node that has a
  *         block store, at 7, 32 and 128 validators. A private store (two
@@ -254,6 +256,13 @@ typedef struct {
     unsigned page_rows;        /* rows per page of tables 1..4 (0 = the byte ceiling) */
     const char *validators;    /* lightblock: comma list of validator counts */
     const char *replay;        /* lightblock: comma list of replay distances  */
+    /* wallets (M7b) */
+    unsigned attack_sessions;  /* sessions of each attacking address          */
+    unsigned crowd;            /* honest wallets behind ONE address            */
+    unsigned recover;          /* seconds watched after the attack stops       */
+    unsigned stranger_proof_milli; /* strangers' proofs, per 1000 s (3500 = 3.5/s) */
+    unsigned share_div;        /* an address's share = the strangers' part / this */
+    const char *phases;        /* letters of the phases to run                 */
 } opts_t;
 
 /* A whole decimal number of at least `min` (and at most `max`): anything else
@@ -274,6 +283,10 @@ static int parse(int argc, char **argv, opts_t *o) {
     o->mode = "split"; o->members = 5; o->active = 5; o->strangers = 4;
     o->readers = 4; o->queue = 64; o->proof_readers = 2; o->proof_rate = 2;
     o->seconds = 20; o->repeat = 5;
+    o->attack_sessions = 8; o->crowd = 20; o->recover = 10;
+    o->stranger_proof_milli = NODUS_ADM_PROOF_STRANGER_MILLI;
+    o->share_div = NODUS_ADM_ADDR_SHARE_DIV;
+    o->phases = "ABCDE";
     if (argc < 2) return -1;
     o->cmd = argv[1];
     for (int i = 2; i < argc; i++) {
@@ -287,6 +300,12 @@ static int parse(int argc, char **argv, opts_t *o) {
         else if (!strcmp(a, "--db")) o->db = v;
         else if (!strcmp(a, "--validators")) o->validators = v;
         else if (!strcmp(a, "--replay")) o->replay = v;
+        else if (!strcmp(a, "--phases")) o->phases = v;
+        else if (!strcmp(a, "--attack-sessions")) { if (num(v, 1, 64, &x)) return -1; o->attack_sessions = (unsigned)x; }
+        else if (!strcmp(a, "--crowd")) { if (num(v, 1, 200, &x)) return -1; o->crowd = (unsigned)x; }
+        else if (!strcmp(a, "--recover")) { if (num(v, 1, 3600, &x)) return -1; o->recover = (unsigned)x; }
+        else if (!strcmp(a, "--stranger-proof-milli")) { if (num(v, 1, 1000000, &x)) return -1; o->stranger_proof_milli = (unsigned)x; }
+        else if (!strcmp(a, "--share-div")) { if (num(v, 1, 1000, &x)) return -1; o->share_div = (unsigned)x; }
         else if (!strcmp(a, "--members")) { if (num(v, 1, 1024, &x)) return -1; o->members = (unsigned)x; }
         else if (!strcmp(a, "--active")) { if (num(v, 0, 4096, &x)) return -1; o->active = (unsigned)x; }
         else if (!strcmp(a, "--strangers")) { if (num(v, 0, 4096, &x)) return -1; o->strangers = (unsigned)x; }
@@ -678,6 +697,7 @@ typedef struct {
     int reply;                 /* -1 none yet */
     uint8_t *raw;              /* the last answer frame (a copy), or NULL */
     size_t raw_len;
+    char err[128];             /* the text of the last error answer, "" for an answer */
 } cli_t;
 
 /* the answer frame of a request: 0 answered, 1 RATE_LIMITED, 2 another error;
@@ -688,20 +708,26 @@ static void cli_on_frame(nodus_tcp_conn_t *c, const uint8_t *p, size_t len, void
     (void)c;
     memset(&m, 0, sizeof(m));
     free(cl->raw);
+    cl->err[0] = '\0';
     cl->raw = malloc(len ? len : 1);
     if (cl->raw) { memcpy(cl->raw, p, len); cl->raw_len = len; }
     else cl->raw_len = 0;
     if (!cl->raw)
         cl->reply = 2;
-    else if (nodus_t2_decode(p, len, &m) == 0)
+    else if (nodus_t2_decode(p, len, &m) == 0) {
         cl->reply = m.type == 'e' ? (m.error_code == NODUS_ERR_RATE_LIMITED ? 1 : 2) : 0;
-    else
+        if (m.type == 'e') snprintf(cl->err, sizeof(cl->err), "%s", m.error_msg);
+    } else
         cl->reply = 2;
     nodus_t2_msg_free(&m);
 }
 
-static int cli_open(cli_t *cl, const ident_t *id, const char *sock, int split) {
-    uint8_t first[NODUS_PK_BYTES + 128];
+/* `ip` (split mode only, NULL = none): the client's address as the core's
+ * transport would put it into the witness IPC preface ("ip"), the unit the
+ * strangers' share is counted by (nodus_witness_ipc.c, ipc_on_first_frame). */
+static int cli_open_ip(cli_t *cl, const ident_t *id, const char *sock, int split,
+                       const char *ip) {
+    uint8_t first[NODUS_PK_BYTES + 160];
     cbor_encoder_t e;
     memset(cl, 0, sizeof(*cl));
     cl->reply = -1;
@@ -711,11 +737,16 @@ static int cli_open(cli_t *cl, const ident_t *id, const char *sock, int split) {
     cl->c = nodus_tcp_unix_connect(&cl->tcp, sock, NODUS_TCP_UNIX_UID_SELF);
     if (!cl->c) return -1;
     cbor_encoder_init(&e, first, sizeof(first));
-    cbor_encode_map(&e, split ? 3 : 2);
+    cbor_encode_map(&e, split ? (ip ? 4 : 3) : 2);
     if (split) { cbor_encode_cstr(&e, "q"); cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_HELLO); }
     cbor_encode_cstr(&e, "pk"); cbor_encode_bstr(&e, id->pk, NODUS_PK_BYTES);
     cbor_encode_cstr(&e, "tk"); cbor_encode_bstr(&e, id->tk, NODUS_SESSION_TOKEN_LEN);
+    if (split && ip) { cbor_encode_cstr(&e, "ip"); cbor_encode_cstr(&e, ip); }
     return nodus_tcp_send(cl->c, first, cbor_encoder_len(&e));
+}
+
+static int cli_open(cli_t *cl, const ident_t *id, const char *sock, int split) {
+    return cli_open_ip(cl, id, sock, split, NULL);
 }
 
 static int cli_call(cli_t *cl, const uint8_t *frame, size_t len, int64_t *lat) {
@@ -1081,39 +1112,24 @@ static void report(const char *name, cls_t *c, double secs) {
            pct(c->lat, c->n, 0.95), pct(c->lat, c->n, 1.0));
 }
 
-static int run_load(const opts_t *o) {
-    const int split = strcmp(o->mode, "split") == 0;
-    nodus_witness_ipc_t *ipc = NULL;
-    pthread_t loop, *th;
-    th_t *ths;
-    unsigned nth = o->active + o->strangers;
-    g_o = *o;
-    o = &g_o;
-    if (!split && strcmp(o->mode, "combined") != 0) { fprintf(stderr, "--mode split|combined\n"); return 2; }
-    if (o->members > DNA_V2_STORAGE_SET_CAP) { fprintf(stderr, "--members at most 1024\n"); return 2; }
-    if (o->idle_sessions && !split) {
-        fprintf(stderr, "--idle-sessions is for --mode split: the session places are "
-                "the core server's, the witness holds one socket per session\n");
-        return 2;
-    }
-    if (!o->db && !g_o.no_proofs) {       /* the fixture has no tries: no proof can be produced */
-        g_o.no_proofs = 1;
-        printf("note: the fixture database has no tries, proofs are off (use --db)\n");
-    }
-    for (int i = 0; i < 2; i++) pthread_mutex_init(&g_cls[i].mu, NULL);
-
+/* The witness of a `load` or `wallets` run: over a COPY of a node's database
+ * (--db, with --grow-replay rows added to v2_replay and the tip re-anchored,
+ * the members taken from its sets, one real proof produced before any time is
+ * counted) or over the fixture (--members members planted, no tries).
+ * @return 0, or -1 with the reason on stderr. */
+static int prepare_witness(const opts_t *o) {
     if (o->db) {
         g_w = calloc(1, sizeof(*g_w));
         if (!g_w || sqlite3_open_v2(o->db, &g_w->db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
             fprintf(stderr, "cannot open %s\n", o->db);
-            return 2;
+            return -1;
         }
         snprintf(g_dir, sizeof(g_dir), "/tmp/bench_storage_limits_XXXXXX");
-        if (!mkdtemp(g_dir)) return 2;
+        if (!mkdtemp(g_dir)) return -1;
         if (grow_replay(g_w->db, o->grow_replay) != 0 ||
             (o->grow_replay && reanchor(g_w->db) != 0) || members_from_db() != 0) {
             fprintf(stderr, "cannot prepare %s (grow, re-anchor, members)\n", o->db);
-            return 2;
+            return -1;
         }
         if (!o->no_proofs) {              /* a proof must really be produced before a time is counted */
             nodus_witness_t *ctx = nodus_state_proof_ctx_open(o->db);
@@ -1139,15 +1155,40 @@ static int run_load(const opts_t *o) {
             if (!ok) {
                 fprintf(stderr, "no verified proof can be produced from %s (%s): the "
                         "measurement would count refusals, not proofs\n", o->db, em);
-                return 2;
+                return -1;
             }
         }
     } else {
         if (fixture() != 0 || plant(o->members) != 0 || grow_replay(g_w->db, o->grow_replay) != 0) {
             fprintf(stderr, "fixture failed\n");
-            return 2;
+            return -1;
         }
     }
+    return 0;
+}
+
+static int run_load(const opts_t *o) {
+    const int split = strcmp(o->mode, "split") == 0;
+    nodus_witness_ipc_t *ipc = NULL;
+    pthread_t loop, *th;
+    th_t *ths;
+    unsigned nth = o->active + o->strangers;
+    g_o = *o;
+    o = &g_o;
+    if (!split && strcmp(o->mode, "combined") != 0) { fprintf(stderr, "--mode split|combined\n"); return 2; }
+    if (o->members > DNA_V2_STORAGE_SET_CAP) { fprintf(stderr, "--members at most 1024\n"); return 2; }
+    if (o->idle_sessions && !split) {
+        fprintf(stderr, "--idle-sessions is for --mode split: the session places are "
+                "the core server's, the witness holds one socket per session\n");
+        return 2;
+    }
+    if (!o->db && !g_o.no_proofs) {       /* the fixture has no tries: no proof can be produced */
+        g_o.no_proofs = 1;
+        printf("note: the fixture database has no tries, proofs are off (use --db)\n");
+    }
+    for (int i = 0; i < 2; i++) pthread_mutex_init(&g_cls[i].mu, NULL);
+
+    if (prepare_witness(o) != 0) return 2;
     {   /* the proof handler reads the node's MONOTONIC wait clock from its
          * consensus node (nodus_witness_handlers.c, handle_dnac_state_proof);
          * without one every proof request is refused with an internal error and
@@ -1157,6 +1198,18 @@ static int run_load(const opts_t *o) {
         if (!node) return 2;
         node->mono = bench_mono;
         g_w->cmt_node = node;
+    }
+    {   /* `load` measures the CLASS parts (members, strangers, the key's own
+         * limit). Wallet node list plan 7.3 added two limits for strangers on
+         * top (their bytes, the share of an address); the strangers of this
+         * mode have no address and would be refused for the share nearly all
+         * the time, so both are switched off here and measured by `wallets`. */
+        nodus_adm_limits_t lim;
+        nodus_adm_limits_default(&lim);
+        lim.stranger_bytes_per_sec = 0;
+        lim.stranger_bytes_burst = 0;
+        lim.addr.table = 0;
+        if (nodus_witness_fair_adm_configure(g_w, &lim) != 0) return 2;
     }
     {   /* the loop's witness: the host and the services */
         memset(&g_host, 0, sizeof(g_host));
@@ -1704,18 +1757,581 @@ static int run_lightblock(const opts_t *o) {
     return 0;
 }
 
+/* ══ wallets — M7b: what wallets get while one address, then ten, ask without
+ *    pause (wallet node list plan 6.6 M7b, 7.3 N-b / N-e / N-a) ════════════
+ *
+ * A node with ALL of it real: the witness over the fixture or a copy of a
+ * node's database (proofs and rows: the real read and proof services), a
+ * block store of --validators validators with real signatures and the 32
+ * newest finished light blocks KEPT by the hook's own job
+ * (nodus_witness_lb_keep), the real handlers behind the real witness IPC
+ * listener (split node), and clients that tell the node their address in the
+ * IPC preface ("ip") as the core's transport would. The limits are the build's
+ * (-D) except the two settings of this program: --stranger-proof-milli (the
+ * strangers' proof rate, per 1000 s) and --share-div (an address's share = the
+ * strangers' part / this).
+ *
+ * Who asks, in each phase (the phase letters of --phases):
+ *   A  the honest wallet and the member alone                       (baseline)
+ *   B  + ONE address, --attack-sessions sessions of their own keys,
+ *      asking without pause for kept blocks, the tip (a built block), proofs
+ *      and rows                                                  (--seconds s)
+ *   C  + TEN such addresses
+ *   D  --crowd honest wallets behind ONE address (each its own key and
+ *      session, each asking for an opening as often as it can)
+ *   E  the crowd of D and ONE attacking address
+ * and always: ONE honest wallet at its own address (an opening = 3 kept light
+ * blocks, the 4 tables of a list refresh, and one proof when the database has
+ * tries), and ONE member (the key of a registered storage node, own address,
+ * the same openings). A refused request is asked again after 50 ms, as a
+ * client does, and counted as a refusal of its reason; an opening that is not
+ * complete in 20 s counts as failed.
+ *
+ * Printed per phase: for every class and kind the answers and the refusals PER
+ * SECOND, the refusals by reason (the error text of the node: strangers'
+ * bytes, share of the address, class bucket, the member's own limit, the 4
+ * builds, the proof service's rate, readers busy, other); for the honest
+ * wallets and the member the openings per second, the time of an opening
+ * (p50, p95, max), the refusals met per opening and the failed openings; and
+ * after the attack stops, how long until the single honest wallet again
+ * completes an opening with no refusal ("normal again"), watched --recover
+ * seconds. Then the node's own admission counters.
+ *
+ * Split node only (the address comes in the preface). Command (on deus-linux
+ * under /ai/nodus; Main runs it; the fixture has no tries, so proofs are off;
+ * a --db copy of a generation-8 database has them):
+ *   ./bench_storage_limits wallets --validators 7 --members 5 --seconds 20 --recover 10
+ *   ./bench_storage_limits wallets --validators 128 --seconds 20
+ *   ./bench_storage_limits wallets --db /ai/nodus/<copy>/chain.db --seconds 20
+ *   ./bench_storage_limits wallets --db /ai/nodus/<copy>/chain.db --grow-replay 100000
+ *   ./bench_storage_limits wallets --stranger-proof-milli 2000 --share-div 20
+ * NOT measured: the effect on block time (there is no consensus node), the
+ * work of the core's transport, a real network, the block store of a node
+ * with 100 000 blocks (this one has 40: the answers' size and build are the
+ * real ones, the store's size does not enter them). The 4 builds are the
+ * handler's own limiter, the hook that keeps the blocks is the real job
+ * run by the program 32 times, not by a consensus node.
+ * Leaves behind: /tmp/bench_storage_limits_XXXXXX and /tmp/bench_lightblock_XXXXXX,
+ * removed at the end. */
+
+enum { WL_LB_KEPT = 0, WL_LB_BUILT, WL_PROOF, WL_ROWS, WL_KINDS };
+enum { WL_R_CLASS = 0, WL_R_BYTES, WL_R_SHARE, WL_R_KEY, WL_R_BUILDS,
+       WL_R_SERVICE, WL_R_BUSY, WL_R_OTHER, WL_REASONS };
+enum { WL_C_ATTACK = 0, WL_C_HONEST, WL_C_MEMBER, WL_C_CROWD, WL_CLASSES };
+
+static const char *const wl_kind_name[WL_KINDS] = { "light_block_kept", "light_block_tip",
+                                                    "proof", "rows" };
+static const char *const wl_reason_name[WL_REASONS] = { "class", "bytes", "share", "key",
+                                                        "builds", "service", "busy", "other" };
+static const char *const wl_class_name[WL_CLASSES] = { "attackers", "honest", "member", "crowd" };
+
+#define WL_TIP        40            /* the store's height: 8..39 are kept   */
+#define WL_OPEN_MAX_S 20            /* an opening that takes longer failed   */
+
+typedef struct {
+    _Atomic uint64_t asked[WL_KINDS], answered[WL_KINDS], other_err[WL_KINDS];
+    _Atomic uint64_t refused[WL_KINDS][WL_REASONS];
+} wl_stat_t;
+
+typedef struct {
+    int64_t  start, dur;            /* ns, on this program's clock          */
+    uint32_t refusals;
+    int      ok;
+} wl_open_t;
+
+typedef struct {
+    pthread_mutex_t mu;
+    wl_open_t *v;
+    size_t     n, cap;
+} wl_opens_t;
+
+static wl_stat_t   g_wl_stat[WL_CLASSES];
+static wl_opens_t  g_wl_open[WL_CLASSES];
+static _Atomic int g_wl_stop_attack, g_wl_stop_all;
+static lb_fx_t     g_wl_lb;
+static nodus_cmt_node_t *g_wl_node;
+static int         g_wl_proofs;            /* proofs are asked (a database with tries) */
+
+typedef struct {
+    int     cls;                    /* WL_C_*                                */
+    ident_t id;
+    char    ip[40];
+    int     attacker;               /* asks without pause, else an opening loop */
+} wl_th_t;
+
+static int wl_reason(const char *err) {
+    if (strstr(err, "byte limit")) return WL_R_BYTES;
+    if (strstr(err, "share of this address")) return WL_R_SHARE;
+    if (strstr(err, "per-key")) return WL_R_KEY;
+    if (strstr(err, "light block rate limit")) return WL_R_BUILDS;
+    if (strstr(err, "state proof rate limit")) return WL_R_SERVICE;
+    if (strstr(err, "busy")) return WL_R_BUSY;
+    if (strstr(err, "rate limit reached")) return WL_R_CLASS;
+    return WL_R_OTHER;
+}
+
+/* One request until it is answered or `give_up_ns` has passed; `retry` asks
+ * again after 50 ms (an honest client), else a refusal is final (an attacker
+ * asks the next thing at once). Returns 1 answered, 0 refused (final) or given
+ * up, -1 the connection or the run is gone. *refusals counts the refusals met. */
+static int wl_ask(cli_t *cl, wl_stat_t *st, int kind, const uint8_t *buf, size_t len,
+                  int retry, int64_t give_up_ns, uint32_t *refusals) {
+    for (;;) {
+        int64_t lat = 0;
+        int r;
+        atomic_fetch_add(&st->asked[kind], 1);
+        r = cli_call(cl, buf, len, &lat);
+        if (r < 0) return -1;
+        if (r == 0) { atomic_fetch_add(&st->answered[kind], 1); return 1; }
+        if (r == 1) {
+            atomic_fetch_add(&st->refused[kind][wl_reason(cl->err)], 1);
+            if (refusals) (*refusals)++;
+        } else {
+            atomic_fetch_add(&st->other_err[kind], 1);   /* e.g. proofs on a database without tries */
+            return 0;
+        }
+        if (!retry || now_ns() > give_up_ns || atomic_load(&g_wl_stop_all)) return 0;
+        usleep(50000);
+    }
+}
+
+static int wl_req_lb(const ident_t *id, uint32_t txn, uint64_t h, uint8_t *buf, size_t cap,
+                     size_t *len) {
+    return nodus_dnac_light_block_request_encode(txn, id->tk, h, buf, cap, len);
+}
+
+static int wl_req_proof(const ident_t *id, uint32_t txn, uint8_t *buf, size_t cap, size_t *len) {
+    const uint8_t *keys[1];
+    const size_t kl[1] = { 64 };
+    keys[0] = g_members[0].fp;
+    return nodus_dnac_state_proof_request_encode(txn, id->tk, 5, keys, kl, 1, buf, cap, len);
+}
+
+static int wl_req_rows(const ident_t *id, uint32_t txn, unsigned tbl, uint8_t *buf, size_t cap,
+                       size_t *len) {
+    uint8_t fps[1][64];
+    memcpy(fps[0], g_members[0].fp, 64);
+    if (tbl == 5)
+        return nodus_dnac_storage_rows_request_encode(txn, id->tk, 5, NULL, 0,
+                   (const uint8_t (*)[64])fps, 1, 0, buf, cap, len);
+    return nodus_dnac_storage_rows_request_encode(txn, id->tk, tbl, NULL, 0, NULL, 0, 0, buf,
+                                                  cap, len);
+}
+
+/* An honest opening: the starting block two below the newest and two more (D9),
+ * the four tables of a list refresh, one proof. Returns 1 complete, 0 failed,
+ * -1 gone. */
+static int wl_opening(cli_t *cl, const wl_th_t *t, uint32_t *txn, wl_opens_t *rec) {
+    wl_stat_t *st = &g_wl_stat[t->cls];
+    uint8_t buf[2048];
+    size_t len = 0;
+    uint32_t refusals = 0;
+    const int64_t t0 = now_ns(), limit = t0 + (int64_t)WL_OPEN_MAX_S * 1000000000LL;
+    int ok = 1, r;
+    for (unsigned i = 0; i < 3 && ok == 1; i++) {
+        if (wl_req_lb(&t->id, (*txn)++, (uint64_t)(WL_TIP - 2 - i), buf, sizeof(buf), &len) != 0) return -1;
+        r = wl_ask(cl, st, WL_LB_KEPT, buf, len, 1, limit, &refusals);
+        if (r < 0) return -1;
+        ok = r;
+    }
+    for (unsigned tbl = 1; tbl <= 4 && ok == 1; tbl++) {
+        if (wl_req_rows(&t->id, (*txn)++, tbl, buf, sizeof(buf), &len) != 0) return -1;
+        r = wl_ask(cl, st, WL_ROWS, buf, len, 1, limit, &refusals);
+        if (r < 0) return -1;
+        ok = r;
+    }
+    if (ok == 1 && g_wl_proofs) {
+        if (wl_req_proof(&t->id, (*txn)++, buf, sizeof(buf), &len) != 0) return -1;
+        r = wl_ask(cl, st, WL_PROOF, buf, len, 1, limit, &refusals);
+        if (r < 0) return -1;
+        ok = r;
+    }
+    pthread_mutex_lock(&rec->mu);
+    if (rec->n == rec->cap) {
+        const size_t nc = rec->cap ? rec->cap * 2 : 256;
+        wl_open_t *nv = realloc(rec->v, nc * sizeof(*nv));
+        if (!nv) { pthread_mutex_unlock(&rec->mu); fail_run("out of memory for the openings"); return -1; }
+        rec->v = nv;
+        rec->cap = nc;
+    }
+    rec->v[rec->n].start = t0;
+    rec->v[rec->n].dur = now_ns() - t0;
+    rec->v[rec->n].refusals = refusals;
+    rec->v[rec->n].ok = ok == 1;
+    rec->n++;
+    pthread_mutex_unlock(&rec->mu);
+    return ok == 1;
+}
+
+static void *wl_honest_main(void *arg) {
+    wl_th_t *t = arg;
+    cli_t cl;
+    uint32_t txn = 1;
+    if (cli_open_ip(&cl, &t->id, g_sock, 1, t->ip) != 0) return NULL;
+    while (!atomic_load(&g_wl_stop_all)) {
+        if (wl_opening(&cl, t, &txn, &g_wl_open[t->cls]) < 0) break;
+        usleep(t->cls == WL_C_CROWD ? 20000 : 100000);     /* a wallet that is open again soon */
+    }
+    free(cl.raw);
+    nodus_tcp_close(&cl.tcp);
+    return NULL;
+}
+
+static void *wl_attack_main(void *arg) {
+    wl_th_t *t = arg;
+    wl_stat_t *st = &g_wl_stat[WL_C_ATTACK];
+    cli_t cl;
+    uint8_t buf[2048];
+    size_t len = 0;
+    uint32_t txn = 1;
+    unsigned i = (unsigned)t->id.pk[0];
+    if (cli_open_ip(&cl, &t->id, g_sock, 1, t->ip) != 0) return NULL;
+    while (!atomic_load(&g_wl_stop_attack) && !atomic_load(&g_wl_stop_all)) {
+        int kind = (int)(i++ % (g_wl_proofs ? 4u : 3u));
+        int r;
+        if (kind == WL_LB_KEPT) {
+            if (wl_req_lb(&t->id, txn++, (uint64_t)(WL_TIP - 32 + (i % 32)), buf, sizeof(buf), &len) != 0) break;
+        } else if (kind == WL_LB_BUILT) {
+            if (wl_req_lb(&t->id, txn++, 0, buf, sizeof(buf), &len) != 0) break;
+        } else if (kind == 2 && g_wl_proofs) {
+            kind = WL_PROOF;
+            if (wl_req_proof(&t->id, txn++, buf, sizeof(buf), &len) != 0) break;
+        } else {
+            kind = WL_ROWS;
+            if (wl_req_rows(&t->id, txn++, 5, buf, sizeof(buf), &len) != 0) break;
+        }
+        r = wl_ask(&cl, st, kind, buf, len, 0, 0, NULL);     /* no back-off: full speed */
+        if (r < 0) break;
+    }
+    free(cl.raw);
+    nodus_tcp_close(&cl.tcp);
+    return NULL;
+}
+
+static void wl_ident(ident_t *id, unsigned seed, int member) {
+    if (member) { *id = g_members[seed % g_nmem]; return; }
+    for (size_t j = 0; j < sizeof(id->pk); j++)
+        id->pk[j] = (uint8_t)(seed * 17u + j * 3u + 9u);
+    id->pk[0] = (uint8_t)seed; id->pk[1] = (uint8_t)(seed >> 8); id->pk[2] = 0x7C;
+    (void)qgp_sha3_512(id->pk, sizeof(id->pk), id->fp);
+    memset(id->tk, 0x80 + (int)(seed & 0x3F), sizeof(id->tk));
+}
+
+/* what one class of openings did: per second, durations, refusals per opening */
+static void wl_report_opens(const char *name, wl_opens_t *r, double secs) {
+    size_t ok = 0, bad = 0;
+    uint64_t refs = 0;
+    int64_t *d;
+    if (!r->n) { printf("  %-9s no opening was completed or failed\n", name); return; }
+    d = malloc(r->n * sizeof(*d));
+    if (!d) return;
+    for (size_t i = 0; i < r->n; i++) {
+        refs += r->v[i].refusals;
+        if (r->v[i].ok) d[ok++] = r->v[i].dur; else bad++;
+    }
+    printf("  %-9s openings %zu (%.2f/s) failed %zu  refusals per opening %.2f", name, ok,
+           (double)ok / secs, bad, (double)refs / (double)r->n);
+    if (ok) printf("  time ms p50 %.1f p95 %.1f max %.1f", pct(d, ok, 0.5), pct(d, ok, 0.95),
+                   pct(d, ok, 1.0));
+    printf("\n");
+    free(d);
+}
+
+static void wl_report_class(int cls, double secs) {
+    wl_stat_t *s = &g_wl_stat[cls];
+    for (int k = 0; k < WL_KINDS; k++) {
+        const uint64_t asked = atomic_load(&s->asked[k]);
+        uint64_t ref = 0;
+        if (!asked) continue;
+        printf("  %-9s %-16s asked %.1f/s answered %.1f/s refused", wl_class_name[cls],
+               wl_kind_name[k], (double)asked / secs,
+               (double)atomic_load(&s->answered[k]) / secs);
+        for (int r = 0; r < WL_REASONS; r++) ref += atomic_load(&s->refused[k][r]);
+        printf(" %.1f/s (", (double)ref / secs);
+        for (int r = 0, first = 1; r < WL_REASONS; r++) {
+            const uint64_t c = atomic_load(&s->refused[k][r]);
+            if (!c) continue;
+            printf("%s%s %.1f/s", first ? "" : ", ", wl_reason_name[r], (double)c / secs);
+            first = 0;
+        }
+        printf(")");
+        if (atomic_load(&s->other_err[k]))
+            printf(" other_errors %llu", (unsigned long long)atomic_load(&s->other_err[k]));
+        printf("\n");
+    }
+}
+
+/* one phase; returns 0, or -1 when the run failed */
+static int wl_phase(char letter, const char *title, unsigned attack_addrs, unsigned crowd,
+                    const opts_t *o) {
+    const unsigned nattack = attack_addrs * o->attack_sessions;
+    const unsigned nth = 2 + crowd + nattack;
+    wl_th_t *ths = calloc(nth, sizeof(*ths));
+    pthread_t *th = calloc(nth, sizeof(*th));
+    unsigned k = 0, i;
+    int64_t t_start, t_stop = 0;
+    unsigned seed = 1000 + (unsigned)letter * 100;
+    if (!ths || !th) { free(ths); free(th); return -1; }
+    for (int c = 0; c < WL_CLASSES; c++) {
+        wl_stat_t *s = &g_wl_stat[c];
+        memset(s, 0, sizeof(*s));
+        g_wl_open[c].n = 0;
+    }
+    atomic_store(&g_wl_stop_attack, 0);
+    atomic_store(&g_wl_stop_all, 0);
+    /* the single honest wallet, its own address */
+    ths[k].cls = WL_C_HONEST; wl_ident(&ths[k].id, seed + k, 0);
+    snprintf(ths[k].ip, sizeof(ths[k].ip), "192.0.2.1"); k++;
+    /* the member: a registered storage node's key, its own address */
+    ths[k].cls = WL_C_MEMBER; wl_ident(&ths[k].id, (unsigned)k, 1);
+    snprintf(ths[k].ip, sizeof(ths[k].ip), "192.0.2.2"); k++;
+    for (i = 0; i < crowd; i++, k++) {                      /* ONE address, many wallets */
+        ths[k].cls = WL_C_CROWD; wl_ident(&ths[k].id, seed + k, 0);
+        snprintf(ths[k].ip, sizeof(ths[k].ip), "198.51.100.1");
+    }
+    for (unsigned a = 0; a < attack_addrs; a++)
+        for (unsigned s = 0; s < o->attack_sessions; s++, k++) {
+            ths[k].cls = WL_C_ATTACK; ths[k].attacker = 1; wl_ident(&ths[k].id, seed + k, 0);
+            snprintf(ths[k].ip, sizeof(ths[k].ip), "203.0.%u.%u", 113 + a / 250, 1 + a % 250);
+        }
+    printf("\nphase %c: %s (%u attacking address%s x %u sessions, %u honest wallets behind one "
+           "address, %u s + %u s)\n", letter, title, attack_addrs, attack_addrs == 1 ? "" : "es",
+           o->attack_sessions, crowd, o->seconds, o->recover);
+    fflush(stdout);
+    t_start = now_ns();
+    for (i = 0; i < nth; i++)
+        pthread_create(&th[i], NULL, ths[i].attacker ? wl_attack_main : wl_honest_main, &ths[i]);
+    while ((double)(now_ns() - t_start) / 1e9 < (double)o->seconds && !atomic_load(&g_fail))
+        usleep(20000);
+    atomic_store(&g_wl_stop_attack, 1);
+    t_stop = now_ns();
+    for (i = 0; i < nth; i++)
+        if (ths[i].attacker) pthread_join(th[i], NULL);
+    while ((double)(now_ns() - t_stop) / 1e9 < (double)o->recover && !atomic_load(&g_fail))
+        usleep(20000);
+    atomic_store(&g_wl_stop_all, 1);
+    for (i = 0; i < nth; i++)
+        if (!ths[i].attacker) pthread_join(th[i], NULL);
+    {
+        const double secs = (double)(now_ns() - t_start) / 1e9;
+        const double during = (double)(t_stop - t_start) / 1e9;
+        printf("counts per second over the %.0f s of the attack (the honest classes: over the whole "
+               "phase, %.0f s):\n", during, secs);
+        wl_report_class(WL_C_ATTACK, during);
+        wl_report_class(WL_C_HONEST, secs);
+        wl_report_class(WL_C_MEMBER, secs);
+        wl_report_class(WL_C_CROWD, secs);
+        printf("openings:\n");
+        wl_report_opens("honest", &g_wl_open[WL_C_HONEST], secs);
+        wl_report_opens("member", &g_wl_open[WL_C_MEMBER], secs);
+        if (crowd) wl_report_opens("crowd", &g_wl_open[WL_C_CROWD], secs);
+        /* normal again: the first opening of the single honest wallet that began after the
+         * attack stopped and met no refusal */
+        if (nattack) {
+            wl_opens_t *r = &g_wl_open[WL_C_HONEST];
+            double again = -1;
+            for (size_t j = 0; j < r->n; j++)
+                if (r->v[j].start >= t_stop && r->v[j].ok && r->v[j].refusals == 0) {
+                    again = (double)(r->v[j].start - t_stop) / 1e9;
+                    break;
+                }
+            if (again >= 0)
+                printf("normal again: the honest wallet's first opening without a refusal began "
+                       "%.2f s after the attack stopped\n", again);
+            else
+                printf("normal again: NOT within %u s of the attack stopping\n", o->recover);
+        }
+    }
+    if (nattack) printf("(attackers stopped at %.1f s; their line above is the whole attack)\n",
+                        (double)(t_stop - t_start) / 1e9);
+    fflush(stdout);
+    free(ths);
+    free(th);
+    return atomic_load(&g_fail) ? -1 : 0;
+}
+
+static int run_wallets(const opts_t *o) {
+    nodus_witness_ipc_t *ipc = NULL;
+    pthread_t loop;
+    nodus_adm_limits_t lim;
+    uint64_t nval = 7;
+    int rc = 2;
+    g_o = *o;
+    o = &g_o;
+    g_o.mode = "split";
+    if (o->validators && lb_list(o->validators, 1, CMT_VALSET_MAX, &nval, 1) != 1) {
+        fprintf(stderr, "wallets: --validators is ONE number 1..%d\n", (int)CMT_VALSET_MAX);
+        return 2;
+    }
+    if (o->members > DNA_V2_STORAGE_SET_CAP) { fprintf(stderr, "--members at most 1024\n"); return 2; }
+    if (!o->db) g_o.no_proofs = 1;
+    g_wl_proofs = o->db != NULL && !o->no_proofs;
+    for (int i = 0; i < 2; i++) pthread_mutex_init(&g_cls[i].mu, NULL);
+    for (int i = 0; i < WL_CLASSES; i++) pthread_mutex_init(&g_wl_open[i].mu, NULL);
+    if (!o->db)
+        printf("note: the fixture database has no tries: proofs are off (use --db)\n");
+    if (prepare_witness(o) != 0) return 2;
+
+    /* the node: its wait clock, a block store with the newest finished blocks kept */
+    g_wl_node = calloc(1, sizeof(*g_wl_node));
+    if (!g_wl_node) return 2;
+    g_wl_node->mono = bench_mono;
+    g_w->cmt_node = g_wl_node;
+    g_w->v2_successor = true;
+    if (lb_open(&g_wl_lb, (size_t)nval) != 0) { fprintf(stderr, "wallets: block store setup failed\n"); return 2; }
+    for (int64_t h = 1; h <= WL_TIP; h++)
+        if (lb_put_height(&g_wl_lb, h) != 0) { fprintf(stderr, "wallets: block %lld could not be written\n", (long long)h); goto out; }
+    /* the hook's job after each saved block, as the node runs it: height t - 1 is kept when t is saved */
+    for (int64_t t = WL_TIP - (int64_t)NODUS_LB_KEPT_MAX + 1; t <= WL_TIP; t++)
+        if (lb_publish(&g_wl_lb, 1, t) != 0 ||
+            nodus_witness_lb_keep(g_w, &g_wl_lb.st, false) != 0) {
+            fprintf(stderr, "wallets: block %lld could not be kept\n", (long long)t - 1);
+            goto out;
+        }
+    if (nodus_cmt_store_init(&g_wl_node->store, g_wl_lb.db, false) != CMT_OK ||
+        nodus_cmt_bs_height(&g_wl_node->store) != WL_TIP) {
+        fprintf(stderr, "wallets: the node's store cannot be opened\n");
+        goto out;
+    }
+    g_wl_node->store_ready = true;
+    printf("block store: %llu validators, height %d, %zu light blocks kept\n",
+           (unsigned long long)nval, WL_TIP, nodus_witness_lb_kept_count(g_w));
+    {   /* the size of a kept frame, printed so that the byte limits can be read against it */
+        uint8_t req[256];
+        size_t rl = 0, fl = 0;
+        const nodus_lb_kept_entry_t *e;
+        if (nodus_dnac_light_block_request_encode(7, g_members[0].tk, WL_TIP - 2, req, sizeof(req), &rl) == 0 &&
+            (e = nodus_witness_lb_kept_find(g_w, &g_wl_node->store, req, rl, 7, &fl)) != NULL)
+            printf("a kept light block (height %d) is %zu bytes on the wire\n", WL_TIP - 2, fl);
+    }
+
+    /* the limits of the run: the build's, with the two settings of this program */
+    nodus_adm_limits_default(&lim);
+    lim.kind[NODUS_ADM_PROOF].stranger_interval_ns = NODUS_ADM_MILLI_NS(o->stranger_proof_milli);
+    {
+        const int64_t pm = (int64_t)o->stranger_proof_milli / (int64_t)o->share_div;
+        const int64_t rm = (int64_t)NODUS_ADM_ROWS_STRANGER_MILLI / (int64_t)o->share_div;
+        lim.addr.proof_interval_ns = NODUS_ADM_MILLI_NS(pm > 0 ? pm : 1);
+        lim.addr.rows_interval_ns = NODUS_ADM_MILLI_NS(rm > 0 ? rm : 1);
+    }
+    lim.addr.bytes_per_sec = lim.stranger_bytes_per_sec / (int64_t)o->share_div;
+    if (lim.addr.bytes_per_sec <= 0) lim.addr.bytes_per_sec = 1;
+    if (nodus_witness_fair_adm_configure(g_w, &lim) != 0) { fprintf(stderr, "wallets: limits refused\n"); goto out; }
+    (void)nodus_witness_read_svc_configure(g_w, o->readers, o->queue);
+    if (g_wl_proofs) {
+        const unsigned total_milli = (unsigned)NODUS_ADM_PROOF_MEMBER_MILLI + o->stranger_proof_milli;
+        const nodus_state_proof_limits_t plim = {
+            o->proof_readers, (total_milli + 999u) / 1000u,
+            (unsigned)NODUS_ADM_PROOF_MEMBER_BURST + (unsigned)NODUS_ADM_PROOF_STRANGER_BURST };
+        if (nodus_witness_state_proof_ensure_with(g_w, &plim) != 1) {
+            fprintf(stderr, "the proof service could not start\n");
+            goto out;
+        }
+    }
+    snprintf(g_sock, sizeof(g_sock), "%s/witness.sock", g_dir);
+    {
+        nodus_witness_ipc_handlers_t h;
+        nodus_witness_ipc_handlers_for(g_w, &h);
+        ipc = nodus_witness_ipc_new(&h);
+        if (!ipc || nodus_witness_ipc_listen(ipc, g_sock) != 0) { fprintf(stderr, "listen\n"); goto out; }
+    }
+    printf("wallets: validators %llu, members %zu, strangers' bytes %lld/s (burst %lld), an address "
+           "%lld/s (burst %lld) = 1/%u, strangers' proofs %u per 1000 s (burst %u), an address 1/%u "
+           "of it, 4 builds a second, proofs %s\n", (unsigned long long)nval, g_nmem,
+           (long long)lim.stranger_bytes_per_sec, (long long)lim.stranger_bytes_burst,
+           (long long)lim.addr.bytes_per_sec, (long long)lim.addr.bytes_burst, o->share_div,
+           o->stranger_proof_milli, (unsigned)NODUS_ADM_PROOF_STRANGER_BURST, o->share_div,
+           g_wl_proofs ? "on" : "off");
+    g_t0_ns = now_ns();
+    pthread_create(&loop, NULL, loop_main, ipc);
+    rc = 0;
+    for (const char *p = o->phases; *p && rc == 0; p++) {
+        int r;
+        switch (*p) {
+        case 'A': r = wl_phase('A', "the honest wallet and the member alone", 0, 0, o); break;
+        case 'B': r = wl_phase('B', "one attacking address", 1, 0, o); break;
+        case 'C': r = wl_phase('C', "ten attacking addresses", 10, 0, o); break;
+        case 'D': r = wl_phase('D', "honest wallets behind one address", 0, o->crowd, o); break;
+        case 'E': r = wl_phase('E', "honest wallets behind one address, and one attacking address",
+                               1, o->crowd, o); break;
+        default:
+            fprintf(stderr, "wallets: --phases takes the letters A B C D E\n");
+            r = -1;
+        }
+        if (r != 0) rc = 1;
+    }
+    atomic_store(&g_stop, 1);
+    pthread_join(loop, NULL);
+    {
+        nodus_fair_adm_counters_t c = nodus_fair_adm_counters(nodus_witness_fair_adm(g_w));
+        static const char *const kn[NODUS_ADM_KINDS] = { "light_block", "proof", "rows", "hashlist" };
+        printf("\nthe node's admission counters over the whole run:\n");
+        for (int k = 0; k < NODUS_ADM_KINDS; k++)
+            printf("  %-11s member admitted %llu refused %llu key %llu | stranger admitted %llu "
+                   "refused_rate %llu bytes %llu share %llu over_share_served %llu borrowed %llu\n",
+                   kn[k], (unsigned long long)c.admitted[1][k], (unsigned long long)c.refused_rate[1][k],
+                   (unsigned long long)c.refused_key[k], (unsigned long long)c.admitted[0][k],
+                   (unsigned long long)c.refused_rate[0][k], (unsigned long long)c.refused_bytes[k],
+                   (unsigned long long)c.refused_share[k], (unsigned long long)c.over_share_served[k],
+                   (unsigned long long)c.borrowed[k]);
+        printf("  kept light blocks served: strangers %llu members %llu; bytes charged to strangers "
+               "%llu; addresses without a slot %llu; addresses active at the end %zu\n",
+               (unsigned long long)c.kept_admitted[0], (unsigned long long)c.kept_admitted[1],
+               (unsigned long long)c.bytes_charged, (unsigned long long)c.addr_no_slot,
+               nodus_fair_adm_addr_active(nodus_witness_fair_adm(g_w), 0));
+        if (g_w->state_proof) {
+            nodus_state_proof_counters_t p = nodus_state_proof_service_counters(g_w->state_proof);
+            printf("  proof service: decoded %llu handed_off %llu refused_rate %llu refused_busy %llu\n",
+                   (unsigned long long)p.decoded, (unsigned long long)p.handed_off,
+                   (unsigned long long)p.refused_rate, (unsigned long long)p.refused_busy);
+        }
+        if (nodus_witness_read_svc_of(g_w)) {
+            nodus_read_svc_counters_t r = nodus_read_svc_counters(nodus_witness_read_svc_of(g_w));
+            printf("  read service: submitted %llu finished %llu refused_full %llu\n",
+                   (unsigned long long)r.submitted, (unsigned long long)r.finished,
+                   (unsigned long long)r.refused_full);
+        }
+    }
+out:
+    nodus_witness_state_proof_disable(g_w);
+    nodus_witness_read_svc_disable(g_w);
+    if (ipc) nodus_witness_ipc_free(ipc);
+    if (g_wl_node && g_wl_node->store_ready) nodus_cmt_store_release(&g_wl_node->store);
+    g_w->cmt_node = NULL;
+    nodus_witness_lb_kept_free(g_w);
+    free(g_wl_node);
+    lb_close(&g_wl_lb);
+    nodus_fair_adm_free(g_w->fair_adm);
+    sqlite3_close(g_w->db);
+    free(g_w);
+    rmrf(g_dir);
+    free(g_members);
+    for (int i = 0; i < WL_CLASSES; i++) free(g_wl_open[i].v);
+    if (atomic_load(&g_fail)) {
+        fprintf(stderr, "the run failed: the numbers above are not a measurement\n");
+        return 1;
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     opts_t o;
     if (parse(argc, argv, &o) != 0 ||
-        (strcmp(o.cmd, "legs") && strcmp(o.cmd, "load") && strcmp(o.cmd, "lightblock"))) {
+        (strcmp(o.cmd, "legs") && strcmp(o.cmd, "load") && strcmp(o.cmd, "lightblock") &&
+         strcmp(o.cmd, "wallets"))) {
         fprintf(stderr, "usage: %s legs --db PATH [--repeat N] [--grow-replay R]\n"
                 "       %s load [--mode split|combined] [--members N] [--active N] "
                 "[--strangers N] [--seconds T] [--db PATH] [--grow-replay R] "
                 "[--readers N] [--queue N] [--proof-readers N] [--proof-rate N] [--no-proofs]\n"
-                "       %s lightblock [--validators 7,32,128] [--replay 0,99998] [--repeat N]\n",
-                argv[0], argv[0], argv[0]);
+                "       %s lightblock [--validators 7,32,128] [--replay 0,99998] [--repeat N]\n"
+                "       %s wallets [--validators N] [--members N] [--db PATH] [--grow-replay R] "
+                "[--seconds T] [--recover T] [--attack-sessions N] [--crowd N] [--phases ABCDE] "
+                "[--stranger-proof-milli M] [--share-div D] [--readers N] [--queue N] "
+                "[--proof-readers N]\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     if (strcmp(o.cmd, "lightblock") == 0) return run_lightblock(&o);
+    if (strcmp(o.cmd, "wallets") == 0) return run_wallets(&o);
     return strcmp(o.cmd, "legs") == 0 ? run_legs(&o) : run_load(&o);
 }

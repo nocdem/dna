@@ -738,6 +738,18 @@ static int part_node_addr(const char *root, const uint8_t chain[32])
               "web is reset");
     }
 
+    /* (8d) a host that signed no record of its own has nothing to answer:
+     * the flag alone is taken away and put back, so the refusal has no other
+     * cause (the same call answered above and answers again below) */
+    memcpy(fp, id[0].node_id.bytes, 64);
+    W[0].have_own_rec = false;
+    web = 7;
+    CHECK(!nodus_p2p_host_node_addr(&W[0], fp, addr, &web) && web == 0,
+          "(8d) W1 without a signed record answers nothing for its own hash");
+    W[0].have_own_rec = true;
+    CHECK(nodus_p2p_host_node_addr(&W[0], fp, addr, &web) && web == 1,
+          "(8d) and answers again with it");
+
     /* (8d) the hash is the whole 64 bytes, and a record is looked up only
      * where it is held */
     memcpy(fp, id[0].node_id.bytes, 64);

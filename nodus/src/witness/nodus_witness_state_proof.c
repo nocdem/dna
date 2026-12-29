@@ -5,6 +5,7 @@
  */
 #include "witness/nodus_witness_state_proof.h"
 
+#include "witness/nodus_witness_handlers.h"      /* the strangers' byte charge */
 #include "witness/nodus_witness_host.h"          /* find_session_conn */
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_v2_produce.h"   /* nodus_witness_v2_tip_height */
@@ -876,6 +877,11 @@ typedef struct {
     int                         kind;
     uint8_t                     token[NODUS_SESSION_TOKEN_LEN];
     uint8_t                     pk[NODUS_PK_BYTES];
+    /* wallet node list plan 7.3: a stranger's answer is charged to the byte
+     * limits when it is delivered, with the address it was asked from */
+    uint8_t                     stranger;
+    uint8_t                     addr_set;
+    nodus_adm_addr_t            addr;
 } conn_tag_t;
 
 /* The identity of the asking connection: the transport's session generation
@@ -949,6 +955,16 @@ void nodus_witness_state_proof_handle_ex(nodus_witness_t *w,
                                          uint32_t txn_id, int64_t now_ns,
                                          unsigned keep_idle)
 {
+    nodus_witness_state_proof_handle_class(w, conn, payload, len, txn_id,
+                                           now_ns, keep_idle, keep_idle > 0);
+}
+
+void nodus_witness_state_proof_handle_class(nodus_witness_t *w,
+                                            struct nodus_tcp_conn *conn,
+                                            const uint8_t *payload, size_t len,
+                                            uint32_t txn_id, int64_t now_ns,
+                                            unsigned keep_idle, bool stranger)
+{
     int ec = 0;
     char em[96];
     if (!w || !conn || !payload) return;
@@ -965,6 +981,9 @@ void nodus_witness_state_proof_handle_ex(nodus_witness_t *w,
     conn_tag_t t;
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
+    t.stranger = stranger ? 1 : 0;
+    if (stranger)
+        t.addr_set = nodus_witness_requester_addr(conn, &t.addr) ? 1 : 0;
     if (nodus_state_proof_conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
     } else if (w->req_sess_pk && w->req_sess_token && w->host &&
@@ -1017,9 +1036,21 @@ static void deliver(void *user, void *tag, uint8_t *frame, size_t flen,
             c = nodus_state_proof_conn_alive(&t.id);
         }
         if (c) {
-            if (frame) nodus_tcp_send(c, frame, flen);
-            else send_error_to(c, t.txn, ec ? ec : NODUS_ERR_INTERNAL_ERROR,
-                               ec ? em : "internal error");
+            if (frame) {
+                nodus_tcp_send(c, frame, flen);
+                /* the size is known only now: a stranger's answer is charged
+                 * to the strangers' bytes and to its address's, for the
+                 * bytes that were sent (nodus_witness_handlers.h N-b). The
+                 * request was let in while the bucket held anything, so a
+                 * stranger gets at most the limit plus this answer for each
+                 * proof reader that is working. */
+                if (t.stranger)
+                    nodus_witness_adm_charge(w, t.addr_set ? &t.addr : NULL,
+                                             flen);
+            } else {
+                send_error_to(c, t.txn, ec ? ec : NODUS_ERR_INTERNAL_ERROR,
+                              ec ? em : "internal error");
+            }
         }
     }
     free(frame);

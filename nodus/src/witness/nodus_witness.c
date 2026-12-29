@@ -3486,6 +3486,9 @@ void nodus_witness_close(nodus_witness_t *witness) {
      * only; the reader threads that report to it were joined above). */
     nodus_fair_adm_free(witness->fair_adm);
     witness->fair_adm = NULL;
+    /* The kept light blocks (heap only; the loop is the only thread that
+     * reads them). */
+    nodus_witness_lb_kept_free(witness);
 
     if (witness->db) {
         sqlite3_close(witness->db);

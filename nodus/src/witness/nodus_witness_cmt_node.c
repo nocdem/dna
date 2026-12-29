@@ -48,6 +48,7 @@
 #include "witness/nodus_witness_v2_shadow.h"   /* HF-9 WP5: the shadow job */
 #endif
 #include "witness/nodus_witness_ss_worker.h"   /* state sync SS-1 producer */
+#include "witness/nodus_witness_handlers.h"    /* N-a: the kept light blocks */
 #include "nodus/nodus_chain_config.h"            /* nodus_chain_config_get_u64 (median rule) */
 
 #define LOG_TAG "CMT_NODE"
@@ -492,11 +493,13 @@ static void node_ledger_rolled_back(void *arg)
 
 /* The executor's after-block-saved hook (nodus_cmt_blockexec_t.
  * on_block_saved): fires on the witness loop after the COMMIT, the state save
- * and the pruning of a block, with no transaction open. Two node-local jobs
- * share the one slot, neither a consensus input:
+ * and the pruning of a block, with no transaction open. Three node-local jobs
+ * share the one slot, none a consensus input:
  *   - HF-9 WP5 shadow run (EVM builds; gated inside by `hf9_shadow`);
  *   - state sync SS-1 snapshot trigger (plan §5.1.4): returns before reading
- *     anything when `w->ss_worker` is NULL (snapshot_interval_epochs 0). */
+ *     anything when `w->ss_worker` is NULL (snapshot_interval_epochs 0);
+ *   - wallet node list N-a: the finished light block below the saved one is
+ *     built once and kept (nodus_witness_lb_keep_after_save). */
 static void node_block_saved(void *arg)
 {
     nodus_witness_t *w = (nodus_witness_t *)arg;
@@ -507,6 +510,12 @@ static void node_block_saved(void *arg)
     if (w && w->ss_worker) {
         (void)nodus_ss_worker_after_block(w);
     }
+    /* Wallet node list plan 7.3 N-a: keep the light block of the height
+     * below the block just saved (it is finished now). A third node-local
+     * job of this one slot: it only READS the block and state stores, writes
+     * nothing a block, vote or root reads, and returns nothing - a failure
+     * is logged inside and never reaches the block. */
+    nodus_witness_lb_keep_after_save(w);
 }
 
 /* The executor's block-time median rule (nodus_cmt_blockexec_t.

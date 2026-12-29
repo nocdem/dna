@@ -111,6 +111,47 @@
  *    negative height is CMT_FAULT; report_evidence records locally and
  *    refuses NULL.
  *
+ *  t_kept — the finished light blocks kept ready and what strangers and
+ *    members may take of them (wallet node list plan docs/plans/approved/
+ *    2026-12-29-wallet-node-list.md 7.3 N-a, N-b, N-c, N-e; 12.1 rows N1).
+ *    A real derived chain of 40 blocks is committed through the real host
+ *    pipeline; after each block the hook's job (nodus_witness_lb_keep, the
+ *    body of the block-saved hook) runs on a node SHELL (a bare
+ *    nodus_cmt_node_t with the block store of the same database and a test
+ *    wait clock) and the REAL handler (nodus_witness_handle_dnac) answers
+ *    under a reply capture for made-up connections (strangers: an address, no
+ *    key; members: a key the test planted into the fair admission):
+ *      K0 exactly the 32 newest FINISHED heights (8..39 of 40) are kept; the
+ *         33rd (7), the tip (40), h = 0 and a height above the store are not;
+ *      K1 for every length of the transaction number (0, 1, 23, 24, 255, 256,
+ *         65535, 65536, 2^31-1, 2^32-1) a kept frame is byte for byte the
+ *         present answer (nodus_witness_light_block_build) for the same
+ *         height, and its length is the one the admission charges; the block
+ *         kept for 39 is the CANONICAL one (it differs from what the node
+ *         said while 39 was the tip, whose seen commit has an absent
+ *         signature) and the light client decodes and verifies it;
+ *      K2 with the node-wide 4 builds used up (four builds of the tip served,
+ *         the fifth refused by the node-wide limit) ten kept heights and the
+ *         32nd are answered in the same instant, while the 33rd and the tip
+ *         are refused by that limit: a kept height takes no build;
+ *      K3 a stranger's request the strangers' bytes refuse (a kept block, or
+ *         the tip) starts no build and takes no build token: four members
+ *         then get their four builds and the fifth is refused by the node-wide
+ *         limit; a member's kept block is served while the strangers' bytes
+ *         are in debt; after the debt is paid the strangers are served again;
+ *      K4 one address over three sessions and three keys gets its two blocks
+ *         and is then refused for its share (not for the bytes), a second
+ *         address is served in the same instant, with nobody else asking the
+ *         first is served ABOVE its share and, right after, refused again;
+ *      K5 the hook's job fails for one height (its validator set row is gone):
+ *         the block is saved, that height is not kept, the others stay, the
+ *         present way answers it as before, and the next block is kept;
+ *      K6 nothing is kept (and what was kept is dropped) while the node
+ *         catches up, and kept again afterwards;
+ *      K7 with another database handle everything kept is dropped;
+ *      K8 N-c: a light block request weighs 10 of the session's 300 (30 in
+ *         10 s), the other methods keep their weight.
+ *
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
  * Compile flags: none beyond a default build (NODUS_WITNESS_INTERNAL_API
  * is set by the CMake target, as for test_v3_block_query). Environment:
@@ -158,6 +199,22 @@
  *     counter of store calls.
  *  6. Nothing here was RUN by its author (BUILDER: compile only). Every
  *     expectation is an expectation.
+ *  7. t_kept: the 4-builds limiter is the handler's file-static one, so the
+ *     cases use clocks 1000 s, 2000 s ... apart, each refilling it; a case
+ *     that runs less than a second after another would find it half empty.
+ *     The clock is the shell's `mono`, never real time. The fair admission is
+ *     refreshed from the committed storage sets once per second of THAT
+ *     clock: this fixture has none, so members planted by plant_members
+ *     survive only inside one second of it (every case that needs them stays
+ *     inside one second). The class buckets are made wide on purpose
+ *     (kept_limits): a stranger refused in K3/K4 is refused by the bytes or
+ *     the share, not by a class bucket (the messages are checked). The
+ *     tip's seen commit is signed by the TEST (as t_server). "Starts no build"
+ *     is shown by the count of builds the node-wide limiter still allows, not
+ *     by a counter of store reads. K7 shows the handle test of the kept
+ *     blocks; the check that a kept block is the predecessor of the next one
+ *     (a changed chain on the SAME handle) is code-read only: this fixture
+ *     has no second chain on one database.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -192,6 +249,8 @@
 #include "witness/nodus_witness_cmt_host.h"
 #include "witness/nodus_witness_cmt_app.h"
 #include "witness/nodus_witness_handlers.h"
+#include "witness/nodus_witness_cmt_node.h"      /* t_kept: a node shell        */
+#include "witness/nodus_witness_read_svc.h"      /* t_kept: the reply capture   */
 #include "server/nodus_server.h"
 #include "protocol/nodus_cbor.h"
 #include "protocol/nodus_tier2.h"
@@ -1033,6 +1092,558 @@ static int t_server(void)
     return 0;
 }
 
+/* ══ t_kept — the finished light blocks kept ready, and what strangers and
+ *    members may take of them (wallet node list plan 7.3 N-a .. N-e) ═════
+ *
+ * What it proves, how it can lie, what it leaves: the file header (t_kept).
+ * A real derived chain of 40 blocks is committed through the real host
+ * pipeline; after each block the hook's job (nodus_witness_lb_keep, the body
+ * of nodus_witness_lb_keep_after_save) runs on a node SHELL (a bare
+ * nodus_cmt_node_t holding the block store of the same database and a test
+ * wait clock), and the REAL handler (nodus_witness_handle_dnac, "dnac_light_
+ * block") answers under a reply capture for connections the test makes up:
+ * strangers have an address (client_bucket) and no key, members a key
+ * (peer_id) the test planted into the fair admission. */
+
+#define NS_PER_S 1000000000LL
+
+static int64_t g_kept_now;
+static int kept_mono(void *ctx, int64_t *out_ns)
+{
+    (void)ctx;
+    *out_ns = g_kept_now;
+    return CMT_OK;
+}
+
+/* the shell's store follows the database: a store reads its height when it
+ * is opened (so it is opened again after every block) */
+static int shell_refresh(nodus_cmt_node_t *n, sqlite3 *db)
+{
+    if (n->store_ready) nodus_cmt_store_release(&n->store);
+    n->store_ready = false;
+    if (nodus_cmt_store_init(&n->store, db, false) != CMT_OK) return -1;
+    n->store_ready = true;
+    return 0;
+}
+
+typedef struct {
+    int      code;           /* the error's code, 0 for an answer          */
+    char     msg[128];
+    uint8_t *frame;          /* the answer, malloc'd                       */
+    size_t   flen;
+} kans_t;
+
+/* one `dnac_light_block` request through the real handler */
+static int kept_ask(nodus_witness_t *w, nodus_tcp_conn_t *conn, uint64_t h,
+                    uint32_t txn, kans_t *r)
+{
+    uint8_t              req[512];
+    size_t               rl = 0;
+    nodus_read_capture_t cap;
+    nodus_tier2_msg_t    m;
+
+    memset(r, 0, sizeof(*r));
+    if (nodus_dnac_light_block_request_encode(txn, TOKEN, h, req, sizeof(req),
+                                              &rl) != 0)
+        return -1;
+    nodus_read_capture_begin(&cap);
+    nodus_witness_handle_dnac(w, conn, req, rl, "dnac_light_block", txn);
+    nodus_read_capture_end();
+    if (cap.n != 1) {
+        nodus_read_capture_free(&cap);
+        return -1;
+    }
+    memset(&m, 0, sizeof(m));
+    if (nodus_t2_decode(cap.frames[0].data, cap.frames[0].len, &m) != 0) {
+        nodus_read_capture_free(&cap);
+        return -1;
+    }
+    if (m.type == 'e') {
+        r->code = m.error_code;
+        snprintf(r->msg, sizeof(r->msg), "%s", m.error_msg);
+    } else {
+        r->frame = malloc(cap.frames[0].len);
+        if (r->frame) {
+            memcpy(r->frame, cap.frames[0].data, cap.frames[0].len);
+            r->flen = cap.frames[0].len;
+        }
+    }
+    nodus_t2_msg_free(&m);
+    nodus_read_capture_free(&cap);
+    return 0;
+}
+
+static void kans_free(kans_t *r)
+{
+    free(r->frame);
+    memset(r, 0, sizeof(*r));
+}
+
+/* the answer of the present way (the build), for a transaction number */
+static int present_frame(nodus_cmt_store_t *store, uint64_t h, uint32_t txn,
+                         uint8_t **frame, size_t *flen)
+{
+    uint8_t req[512];
+    size_t  rl = 0;
+    int     ecode = 0;
+    char    emsg[128];
+
+    if (nodus_dnac_light_block_request_encode(txn, TOKEN, h, req, sizeof(req),
+                                              &rl) != 0)
+        return -1;
+    return nodus_witness_light_block_build(store, req, rl, txn, frame, flen,
+                                           &ecode, emsg, sizeof(emsg));
+}
+
+/* the limits of a case: the light block buckets wide (the cases are about
+ * bytes, the 4 builds and the address, not about the class buckets), the
+ * strangers' bytes and the address's as given (0 = off) */
+static void kept_limits(nodus_adm_limits_t *l, int64_t bytes_per_sec,
+                        int64_t bytes_burst, int64_t addr_per_sec,
+                        int64_t addr_burst, uint32_t table)
+{
+    nodus_adm_limits_default(l);
+    for (int k = 0; k < NODUS_ADM_KINDS; k++) {
+        l->kind[k].member_interval_ns = 1000000;
+        l->kind[k].member_burst = 100;
+        if (l->kind[k].stranger_interval_ns) {
+            l->kind[k].stranger_interval_ns = 1000000;
+            l->kind[k].stranger_burst = 100;
+        }
+        l->kind[k].key_interval_ns = 1000000;
+        l->kind[k].key_burst = 50;
+    }
+    l->stranger_bytes_per_sec = bytes_per_sec;
+    l->stranger_bytes_burst   = bytes_burst;
+    l->addr.bytes_per_sec     = addr_per_sec;
+    l->addr.bytes_burst       = addr_burst;
+    l->addr.proof_interval_ns = 0;
+    l->addr.rows_interval_ns  = 0;
+    l->addr.table             = table;
+}
+
+static nodus_tcp_conn_t *stranger_conn(uint8_t d)
+{
+    nodus_tcp_conn_t *c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->client_bucket_set = true;
+    c->client_bucket.family = 4;
+    c->client_bucket.key[0] = 203; c->client_bucket.key[2] = 113;
+    c->client_bucket.key[3] = d;
+    return c;
+}
+
+static nodus_tcp_conn_t *member_conn(uint8_t d)
+{
+    nodus_tcp_conn_t *c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->peer_id_set = true;
+    memset(c->peer_id.bytes, d, sizeof(c->peer_id.bytes));
+    return c;
+}
+
+/* the members' keys of a case, planted the way the chain would: the admission
+ * is refreshed once (it reads the committed sets, none here), then the
+ * members are set; everything of the case runs at this one second */
+static int plant_members(nodus_witness_t *w, int64_t now, const uint8_t *ds,
+                         size_t n)
+{
+    uint8_t fps[8][64];
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (!a || n > 8) return -1;
+    (void)nodus_witness_fair_adm_refresh(w, now);
+    for (size_t i = 0; i < n; i++) memset(fps[i], ds[i], 64);
+    return nodus_fair_adm_set_members(a, (const uint8_t (*)[64])fps, n);
+}
+
+static int is_answer(const kans_t *r, uint64_t want_h)
+{
+    uint64_t       h = 0;
+    const uint8_t *lb = NULL;
+    size_t         n = 0;
+    return r->code == 0 && r->frame &&
+           nodus_dnac_light_block_decode(r->frame, r->flen, &h, &lb, &n) == 0 &&
+           h == want_h && n > 0;
+}
+
+static int t_kept(void)
+{
+    gfx_t                  g;
+    exec_t                 x;
+    nodus_cmt_node_t      *shell = calloc(1, sizeof(*shell));
+    cmt_light_block_buf_t *buf = cmt_light_block_buf_new();
+    nodus_adm_limits_t     lim;
+    nodus_fair_adm_t      *adm;
+    kans_t                 r;
+    uint8_t                req[512];
+    size_t                 rl = 0, L = 0;
+    uint8_t               *f = NULL, *f2 = NULL;
+    size_t                 fl = 0, fl2 = 0;
+    uint8_t               *tip39 = NULL;
+    size_t                 tip39_len = 0;
+    int                    rc = 1;
+
+    CHECK(shell != NULL && buf != NULL, "allocations");
+    CHECK(gfx_open(&g, "kept") == 0, "fixture opens");
+    CHECK(exec_init(&x, &g) == 0, "executor initialises");
+    g.w->cmt_node = shell;
+    shell->mono = kept_mono;
+    g_kept_now = 10LL * 1000000000LL;
+
+    /* 40 blocks; after each one the hook's job. At height 39 the seen commit
+     * of the tip is made to differ from the canonical one that block 40 will
+     * carry: its first signature is ABSENT. The present answer for 39 as the
+     * tip is kept apart, to be compared with what is kept for 39 later. */
+    for (int64_t h = 1; h <= 40; h++) {
+        CHECK(commit_height(&x, h, 0) == 0, "an empty block commits");
+        if (h == 39) {
+            CHECK(exec_make_last_commit(&x, 39, &x.bid) == 0, "commit 39");
+            /* the library's own absent entry (types/block.go:620-626): flag
+             * Absent, no address, no signature, the zero time that
+             * ValidateBasic demands (block.go:671-679) */
+            cmt_new_commit_sig_absent(&x.last_commit.signatures[0]);
+            CHECK(nodus_cmt_bs_save_seen_commit(x.store, 39, &x.last_commit,
+                                                x.save_scratch, x.save_cap)
+                      == CMT_OK, "seen commit of 39 with an absent signature");
+            CHECK(present_frame(x.store, 39, 7, &tip39, &tip39_len) == 0,
+                  "the present answer for 39 as the TIP (its seen commit)");
+        }
+        CHECK(shell_refresh(shell, g.w->db) == 0, "the shell's store follows");
+        CHECK(nodus_witness_lb_keep(g.w, &shell->store, false) == 0,
+              "the hook's job keeps the finished height");
+    }
+    /* the tip of 40 has a real signed seen commit (as t_server) */
+    CHECK(exec_make_last_commit(&x, 40, &x.bid) == 0 &&
+          nodus_cmt_bs_save_seen_commit(x.store, 40, &x.last_commit,
+                                        x.save_scratch, x.save_cap) == CMT_OK,
+          "the tip's seen commit is signed");
+    CHECK(shell_refresh(shell, g.w->db) == 0 && nodus_cmt_bs_height(&shell->store) == 40,
+          "the shell sees height 40");
+
+    /* the number the admission's burst is made for is the codec's bound */
+    CHECK(cmt_pb_light_block_upper_bound(CMT_VALSET_MAX, CMT_VALSET_MAX) ==
+              (size_t)NODUS_ADM_LIGHT_BLOCK_LARGEST,
+          "K0: the largest light block (949 929 bytes) is the codec's bound");
+
+    /* ── K0. exactly the 32 newest FINISHED heights, 8 .. 39 ─────────── */
+    CHECK(nodus_witness_lb_kept_count(g.w) == (size_t)NODUS_LB_KEPT_MAX,
+          "K0: 32 entries are kept");
+    for (uint64_t h = 0; h <= 41; h++) {
+        const bool want = h >= 8 && h <= 39;
+        const nodus_lb_kept_entry_t *e;
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, h, req, sizeof(req),
+                                                    &rl) == 0, "request");
+        e = nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L);
+        CHECK((e != NULL) == want,
+              "K0: heights 8..39 are kept; 7 (the 33rd), the tip 40, 0 (the "
+              "newest) and 41 (above the store) are not");
+        CHECK(!e || nodus_witness_lb_kept_height(e) == h, "K0: the entry is that height");
+    }
+
+    /* ── K1. the bytes are those of the present answer, whatever the number ─ */
+    {
+        static const uint32_t txns[] = { 0, 1, 23, 24, 255, 256, 65535, 65536,
+                                         0x7FFFFFFFu, 0xFFFFFFFFu };
+        static const uint64_t hs[] = { 8, 20, 39 };
+        for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++)
+            for (size_t j = 0; j < sizeof(txns) / sizeof(txns[0]); j++) {
+                const nodus_lb_kept_entry_t *e;
+                size_t want_len = 0;
+                CHECK(nodus_dnac_light_block_request_encode(txns[j], TOKEN, hs[i],
+                          req, sizeof(req), &rl) == 0, "request");
+                e = nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, txns[j],
+                                               &want_len);
+                CHECK(e != NULL, "K1: kept");
+                CHECK(nodus_witness_lb_kept_frame(e, txns[j], &f, &fl) == 0 &&
+                      present_frame(&shell->store, hs[i], txns[j], &f2, &fl2) == 0,
+                      "K1: both frames");
+                CHECK(fl == fl2 && fl == want_len && memcmp(f, f2, fl) == 0,
+                      "K1: the kept frame is byte for byte the present answer, "
+                      "its length is the one admission charged, for every "
+                      "length of the transaction number");
+                free(f); free(f2); f = f2 = NULL;
+            }
+    }
+    /* the kept block of 39 is the CANONICAL one: it is not what the node said
+     * when 39 was the tip, and it is a block the light client verifies */
+    {
+        const nodus_lb_kept_entry_t *e;
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 39, req, sizeof(req),
+                                                    &rl) == 0 &&
+              (e = nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L)) != NULL &&
+              nodus_witness_lb_kept_frame(e, 7, &f, &fl) == 0, "kept 39");
+        CHECK(fl != tip39_len || memcmp(f, tip39, fl) != 0,
+              "K1: what is kept for 39 differs from the answer given while 39 "
+              "was the tip (the seen commit had an absent signature)");
+        if (check_lb(f, fl, 39, g.chain32, (size_t)N_KEYS, buf) != 0) return 1;
+        free(f); f = NULL;
+    }
+
+    /* ── K2. kept heights are outside the 4 builds and the strangers' ──────
+     * class bucket; the tip and the 33rd height are not ───────────────── */
+    {
+        nodus_tcp_conn_t *s = stranger_conn(1);
+        int built = 0, kept = 0;
+        CHECK(s != NULL, "alloc");
+        kept_limits(&lim, 0, 0, 0, 0, 0);          /* bytes and share off */
+        CHECK(nodus_witness_fair_adm_configure(g.w, &lim) == 0, "limits");
+        adm = nodus_witness_fair_adm(g.w);
+        g_kept_now = 1000LL * 1000000000LL;
+        for (int i = 0; i < 4; i++) {
+            CHECK(kept_ask(g.w, s, 0, (uint32_t)(10 + i), &r) == 0, "ask");
+            if (is_answer(&r, 40)) built++;
+            kans_free(&r);
+        }
+        CHECK(built == 4, "K2: four builds of the tip are served");
+        CHECK(kept_ask(g.w, s, 0, 20, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED &&
+              strstr(r.msg, "light block rate limit") != NULL,
+              "K2: the fifth build is refused by the node-wide 4 builds");
+        kans_free(&r);
+        for (uint64_t h = 30; h <= 39; h++) {
+            CHECK(kept_ask(g.w, s, h, (uint32_t)(100 + h), &r) == 0, "ask");
+            if (is_answer(&r, h)) kept++;
+            kans_free(&r);
+        }
+        CHECK(kept == 10, "K2: ten kept heights are answered in the same instant "
+              "the build limit is used up (not one of them took a build)");
+        CHECK(kept_ask(g.w, s, 8, 200, &r) == 0 && is_answer(&r, 8),
+              "K2: the 32nd height (8) is kept");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, s, 7, 201, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED,
+              "K2: the 33rd height (7) is built, and the build limit is used up");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, s, 40, 202, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED,
+              "K2: the tip is built, and the build limit is used up");
+        kans_free(&r);
+        CHECK(nodus_fair_adm_counters(adm).kept_admitted[NODUS_ADM_STRANGER] == 11,
+              "K2: eleven kept answers were counted as strangers'");
+        free(s);
+    }
+
+    /* ── K3. N-b: a request the bytes refuse starts no build; a member is
+     * served while they are used up; after a second they are back ──────── */
+    {
+        nodus_tcp_conn_t *s1 = stranger_conn(1), *s2 = stranger_conn(2);
+        nodus_tcp_conn_t *m[5];
+        const uint8_t ds[5] = { 0x11, 0x12, 0x13, 0x14, 0x15 };
+        int served = 0;
+        for (int i = 0; i < 5; i++) m[i] = member_conn(ds[i]);
+        CHECK(s1 && s2 && m[0] && m[1] && m[2] && m[3] && m[4], "alloc");
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 39, req, sizeof(req),
+                                                    &rl) == 0 &&
+              nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) != NULL,
+              "the size of a kept frame");
+        /* the strangers' bytes: a frame a second, a burst of two frames; the
+         * address share is off */
+        kept_limits(&lim, (int64_t)L, (int64_t)L * 2, 0, 0, 0);
+        CHECK(nodus_witness_fair_adm_configure(g.w, &lim) == 0, "limits");
+        adm = nodus_witness_fair_adm(g.w);
+        g_kept_now = 2000LL * 1000000000LL;
+        CHECK(plant_members(g.w, g_kept_now, ds, 5) == 0, "members");
+        CHECK(kept_ask(g.w, s1, 39, 7, &r) == 0 && is_answer(&r, 39),
+              "K3: a stranger's kept block that fits the bytes is served");
+        kans_free(&r);
+        /* five more frames are charged as if readers had built them (rows and
+         * proofs are charged after the build): the strangers are in debt */
+        nodus_witness_adm_charge(g.w, NULL, (uint64_t)L * 5);
+        CHECK(kept_ask(g.w, s2, 38, 8, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED &&
+              strstr(r.msg, "byte limit") != NULL,
+              "K3: the next kept block is refused by the strangers' bytes");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, s2, 0, 9, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED &&
+              strstr(r.msg, "byte limit") != NULL,
+              "K3: a stranger's request for the tip is refused by the bytes too");
+        kans_free(&r);
+        /* that refusal started no build and took no build token: the four
+         * builds are all still there for the members */
+        for (int i = 0; i < 5; i++) {
+            CHECK(kept_ask(g.w, m[i], 0, (uint32_t)(30 + i), &r) == 0, "ask");
+            if (i < 4)
+                CHECK(is_answer(&r, 40), "K3: a member's build is served while the "
+                      "strangers' bytes are used up (4 of 4: the refused stranger "
+                      "took none)");
+            else
+                CHECK(r.code == NODUS_ERR_RATE_LIMITED &&
+                      strstr(r.msg, "light block rate limit") != NULL,
+                      "K3: the fifth build is the node-wide limit's");
+            if (i < 4) served++;
+            kans_free(&r);
+        }
+        CHECK(served == 4, "K3: four members served");
+        CHECK(kept_ask(g.w, m[0], 20, 40, &r) == 0 && is_answer(&r, 20),
+              "K3: a member's kept block is served while the strangers' bytes are used up");
+        kans_free(&r);
+        CHECK(nodus_fair_adm_counters(adm).kept_admitted[NODUS_ADM_MEMBER] == 1 &&
+              nodus_fair_adm_counters(adm).refused_bytes[NODUS_ADM_LIGHT_BLOCK] == 2,
+              "K3: counted by reason and class");
+        /* afterwards normal again: the debt of 6 frames (6 s at one frame a
+         * second) is paid after 6 s and the bucket holds its burst of two */
+        g_kept_now += 6 * NS_PER_S;
+        CHECK(kept_ask(g.w, s2, 38, 41, &r) == 0 && is_answer(&r, 38),
+              "K3: six seconds later the strangers' bytes are back");
+        kans_free(&r);
+        free(s1); free(s2);
+        for (int i = 0; i < 5; i++) free(m[i]);
+    }
+
+    /* ── K4. N-e: one address over many sessions and keys; another address
+     * is served; idle, the first is served above its share ─────────────── */
+    {
+        nodus_tcp_conn_t *a1 = stranger_conn(7), *a2 = stranger_conn(7),
+                         *a3 = stranger_conn(7), *b = stranger_conn(8);
+        /* three sessions of one address, three different keys */
+        memset(a1->peer_id.bytes, 0x61, 64); a1->peer_id_set = true;
+        memset(a2->peer_id.bytes, 0x62, 64); a2->peer_id_set = true;
+        memset(a3->peer_id.bytes, 0x63, 64); a3->peer_id_set = true;
+        CHECK(a1 && a2 && a3 && b, "alloc");
+        /* all strangers' bytes: plenty (10 frames a second); an address: two
+         * and a half frames of burst, one frame a second */
+        kept_limits(&lim, (int64_t)L * 10, (int64_t)L * 10, (int64_t)L,
+                    (int64_t)L * 5 / 2, 64);
+        CHECK(nodus_witness_fair_adm_configure(g.w, &lim) == 0, "limits");
+        adm = nodus_witness_fair_adm(g.w);
+        g_kept_now = 3000LL * 1000000000LL;
+        CHECK(kept_ask(g.w, a1, 39, 1, &r) == 0 && is_answer(&r, 39), "K4: first");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, a2, 38, 2, &r) == 0 && is_answer(&r, 38), "K4: second, another key");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, a3, 37, 3, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED &&
+              strstr(r.msg, "share") != NULL,
+              "K4: the third session of the SAME address is refused for its share "
+              "(not for the strangers' bytes: there is room)");
+        kans_free(&r);
+        CHECK(kept_ask(g.w, b, 37, 4, &r) == 0 && is_answer(&r, 37),
+              "K4: a second address gets its answer in the same instant");
+        kans_free(&r);
+        /* the strangers' bucket (3 frames = 0.3 s of bytes) is full again at
+         * +0.4 s although the first address's own share is not: served above
+         * its share, counted */
+        g_kept_now += 4 * NS_PER_S / 10;
+        CHECK(kept_ask(g.w, a3, 36, 5, &r) == 0 && is_answer(&r, 36),
+              "K4: with nobody else asking the first address is served above its share");
+        kans_free(&r);
+        CHECK(nodus_fair_adm_counters(adm).over_share_served[NODUS_ADM_LIGHT_BLOCK] == 1,
+              "K4: counted as above its share");
+        CHECK(kept_ask(g.w, a1, 35, 6, &r) == 0 && r.code == NODUS_ERR_RATE_LIMITED &&
+              strstr(r.msg, "share") != NULL,
+              "K4: and at once after it the node is not idle: refused again");
+        kans_free(&r);
+        free(a1); free(a2); free(a3); free(b);
+    }
+
+    /* ── K5. the hook's job fails: the block is saved, the height is not
+     * kept, the other heights stay, the next block is kept ──────────────── */
+    {
+        nodus_tcp_conn_t *s = stranger_conn(9);
+        CHECK(s != NULL, "alloc");
+        CHECK(commit_height(&x, 41, 0) == 0, "block 41 commits");
+        CHECK(nodus_cmt_store_delete(x.store, true, "validatorsKey:40") == CMT_OK,
+              "the validator set row of 40 is deleted");
+        CHECK(shell_refresh(shell, g.w->db) == 0 &&
+              nodus_cmt_bs_height(&shell->store) == 41, "the shell sees height 41");
+        CHECK(nodus_witness_lb_keep(g.w, &shell->store, false) != 0,
+              "K5: the job reports that 40 could not be built");
+        CHECK(nodus_cmt_bs_height(&shell->store) == 41,
+              "K5: the block itself is saved");
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 40, req, sizeof(req),
+                                                    &rl) == 0 &&
+              nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) == NULL,
+              "K5: 40 is not kept");
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 39, req, sizeof(req),
+                                                    &rl) == 0 &&
+              nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) != NULL,
+              "K5: 39 is still kept");
+        CHECK(nodus_witness_lb_kept_count(g.w) == 31,
+              "K5: 9..39 are kept (8 left the window)");
+        kept_limits(&lim, 0, 0, 0, 0, 0);
+        CHECK(nodus_witness_fair_adm_configure(g.w, &lim) == 0, "limits");
+        g_kept_now = 4000LL * 1000000000LL;
+        CHECK(kept_ask(g.w, s, 40, 9, &r) == 0 && r.code == NODUS_ERR_NOT_FOUND &&
+              strcmp(r.msg, "validator set not held") == 0,
+              "K5: the present way answers 40 exactly as before");
+        kans_free(&r);
+        CHECK(commit_height(&x, 42, 0) == 0 && shell_refresh(shell, g.w->db) == 0 &&
+              nodus_witness_lb_keep(g.w, &shell->store, false) == 0,
+              "K5: the next block is kept again");
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 41, req, sizeof(req),
+                                                    &rl) == 0 &&
+              nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) != NULL,
+              "K5: 41 is kept");
+        free(s);
+    }
+
+    /* ── K6. nothing is kept while the node catches up ──────────────────── */
+    CHECK(nodus_witness_lb_keep(g.w, &shell->store, true) == 0 &&
+          nodus_witness_lb_kept_count(g.w) == 0,
+          "K6: catching up: everything is dropped");
+    CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 39, req, sizeof(req),
+                                                &rl) == 0 &&
+          nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) == NULL,
+          "K6: and nothing is answered from memory");
+    CHECK(nodus_witness_lb_keep(g.w, &shell->store, false) == 0 &&
+          nodus_witness_lb_kept_count(g.w) == 1,
+          "K6: afterwards only the newest finished height is kept");
+
+    /* ── K7. a replaced database handle: nothing of the old chain stays ──── */
+    {
+        sqlite3           *db2 = NULL;
+        nodus_cmt_store_t *st2 = calloc(1, sizeof(*st2));
+        const char        *path = sqlite3_db_filename(g.w->db, "main");
+        CHECK(st2 != NULL, "alloc");
+        CHECK(nodus_witness_lb_keep(g.w, &shell->store, false) == 0, "refill");
+        CHECK(nodus_dnac_light_block_request_encode(7, TOKEN, 41, req, sizeof(req),
+                                                    &rl) == 0, "request");
+        CHECK(nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) != NULL,
+              "K7: 41 is kept before the handle changes");
+        CHECK(path && sqlite3_open_v2(path, &db2, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+              nodus_cmt_store_init(st2, db2, false) == CMT_OK, "a second handle");
+        CHECK(nodus_witness_lb_keep(g.w, st2, false) == 0 &&
+              nodus_witness_lb_kept_count(g.w) == 1,
+              "K7: with another handle all that was kept is dropped, one is kept anew");
+        CHECK(nodus_witness_lb_kept_find(g.w, &shell->store, req, rl, 7, &L) == NULL,
+              "K7: the old handle's store is not answered from the new entries");
+        nodus_cmt_store_release(st2);
+        free(st2);
+        sqlite3_close(db2);
+    }
+
+    /* ── K8. N-c: a light block request costs 10 of the session's 300 ────── */
+    {
+        nodus_session_t *s = calloc(1, sizeof(*s));
+        int n = 0;
+        CHECK(s != NULL, "alloc");
+        CHECK(nodus_chain_request_units("dnac_light_block", 100) == 10 &&
+              NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS == 10,
+              "K8: a light block request weighs 10");
+        CHECK(nodus_chain_request_units("dnac_state_proof", 100) == 1 &&
+              nodus_chain_request_units("dnac_storage_rows", 100) == 1 &&
+              nodus_chain_request_units("dnac_spend", 4627 * 3) == 3 &&
+              nodus_chain_request_units(NULL, 0) == 1,
+              "K8: the others keep their weight (spend by size)");
+        for (int i = 0; i < 100; i++)
+            if (nodus_session_chain_charge(
+                    s, nodus_chain_request_units("dnac_light_block", 60), 1000))
+                n++;
+        CHECK(n == 30, "K8: a session gets 30 light block requests in 10 s");
+        CHECK(nodus_session_chain_charge(s, 1, 1000 + NODUS_CHAIN_RATE_WINDOW_MS),
+              "K8: and the window opens again after 10 s");
+        free(s);
+    }
+    rc = 0;
+
+    free(tip39);
+    cmt_light_block_buf_free(buf);
+    exec_free(&x);
+    if (shell->store_ready) nodus_cmt_store_release(&shell->store);
+    g.w->cmt_node = NULL;
+    nodus_fair_adm_free(g.w->fair_adm);
+    g.w->fair_adm = NULL;
+    nodus_witness_lb_kept_free(g.w);
+    free(shell);
+    gfx_close(&g);
+    return rc;
+}
+
 /* ══ t_client_net — the client's network half over a socketpair ═══════
  *
  * What it proves, how it can lie, what it leaves: the file header
@@ -1754,6 +2365,7 @@ int main(void)
         int (*fn)(void);
     } cases[] = {
         { "server",          t_server },
+        { "kept",            t_kept },
         { "client_net",      t_client_net },
         { "limiter",        t_limiter },
         { "decoder",         t_decoder },

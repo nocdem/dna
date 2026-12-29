@@ -107,6 +107,14 @@ uint32_t nodus_chain_spend_units(size_t len) {
     return (uint32_t)units;
 }
 
+uint32_t nodus_chain_request_units(const char *method, size_t len) {
+    if (!method) return 1;
+    if (strcmp(method, "dnac_spend") == 0) return nodus_chain_spend_units(len);
+    if (strcmp(method, "dnac_light_block") == 0)
+        return NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS;
+    return 1;
+}
+
 bool nodus_session_chain_charge(nodus_session_t *sess, uint32_t units,
                                 uint64_t now_ms) {
     if (now_ms - sess->chain_window_start_ms >= NODUS_CHAIN_RATE_WINDOW_MS) {
@@ -1166,15 +1174,15 @@ static void dispatch_t2(nodus_server_t *srv, nodus_session_t *sess,
      *
      * Front door (decision 2026-10-14-kurultay-20-summary.md, simple
      * version): every chain method is charged to the session's budget
-     * first — dnac_spend by its size, any other one unit — and refused
+     * first — dnac_spend by its size, dnac_light_block 10 units (wallet node
+     * list plan 7.3 N-c), any other one unit — and refused
      * RATE_LIMITED, not forwarded, when it does not fit. Then
      * dnac_cc_collect from any identity but this node's own is refused (the
      * witness keeps its own check, nodus_witness_cc_collect_start). The
      * frame payload length stands in for the tx length: core's T2 decode
      * does not expose the `tx` argument, and the payload holds it. */
     if (nodus_chain_method_routed(msg.method)) {
-        uint32_t units = strcmp(msg.method, "dnac_spend") == 0
-                       ? nodus_chain_spend_units(len) : 1;
+        uint32_t units = nodus_chain_request_units(msg.method, len);
         if (!nodus_session_chain_charge(sess, units, nodus_time_mono_ms())) {
             size_t rlen = 0;
             nodus_t2_error(msg.txn_id, NODUS_ERR_RATE_LIMITED,
