@@ -12,6 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openLightStore, readStoredLock, lightDatabaseName, LightStoreError } from '../src/nodus/light-store.js';
+import { fakeIndexedDB } from './nodus-light-harness.js';
 
 const CHAIN = 'cd'.repeat(32);
 const bytes = (...v) => Uint8Array.from(v);
@@ -68,4 +69,32 @@ test('a saved wallet without IndexedDB is an error, and a missing database is no
   await assert.rejects(openLightStore({ chainId: CHAIN, saved: true, buildClearNumber: 1, indexedDB: null }), /no IndexedDB/);
   assert.deepEqual(await readStoredLock({ chainId: CHAIN, indexedDB: null }), { total: 0, uncleared: 0 });
   await assert.rejects(openLightStore({ chainId: CHAIN, buildClearNumber: 1 }), LightStoreError);
+});
+
+// With the IndexedDB STAND-IN of the harness (in memory; it counts the connections
+// it opens and closes): what it can show about the store's own code.
+test('the store closes its connection when reading it fails, and reads no lock into existence', async () => {
+  const idb = fakeIndexedDB();
+  idb.log.failTransaction = true;                      // a database whose transactions cannot be made
+  await assert.rejects(openLightStore({ chainId: CHAIN, saved: true, buildClearNumber: 1, indexedDB: idb }), /no transaction/);
+  assert.equal(idb.log.opened, 1);
+  assert.equal(idb.log.closed, 1, 'the connection was closed, not left open');
+  // a lock is read from a database that is not there without creating one
+  const fresh = fakeIndexedDB();
+  assert.deepEqual(await readStoredLock({ chainId: CHAIN, indexedDB: fresh }), { total: 0, uncleared: 0 });
+  assert.equal(fresh.dbs.size, 0, 'no database was created');
+  assert.equal(fresh.log.created, 0);
+});
+
+test('the lock is read from the rows of a stored database without the module', async () => {
+  const idb = fakeIndexedDB();
+  const s = await openLightStore({ chainId: CHAIN, saved: true, buildClearNumber: 1, indexedDB: idb });
+  await s.putRecord(1, bytes(1));
+  s.close();
+  assert.deepEqual(await readStoredLock({ chainId: CHAIN, indexedDB: idb }), { total: 1, uncleared: 1 });
+  const again = await openLightStore({ chainId: CHAIN, saved: true, buildClearNumber: 1, indexedDB: idb });
+  await again.clearRecords(5);
+  again.close();
+  assert.deepEqual(await readStoredLock({ chainId: CHAIN, indexedDB: idb }), { total: 1, uncleared: 0 });
+  assert.equal(idb.log.opened, idb.log.closed, 'no connection is left open');
 });

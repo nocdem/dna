@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { R, S, RES, CLEAR } from '../src/nodus/light.js';
+import { R, S, RES, CLEAR, MODULE_MAX_SESSIONS } from '../src/nodus/light.js';
 
 const c = readFileSync(new URL('../crypto/nodus-light-wasm.c', import.meta.url), 'utf8');
 const define = (prefix, name) => {
@@ -24,13 +24,35 @@ for (const [label, prefix, table] of [['NL_R_', 'NL_R_', R], ['NL_S_', 'NL_S_', 
   });
 }
 
-test('every export of the module is in the build script and the other way round', () => {
+// The two arrays of the build script (exports_common, exports_test), read as the
+// script writes them, against the EMSCRIPTEN_KEEPALIVE functions of the C file,
+// in BOTH directions; and the test-only ones must lie inside #ifdef
+// NODUS_LIGHT_TEST (a test export in the shipped module is what the script's
+// symbol check exists to catch, this is the same fact from the source).
+function scriptArray(sh, name) {
+  const m = new RegExp(`^${name}=\\(([^)]*)\\)`, 'm').exec(sh);
+  assert.ok(m, `the array ${name} is not in the build script`);
+  return m[1].replace(/#[^\n]*/g, ' ').split(/\s+/).filter(Boolean);
+}
+const keepalive = text => [...text.matchAll(/EMSCRIPTEN_KEEPALIVE[^\n(]*?\b(nl_[a-z_0-9]+)\(/g)].map(m => m[1]);
+
+test('the export lists of the build script are the C file\'s EMSCRIPTEN_KEEPALIVE functions, both ways', () => {
   const sh = readFileSync(new URL('../scripts/build-nodus-light-wasm.sh', import.meta.url), 'utf8');
-  const exported = [...c.matchAll(/EMSCRIPTEN_KEEPALIVE[^\n(]*?\b(nl_[a-z_0-9]+)\(/g)].map(m => m[1]).sort();
-  const listed = [...sh.matchAll(/\bnl_[a-z_0-9]+\b/g)].map(m => m[0]);
-  for (const name of exported) assert.ok(listed.includes(name), `${name} is exported by the C file but not listed in the build script`);
+  const common = scriptArray(sh, 'exports_common').filter(n => n.startsWith('nl_'));
+  const testOnly = scriptArray(sh, 'exports_test');
+  const inC = keepalive(c);
+  // everything the script lists exists in the C file
+  for (const name of [...common, ...testOnly]) assert.ok(inC.includes(name), `${name} is listed by the script but is not an export of the C file`);
+  // everything the C file exports is listed
+  for (const name of inC) assert.ok(common.includes(name) || testOnly.includes(name), `${name} is exported by the C file but not listed by the script`);
+  // the test-only ones are inside the test #ifdef, the shipped ones are not
+  const tests = c.slice(c.indexOf('#ifdef NODUS_LIGHT_TEST\n/* nl_test_allow_local'));
+  const tail = tests.slice(0, tests.indexOf('#endif'));
+  for (const name of testOnly) assert.ok(keepalive(tail).includes(name), `${name} is test-only but outside #ifdef NODUS_LIGHT_TEST`);
+  for (const name of common) assert.ok(!keepalive(tail).includes(name), `${name} is shipped but inside the test block`);
 });
 
-test('the number of sessions of a module is the one light.js plans with', () => {
-  assert.equal(Number(/^#define\s+NL_MAX_SESS\s+(\d+)u/m.exec(c)?.[1]), 12);
+test('the session limit light.js plans with is the C file\'s', () => {
+  const inC = Number(/^#define\s+NL_MAX_SESS\s+(\d+)u/m.exec(c)?.[1]);
+  assert.equal(MODULE_MAX_SESSIONS, inC);
 });

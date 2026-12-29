@@ -159,6 +159,16 @@ int qgp_platform_random(uint8_t *buf, size_t len)
 #define NL_R_TOO_OLD   (-10)   /* a starting block 48 h old or older         */
 #define NL_R_AHEAD     (-11)   /* a block 10 s or more ahead of the clock    */
 #define NL_R_NOT_ENOUGH (-12)  /* fewer than two nodes agree                 */
+#define NL_R_LOCK_UNSAVED (-21) /* the client is locked and its attack record
+                                  is NOT in the store: it is not freed        */
+#define NL_R_ATTACK    (-22)   /* a header fetch for a proof found two signed
+                                  histories (or the client is locked): the
+                                  page does what it does for NL_S_ATTACK      */
+#define NL_R_DIVERGE   (-23)   /* a header fetch ended on other proposer
+                                  priorities: nl_res RES_PRIMARY / RES_WITNESS
+                                  name the pair                               */
+#define NL_R_OLDER_GEN (-24)   /* the node names a LOWER rule-set generation
+                                  than this build knows: no mark, not "newer"  */
 
 /* The codes of nl_step. */
 #define NL_S_NO_CLIENT   (-1)
@@ -203,6 +213,10 @@ int qgp_platform_random(uint8_t *buf, size_t len)
 #define RES_PROOF_H      18    /* nl_proof_height                             */
 #define RES_WHY          19    /* nodus_sc_why_t of the last check            */
 #define RES_WITNESS_TOTAL 20   /* witnesses the object holds now              */
+#define RES_RECORD_SAVED 21    /* 1 when the attack record of a locked client
+                                  is in the store (an uncleared record of the
+                                  module's copy); 0 when it is locked and the
+                                  write did not complete                      */
 #define RES_N            24
 
 static double g_res[RES_N];
@@ -1192,6 +1206,7 @@ EMSCRIPTEN_KEEPALIVE int nl_test_node(int i, double verified_height)
     if (rc != NL_R_OK) return rc;
     g_res[RES_NODE_GEN] = gen;
     if (gen > NODUS_SA_RULESET_GEN) return NL_R_NEWER_GEN;
+    if (gen < NODUS_SA_RULESET_GEN) return NL_R_OLDER_GEN;      /* an older node: no mark */
     rc = sess_tip(s, &tip);
     if (rc != NL_R_OK) return rc;
     g_res[RES_NODE_TIP] = (double)tip;
@@ -1316,11 +1331,61 @@ static void res_client(void)
         g_res[RES_TRUSTED] = (double)h;
 }
 
+/* A locked client whose attack record is not in the store (the write did not
+ * complete: the lock lives in memory only, cmt_light_client.h D20). While this
+ * holds, nothing may free or rebuild the object: it is the only holder of the
+ * lock and of the record the library writes again on every locked call. */
+static bool lock_unsaved(void)
+{
+    uint64_t total = 0, unc = 0;
+
+    if (g_client == NULL || !cmt_light_client_attack_locked(g_client)) return false;
+    (void)st_records(NULL, &total, &unc);
+    return unc == 0;
+}
+
 static int step_done(int code)
 {
+    uint64_t total = 0, unc = 0;
+
     g_res[RES_CODE] = code;
     res_client();
+    (void)st_records(NULL, &total, &unc);
+    g_res[RES_RECORD_SAVED] = unc > 0 ? 1 : 0;
     return code;
+}
+
+/* The pair of a divergence (D8): the primary now and the witness the error
+ * names, resolved right after the failing call (the list may shift). */
+static void note_diverge(const cmt_light_client_error_t *e)
+{
+    const uint8_t *id = NULL;
+    size_t         len = 0;
+
+    res_client();
+    if (cmt_light_client_witness_id(g_client, e->witness_index, &id, &len) == CMT_OK)
+        g_res[RES_WITNESS] = sess_by_id(id, len);
+}
+
+/* ONE wait (the library keeps a single one, cmt_light_detector.c:1537-1551): the
+ * step and the header fetch of a proof both open it and both count the asks
+ * that fail while it is open, so neither pushes the other's out. */
+static void wait_opened(int64_t height)
+{
+    g_wait_open   = true;
+    g_wait_height = height;
+    g_wait_fails  = 0;
+}
+
+static void wait_closed(void)
+{
+    g_wait_open  = false;
+    g_wait_fails = 0;
+}
+
+static void wait_ask_failed(void)
+{
+    if (g_wait_open && ++g_wait_fails >= NL_WAIT_FAILS_MAX) wait_closed();
 }
 
 static void client_drop(void)
@@ -1352,10 +1417,15 @@ EMSCRIPTEN_KEEPALIVE int nl_set_readonly(int on)
 
 /* nl_client_free(force) -> 0, or NL_R_WAIT_OPEN while a witness's wait is open
  * and `force` is 0 (plan 5.1: the object is never freed while a wait is open;
- * sessions may close, the object may not). force 1 is for a page that ends:
- * the wait then begins again, nothing is counted as waited that was not. */
+ * sessions may close, the object may not), or NL_R_LOCK_UNSAVED while the client
+ * is locked and its attack record is not in the store. force 1 is for a page
+ * that ends: the wait then begins again, nothing is counted as waited that was
+ * not. */
 EMSCRIPTEN_KEEPALIVE int nl_client_free(int force)
 {
+    /* a locked client whose record is not in the store is the only holder of the
+     * lock: not freed without force (light.js forces it nowhere but close()) */
+    if (!force && lock_unsaved()) return NL_R_LOCK_UNSAVED;
     if (g_client != NULL && g_wait_open && !force) return NL_R_WAIT_OPEN;
     client_drop();
     return 0;
@@ -1422,11 +1492,13 @@ EMSCRIPTEN_KEEPALIVE int nl_probe_tip(int i)
 
 /* nl_probe_block(i, height, now_s, now_ns) (ASYNC): session i's block at
  * `height` for the starting block. It must be that height, must decode, and
- * must pass the time rule (48 h, 10 s). On 0: the header hash is io[0..64),
- * the answering node's key hash io[64..128), nl_res(RES_BLOCK_TIME) the
- * block's time. NL_R_NO_ANSWER / NL_R_BUSY (silence, a limit: not an answer
- * either way), NL_R_BAD_NODE (a block that is not the height asked, or does
- * not decode), NL_R_TOO_OLD, NL_R_AHEAD. */
+ * must pass the time rule (48 h, 10 s). The header hash is io[0..64), the
+ * answering node's key hash io[64..128) and nl_res(RES_BLOCK_TIME) the block's
+ * time on 0 AND ALSO on NL_R_TOO_OLD / NL_R_AHEAD: "all must agree" (K25-12)
+ * is about every block that decoded at the height asked, so the page compares
+ * those first and only then looks at the time. NL_R_NO_ANSWER / NL_R_BUSY
+ * (silence, a limit: not an answer either way), NL_R_BAD_NODE (a block that is
+ * not the height asked, or does not decode). */
 EMSCRIPTEN_KEEPALIVE int nl_probe_block(int i, double height, double now_s,
                                         int now_ns)
 {
@@ -1455,11 +1527,10 @@ EMSCRIPTEN_KEEPALIVE int nl_probe_block(int i, double height, double now_s,
     if (block_summary(g_out, &h, hash, &bt) != 0 || h != (int64_t)height)
         return NL_R_BAD_NODE;
     rc = root_time_rule(g_out, now_of(now_s, now_ns));
-    if (rc != NL_R_OK) return rc;
     memcpy(g_io, hash, CMT_TMHASH_SIZE);
     if (nl_sess_fp(i, g_io + 64) != 0) return NL_R_NO_ANSWER;
     g_res[RES_BLOCK_TIME] = (double)bt.seconds;
-    return NL_R_OK;
+    return rc;                       /* OK, TOO_OLD, AHEAD or a fault; the hash is there */
 }
 
 /* The tally of K25-12 (nodus_light_root_tally_*). The page carries (id, hash)
@@ -1509,7 +1580,8 @@ EMSCRIPTEN_KEEPALIVE int nl_tally_take(int min)
  *   mode 1: on a new root (cmt_light_client_new): `root_height` and the root
  *           hash at io[0..64) (the tally's, nl_tally_take); the agreement of
  *           two (K25-12) is the library's.
- * NL_R_WAIT_OPEN while a wait is open (the object is not rebuilt). On a
+ * NL_R_WAIT_OPEN while a wait is open, NL_R_LOCK_UNSAVED while a locked
+ * client's attack record is not in the store (the object is not rebuilt). On a
  * refusal NL_R_NOT_ENOUGH ("try again": the library's agreement was short or
  * no provider answered) or NL_R_REFUSED, with nl_res(RES_ERR_*). */
 EMSCRIPTEN_KEEPALIVE int nl_client_open(int mode, double root_height,
@@ -1525,6 +1597,7 @@ EMSCRIPTEN_KEEPALIVE int nl_client_open(int mode, double root_height,
 
     (void)now_s; (void)now_ns;
     res_clear();
+    if (lock_unsaved()) return NL_R_LOCK_UNSAVED;   /* the only holder of the lock stays */
     if (g_client != NULL && g_wait_open) return NL_R_WAIT_OPEN;
     if (order == NULL || n < 2 || n > (int)NL_MAX_SESS || (mode != 0 && mode != 1) ||
         bufs_make() != 0) return NL_R_ARG;
@@ -1764,11 +1837,21 @@ static bool clock_is_wrong(int64_t target, cmt_time_t now)
  * highest tip of any OTHER open session and `*alt` that session. */
 static int step_tip(uint64_t *tip, int *from, uint64_t *others_best, int *alt)
 {
-    bool busy = false;
+    bool           busy = false;
+    int            seq[NL_MAX_SESS + 1], n = 0, cur = -1;
+    const uint8_t *id = NULL;
+    size_t         id_len = 0;
 
     *tip = 0; *from = -1; *others_best = 0; *alt = -1;
-    for (int k = 0; k < g_norder; k++) {
-        nl_sess_t *s = sess_at(g_order[k]);
+    /* the library's PRESENT primary first (it may have replaced the one the
+     * order began with), then the others in the order */
+    if (g_client != NULL &&
+        cmt_light_client_primary_id(g_client, &id, &id_len) == CMT_OK)
+        cur = sess_by_id(id, id_len);
+    if (cur >= 0) seq[n++] = cur;
+    for (int k = 0; k < g_norder; k++) if (g_order[k] != cur) seq[n++] = g_order[k];
+    for (int k = 0; k < n; k++) {
+        nl_sess_t *s = sess_at(seq[k]);
         uint64_t   t = 0;
         int        rc;
 
@@ -1781,7 +1864,7 @@ static int step_tip(uint64_t *tip, int *from, uint64_t *others_best, int *alt)
             *tip  = t;
         } else if (t > *others_best) {
             *others_best = t;
-            *alt = g_order[k];
+            *alt = seq[k];
         }
     }
     if (*from < 0) return busy ? NL_R_BUSY : NL_R_NO_ANSWER;
@@ -1858,9 +1941,25 @@ EMSCRIPTEN_KEEPALIVE int nl_step(double now_s, int now_ns)
         g_res[RES_ADVANCED] = after > trusted ? 1 : 0;
         return step_done(after > trusted ? NL_S_ADVANCED : NL_S_SAME);
     }
-    /* a store write that did not complete is its own result: nothing was saved
-     * (the module's copy changes only after a complete write) and the next
-     * step works again when the write works */
+    /* An attack comes BEFORE a store fault: two signed histories were found, the
+     * client is locked (in memory at least), and what the page must do — close
+     * the learned sessions, tell the other tabs — does not wait for the record's
+     * write. RES_RECORD_SAVED says whether the record is in the store; while it
+     * is not, nothing frees or rebuilds the object (nl_client_free). */
+    if (g_err.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK ||
+        g_err.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED ||
+        cmt_light_client_attack_locked(g_client)) {
+        err_to_res(&g_err);
+        wait_closed();
+        return step_done(g_err.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED
+                             ? NL_S_LOCKED : NL_S_ATTACK);
+    }
+    /* A store write that did not complete is its own result. A block the library
+     * wrote BEFORE the failing write (the block itself, when only the pruning of
+     * old blocks failed) stays written and stays in the module's copy; what a
+     * failed write never does is change the copy. The page reads the trusted
+     * block again (nl_trusted) to know where it stands. The next step works
+     * again when the write works. */
     if (g_store_fault || g_err.code == CMT_LIGHT_CLIENT_ERR_STORE)
         return step_done(NL_S_STORE);
     if (rc == CMT_FAULT) return step_done(NL_S_FAULT);
@@ -1868,39 +1967,22 @@ EMSCRIPTEN_KEEPALIVE int nl_step(double now_s, int now_ns)
     err_to_res(&g_err);
     switch (g_err.code) {
     case CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND:
-        g_wait_open   = true;
-        g_wait_height = target;
-        g_wait_fails  = 0;
+        wait_opened(target);
         return step_done(NL_S_BEHIND);
-    case CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK:
-        g_wait_open = false;
-        return step_done(NL_S_ATTACK);
-    case CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED:
-        return step_done(NL_S_LOCKED);
-    case CMT_LIGHT_CLIENT_ERR_PROPOSER_PRIORITIES_DIVERGE: {
-        const uint8_t *id = NULL;
-        size_t         len = 0;
-
+    case CMT_LIGHT_CLIENT_ERR_PROPOSER_PRIORITIES_DIVERGE:
         /* the check is over (the library saved nothing): the object may be
          * rebuilt from its store; the pair is named for the page (D8) */
-        g_wait_open = false;
-        g_wait_fails = 0;
-        res_client();
-        if (cmt_light_client_witness_id(g_client, g_err.witness_index, &id,
-                                        &len) == CMT_OK)
-            g_res[RES_WITNESS] = sess_by_id(id, len);
+        wait_closed();
+        note_diverge(&g_err);
         g_res[RES_CODE] = NL_S_DIVERGE;
         return NL_S_DIVERGE;
-    }
     default:
         break;
     }
-    if (g_wait_open && ++g_wait_fails >= NL_WAIT_FAILS_MAX) {
-        /* the wait is given up so that the page can rebuild the object: it
-         * would otherwise stay open on a provider that never comes back */
-        g_wait_open = false;
-        g_wait_fails = 0;
-    }
+    /* a failed ask while a wait is open (counted on both paths: a step and a
+     * proof's header fetch share the one wait): at the NL_WAIT_FAILS_MAX-th the
+     * wait is given up so that the page can rebuild the object */
+    wait_ask_failed();
     if (err_is_expired(&g_err)) return step_done(NL_S_EXPIRED);
     if (g_err.code == CMT_LIGHT_CLIENT_ERR_VERIFICATION_FAILED ||
         g_err.code == CMT_LIGHT_CLIENT_ERR_VERIFIER) {
@@ -1987,22 +2069,59 @@ EMSCRIPTEN_KEEPALIVE void nl_proof_free(void) { proof_drop(); }
 
 /* The verified light block h + 1, kept or fetched (9.3, 6.3). While locked a
  * block already kept is still read (K25-10: stored blocks can be read), a new
- * one is not verified. 0 and the block in `g_out`; NL_R_NO_HEADER. */
+ * one is not verified. 0 and the block in `g_out`. Every outcome of the fetch
+ * keeps its meaning (it is the same call a step makes):
+ *   two signed histories, or a client that is locked  -> NL_R_ATTACK (the page
+ *       does what it does for NL_S_ATTACK; the caller gets no header);
+ *   other proposer priorities -> NL_R_DIVERGE, the pair in RES_PRIMARY /
+ *       RES_WITNESS (the page notes it, the next update() rebuilds);
+ *   a witness is behind -> the ONE wait is opened for this height (a step then
+ *       asks for it), NL_R_NO_HEADER: the caller asks again;
+ *   a store write failed -> NL_R_STORE;
+ *   anything else -> NL_R_NO_HEADER (counted against an open wait).
+ * While a wait is open for ANOTHER height the library is not called at all
+ * (it keeps one wait, cmt_light_detector.c:1537-1551, and a second call would
+ * push the first out): NL_R_NO_HEADER. */
 static int header_for(uint64_t header_height, cmt_time_t now)
 {
     cmt_light_client_error_t e;
+    int64_t                  hh = (int64_t)header_height;
+    int                      rc;
 
     if (g_client == NULL || bufs_make() != 0) return NL_R_ARG;
     if (header_height > (uint64_t)INT64_MAX) return NL_R_NO_HEADER;
     memset(&e, 0, sizeof(e));
-    if (cmt_light_client_trusted_light_block(g_client, (int64_t)header_height,
-                                             g_out, &e) == CMT_OK) return 0;
-    if (g_readonly || cmt_light_client_attack_locked(g_client)) return NL_R_NO_HEADER;
+    if (cmt_light_client_trusted_light_block(g_client, hh, g_out, &e) == CMT_OK)
+        return 0;
+    if (g_readonly) return NL_R_NO_HEADER;
+    if (cmt_light_client_attack_locked(g_client)) return NL_R_ATTACK;
+    if (g_wait_open && g_wait_height != hh) return NL_R_NO_HEADER;
+    g_store_fault = false;
     memset(&e, 0, sizeof(e));
-    if (cmt_light_client_verify_light_block_at_height(
-            g_client, (int64_t)header_height, now, g_out, &e) != CMT_OK)
+    rc = cmt_light_client_verify_light_block_at_height(g_client, hh, now, g_out, &e);
+    if (rc == CMT_OK) {
+        if (g_wait_open && g_wait_height == hh) wait_closed();
+        return 0;
+    }
+    if (e.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK ||
+        e.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED ||
+        cmt_light_client_attack_locked(g_client)) {
+        wait_closed();
+        res_client();
+        return NL_R_ATTACK;
+    }
+    if (g_store_fault || e.code == CMT_LIGHT_CLIENT_ERR_STORE) return NL_R_STORE;
+    if (e.code == CMT_LIGHT_CLIENT_ERR_PROPOSER_PRIORITIES_DIVERGE) {
+        wait_closed();
+        note_diverge(&e);
+        return NL_R_DIVERGE;
+    }
+    if (e.code == CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND) {
+        wait_opened(hh);
         return NL_R_NO_HEADER;
-    return 0;
+    }
+    wait_ask_failed();
+    return NL_R_NO_HEADER;
 }
 
 static int anchor_from(const cmt_light_block_buf_t *b, uint64_t newest,
@@ -2318,7 +2437,10 @@ static int class_rc(int cls, bool *again)
     switch (cls) {
     case NODUS_SC_RIGHT:              return NL_R_OK;
     case NODUS_SC_BAD_NODE:           return NL_R_BAD_NODE;
-    case NODUS_SC_UNKNOWN_GENERATION: return NL_R_NEWER_GEN;
+    /* A generation other than the known one is judged BEFORE any proof is read
+     * (nl_refresh_list, nl_test_node: NEWER_GEN or OLDER_GEN). The class cannot
+     * come from there; were it to, it is not a lie and not "update": unusable. */
+    case NODUS_SC_UNKNOWN_GENERATION:
     case NODUS_SC_NOT_READABLE:
     case NODUS_SC_TOO_OLD:            g_res[RES_CODE] = cls; return NL_R_UNUSABLE;
     case NODUS_SC_ASK_AGAIN:          *again = true; return NL_R_NO_ANSWER;
@@ -2332,7 +2454,8 @@ static int class_rc(int cls, bool *again)
  * records of `list` are filled on NL_R_OK. */
 static int registry_chunk(nl_sess_t *s, const nodus_sc_members_t *mem,
                           size_t base, size_t cn, int gen, uint64_t newest,
-                          cmt_time_t now, uint8_t *list, bool *again)
+                          cmt_time_t now, uint8_t *list, bool *again,
+                          nodus_sc_proof_t *given)
 {
     uint8_t                   keys[128 * 64];
     nodus_sc_proof_t         *p = NULL;
@@ -2343,8 +2466,15 @@ static int registry_chunk(nl_sess_t *s, const nodus_sc_members_t *mem,
     int                       serr = 0, rc, cls;
 
     for (size_t k = 0; k < cn; k++) memcpy(keys + k * 64u, mem->fp[base + k], 64u);
-    cls = fetch_proof5(s, keys, cn, gen, newest, now, &p, &raw);
-    if (cls != NODUS_SC_RIGHT) return class_rc(cls, again);
+    if (given != NULL) {
+        /* the proof already fetched and verified asked exactly these keys in
+         * this order: its leg-5 answer proves their rows too (a node gives a
+         * stranger 0.3 proofs a second, so no second one is asked) */
+        p = given;
+    } else {
+        cls = fetch_proof5(s, keys, cn, gen, newest, now, &p, &raw);
+        if (cls != NODUS_SC_RIGHT) return class_rc(cls, again);
+    }
     memset(&r, 0, sizeof(r));
     rc = nodus_client_dnac_storage_rows(s->client,
                                         NODUS_DNAC_STORAGE_ROWS_T_REGISTRY,
@@ -2374,8 +2504,10 @@ static int registry_chunk(nl_sess_t *s, const nodus_sc_members_t *mem,
     }
     free(reg);
     free(rraw);
-    nodus_sc_proof_free(p);
-    free(raw);
+    if (given == NULL) {
+        nodus_sc_proof_free(p);
+        free(raw);
+    }
     return rc;
 }
 
@@ -2408,6 +2540,9 @@ EMSCRIPTEN_KEEPALIVE int nl_refresh_list(int i, double newest_verified,
     if (rc != NL_R_OK) return rc;
     if (gen > NODUS_SA_RULESET_GEN) return NL_R_NEWER_GEN;
     if (gen == 0) return NL_R_NO_ANSWER;
+    /* only the KNOWN generation can lead to BAD_NODE (5.2): a lower one is an
+     * older node, not a liar, and not a reason for "update your wallet" */
+    if (gen < NODUS_SA_RULESET_GEN) return NL_R_OLDER_GEN;
 
     for (int attempt = 0; attempt < 3; attempt++) {
         uint8_t         *m_rows = NULL, *s_rows = NULL, *c_rows = NULL, *raw = NULL;
@@ -2479,10 +2614,15 @@ EMSCRIPTEN_KEEPALIVE int nl_refresh_list(int i, double newest_verified,
 
             if (list == NULL) { rc = NL_R_FAULT; goto done_attempt; }
             for (size_t base = 0; base < n && reg_rc == NL_R_OK; base += 128u) {
-                reg_rc = registry_chunk(s, &mem, base,
-                                        n - base < 128u ? n - base : 128u,
-                                        gen, (uint64_t)newest_verified, now,
-                                        list, &again);
+                size_t cn = n - base < 128u ? n - base : 128u;
+                /* the first chunk reuses the proof already fetched when its
+                 * keys are exactly these members in this order */
+                bool   same = base == 0 && cn == n_hint &&
+                              memcmp(hint, mem.fp, cn * 64u) == 0;
+
+                reg_rc = registry_chunk(s, &mem, base, cn, gen,
+                                        (uint64_t)newest_verified, now, list,
+                                        &again, same ? proof : NULL);
             }
             if (reg_rc != NL_R_OK) {
                 free(list);
@@ -2513,9 +2653,7 @@ EMSCRIPTEN_KEEPALIVE int nl_refresh_list(int i, double newest_verified,
             goto done_attempt;
         }
         /* not RIGHT */
-        if (cls == NODUS_SC_BAD_NODE) rc = NL_R_BAD_NODE;
-        else if (cls == NODUS_SC_UNKNOWN_GENERATION) rc = NL_R_NEWER_GEN;
-        else rc = class_rc(cls, &again);
+        rc = class_rc(cls, &again);
     done_attempt:
         nodus_sc_members_free(&mem);
         nodus_sc_settings_free(&set);
@@ -2622,7 +2760,9 @@ EMSCRIPTEN_KEEPALIVE const uint8_t *nl_addrs_ptr(void) { return g_addrs; }
 /* nl_stat(k): 0 light client objects built since the module started (a test
  * that must show "the object was not rebuilt" counts these), 1 steps, 2 store
  * writes, 3 1 while a witness's wait is open, 4 light-block requests made over
- * all sessions, 5 1 while a client object exists. */
+ * all sessions, 5 1 while a client object exists, 6 1 while the client is locked
+ * and its attack record is NOT in the store, 7 the height of the open wait (0
+ * none). */
 EMSCRIPTEN_KEEPALIVE double nl_stat(int k)
 {
     double n = 0;
@@ -2635,6 +2775,8 @@ EMSCRIPTEN_KEEPALIVE double nl_stat(int k)
     case 4: for (size_t i = 0; i < g_nsess; i++) n += (double)g_sess[i].n_fetch;
             return n;
     case 5: return g_client != NULL ? 1 : 0;
+    case 6: return lock_unsaved() ? 1 : 0;
+    case 7: return g_wait_open ? (double)g_wait_height : 0;
     default: return -1;
     }
 }

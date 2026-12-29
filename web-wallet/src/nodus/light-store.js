@@ -280,9 +280,16 @@ export async function openLightStore({ chainId, saved, buildClearNumber, indexed
   if (!idb || typeof idb.open !== 'function') throw new LightStoreError('This browser has no IndexedDB, so the light store cannot be kept.', 'no-indexeddb');
   const db = await openDatabase(idb, name);
   const store = idbStore(db, name);
-  // a new store begins with the number of the build (plan 4.4)
-  const loaded = await store.load();
-  if (loaded.clearNumber === null) await store.setClearNumber(buildClearNumber);
+  // a new store begins with the number of the build (plan 4.4); when reading it
+  // or writing the number fails the connection is closed, not left open (a
+  // leaked connection would block the deletion of the saved wallet's store)
+  try {
+    const loaded = await store.load();
+    if (loaded.clearNumber === null) await store.setClearNumber(buildClearNumber);
+  } catch (error) {
+    store.close();
+    throw error;
+  }
   return store;
 }
 

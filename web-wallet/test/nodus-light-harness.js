@@ -133,6 +133,7 @@ export async function makeLight(extra = {}, world = {}) {
       if (role === 'main') world.nodes[rec.label] = rec.index;
       await inst.script(rec.index, 0, world.tip[rec.label] ?? world.tip['*'] ?? chain.count);
       if (role === 'main' && world.refuse.has(rec.label)) await inst.script(rec.index, 2, 1);
+      await world.onScript?.(inst, rec, role);     // a test's own hook, last
     },
     clock: () => world.clockMs,
     sleep: async ms => { world.clockMs += ms; },
@@ -141,4 +142,128 @@ export async function makeLight(extra = {}, world = {}) {
     ...extra,
   });
   return { light, world, chain };
+}
+
+// ── a state-proof answer the module can READ (not one it can verify) ─────────
+// The reply frame of dnac_state_proof as nodus_dnac_state_proof_decode reads it
+// (nodus/src/client/nodus_client.c: find_response_map, spd_step): a map with "r":
+// { h, lr (64 bytes), nodes [], res [{f:false} x nKeys], cp [one COMPOSE step] }.
+// It decodes, so nl_proof_read accepts it and gives the height h; its content is
+// not a proof of anything, so every check that comes after the header fetch fails.
+// That is what the tests of the age rule and of the header fetch need: the module
+// is asked about a proof at a height, and what it does BEFORE it judges the proof
+// (nothing at all for an old one; the same fetch a step makes for h + 1).
+const cat = parts => { const n = parts.reduce((a, p) => a + p.length, 0); const out = new Uint8Array(n); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+const head = (major, n) => (n < 24 ? Uint8Array.of((major << 5) | n)
+  : n < 256 ? Uint8Array.of((major << 5) | 24, n)
+    : n < 65536 ? Uint8Array.of((major << 5) | 25, n >> 8, n & 255)
+      : Uint8Array.of((major << 5) | 26, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255));
+const cbor = {
+  uint: n => head(0, n),
+  bstr: b => cat([head(2, b.length), b]),
+  tstr: s => { const t = new TextEncoder().encode(s); return cat([head(3, t.length), t]); },
+  arr: items => cat([head(4, items.length), ...items]),
+  map: pairs => cat([head(5, pairs.length), ...pairs.flatMap(([k, v]) => [cbor.tstr(k), v])]),
+  bool: v => Uint8Array.of(v ? 0xf5 : 0xf4),
+};
+export function rawProof({ h, nKeys = 1 }) {
+  const step = cbor.map([['t', cbor.uint(1)], ['tag', cbor.bstr(new Uint8Array(16))], ['legs', cbor.arr([cbor.bstr(new Uint8Array(64))])], ['i', cbor.uint(0)]]);
+  const res = Array.from({ length: nKeys }, () => cbor.map([['f', cbor.bool(false)]]));
+  return cbor.map([
+    ['t', cbor.uint(1)], ['y', cbor.tstr('r')],
+    ['r', cbor.map([['h', cbor.uint(h)], ['lr', cbor.bstr(new Uint8Array(64))], ['nodes', cbor.arr([])], ['res', cbor.arr(res)], ['cp', cbor.arr([step])]])],
+  ]);
+}
+// one coin the check can be asked about (every field the leaf hashes)
+export const aCoin = (n = 1) => ({
+  id: new Uint8Array(64).fill(n), owner: 'aa'.repeat(64), amount: 1n, tokenId: new Uint8Array(64),
+  txHash: new Uint8Array(64).fill(7), outputIndex: 0, unlockBlock: 0, provenPresentHeight: 0,
+});
+
+// ── an IndexedDB stand-in (enough for src/nodus/light-store.js) ──────────────
+// In memory, asynchronous like the real one: a request answers in a later turn, a
+// transaction completes after its last request. It counts the connections opened
+// and closed (log.opened / log.closed) so that a test can show that none is left
+// open, and it can be told to fail (failNext). It is NOT IndexedDB: nothing about
+// durability or a kill is proved with it (test/browser-nodus-light.js does that).
+export function fakeIndexedDB() {
+  const dbs = new Map();
+  const log = { opened: 0, closed: 0, created: 0, failNext: null };
+  const later = fn => setTimeout(fn, 0);
+  function storeApi(tx, data) {
+    const op = fn => { tx.pending += 1; const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+      later(() => { try { r.result = fn(r); r.onsuccess?.({ target: r }); } catch (error) { r.error = error; tx.error = error; r.onerror?.({ target: r }); tx.onerror?.({ target: tx }); tx.failed = true; } tx.pending -= 1; tx.check(); });
+      return r; };
+    return {
+      put: (v, k) => op(() => { if (log.failNext === 'put') { log.failNext = null; throw new Error('put failed'); } data.set(k, structuredClone(v)); return k; }),
+      get: k => op(() => (data.has(k) ? structuredClone(data.get(k)) : undefined)),
+      getAll: () => op(() => [...data.keys()].sort((a, b) => (a < b ? -1 : 1)).map(k => structuredClone(data.get(k)))),
+      getAllKeys: () => op(() => [...data.keys()].sort((a, b) => (a < b ? -1 : 1))),
+      delete: k => op(() => { data.delete(k); }),
+      openCursor: () => {
+        // one request that answers once per row (cursor.continue() asks for the
+        // next); the transaction stays open while a step is pending
+        const r = { result: null, error: null, onsuccess: null, onerror: null };
+        const keys = [...data.keys()].sort((a, b) => (a < b ? -1 : 1));
+        let at = 0;
+        const step = () => {
+          tx.pending += 1;
+          later(() => {
+            if (at < keys.length) {
+              const key = keys[at];
+              r.result = { value: structuredClone(data.get(key)), update: v => { data.set(key, structuredClone(v)); }, continue: () => { at += 1; step(); } };
+            } else r.result = null;
+            r.onsuccess?.({ target: r });
+            tx.pending -= 1;
+            tx.check();
+          });
+        };
+        step();
+        return r;
+      },
+    };
+  }
+  function makeDb(name, entry) {
+    const db = {
+      name,
+      objectStoreNames: { contains: n => entry.stores.has(n) },
+      createObjectStore: n => { entry.stores.set(n, new Map()); },
+      transaction(names) {
+        if (log.failTransaction) throw new Error('no transaction');   // a database that cannot be read
+        const tx = { pending: 0, done: false, failed: false, error: null, oncomplete: null, onerror: null, onabort: null };
+        tx.check = () => later(() => { if (tx.pending === 0 && !tx.done && !tx.failed) { tx.done = true; tx.oncomplete?.({ target: tx }); } });
+        tx.objectStore = n => { if (!names.includes(n)) throw new Error(`store ${n} is not in this transaction`); return storeApi(tx, entry.stores.get(n)); };
+        later(() => tx.check());
+        return tx;
+      },
+      close() { log.closed += 1; },
+    };
+    return db;
+  }
+  return {
+    log,
+    dbs,
+    open(name) {
+      const r = { result: null, error: null, transaction: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      later(() => {
+        let entry = dbs.get(name);
+        if (log.failNext === 'open') { log.failNext = null; r.error = new Error('open failed'); r.onerror?.({ target: r }); return; }
+        if (!entry) {
+          entry = { stores: new Map() };
+          let aborted = false;
+          r.transaction = { abort() { aborted = true; } };
+          r.result = makeDb(name, entry);
+          r.onupgradeneeded?.({ target: r });
+          if (aborted) { r.error = Object.assign(new Error('aborted'), { name: 'AbortError' }); r.onerror?.({ target: r }); return; }
+          dbs.set(name, entry);
+          log.created += 1;
+        }
+        r.result = makeDb(name, entry);
+        log.opened += 1;
+        r.onsuccess?.({ target: r });
+      });
+      return r;
+    },
+    deleteDatabase(name) { const r = { onsuccess: null, onerror: null }; later(() => { dbs.delete(name); r.onsuccess?.({}); }); return r; },
+  };
 }

@@ -40,6 +40,7 @@ export const R = Object.freeze({
   OK: 0, ARG: -1, NO_ANSWER: -2, BUSY: -3, FAULT: -4, BAD_NODE: -5, PUBLIC: -6, KEY: -7,
   NEWER_GEN: -8, BEHIND: -9, TOO_OLD: -10, AHEAD: -11, NOT_ENOUGH: -12, WAIT_OPEN: -13,
   REFUSED: -14, DISAGREE: -15, EMPTY: -16, NO_HEADER: -17, UNSUPPORTED: -18, UNUSABLE: -19, STORE: -20,
+  LOCK_UNSAVED: -21, ATTACK: -22, DIVERGE: -23, OLDER_GEN: -24,
 });
 export const S = Object.freeze({
   NO_CLIENT: -1, SAME: 0, ADVANCED: 1, BEHIND: 2, ATTACK: 3, LOCKED: 4, DIVERGE: 5,
@@ -49,7 +50,7 @@ export const RES = Object.freeze({
   CODE: 0, ERR_CODE: 1, ERR_REASON: 2, VERIFY_CODE: 3, PROVIDER_CODE: 4, PRIMARY: 5, WITNESS: 6,
   ALT: 7, ASKED: 8, TRUSTED: 9, TIP: 10, ADVANCED: 11, LOCKED: 12, WAIT_OPEN: 13,
   TRUSTED_TIME: 14, NODE_TIP: 15, NODE_GEN: 16, BLOCK_TIME: 17, PROOF_H: 18, WHY: 19,
-  WITNESS_TOTAL: 20,
+  WITNESS_TOTAL: 20, RECORD_SAVED: 21,
 });
 export const CLEAR = Object.freeze({ DONE: 0, NOTHING: 1, STAYS: 2 });
 
@@ -102,7 +103,8 @@ const ROOT_BELOW_TIP = 2;                      // D9, K25-12
 const MAX_TESTS_PER_OPENING = 3;               // 5.1 "Trying"
 const MAX_ADDR_QUERY = 64;                     // NODUS_DNAC_NODE_ADDRS_MAX_FPS
 const OPEN_ATTEMPTS = 6;                       // sessions tried to find a working order
-const MAX_SESSIONS = 12;                       // nodus-light-wasm.c NL_MAX_SESS
+const MAX_SESSIONS = 12;                       // nodus-light-wasm.c NL_MAX_SESS (test/nodus-light-codes.test.js pins it)
+export const MODULE_MAX_SESSIONS = MAX_SESSIONS;
 const MAX_LEARNED = 2;                         // learned nodes of one opening (5.1)
 
 function hexToBytes(hex) {
@@ -236,7 +238,10 @@ export class LightInstance {
   probeBlock(i, height, now) {
     return this.slot(async x => {
       const code = await x.a('nl_probe_block', ['number', 'number', 'number', 'number'], [i, height, now.seconds, now.nanos]);
-      if (code !== R.OK) return { code };
+      // a block that decoded at the height asked comes with its hash and its
+      // node's key hash also when it fails the time rule: "all must agree"
+      // (K25-12) is compared BEFORE the time is looked at
+      if (code !== R.OK && code !== R.TOO_OLD && code !== R.AHEAD) return { code };
       const io = x.io();
       return { code, hash: x.read(io, 64), id: x.read(io + 64, 64), time: x.res(RES.BLOCK_TIME) };
     });
@@ -309,7 +314,7 @@ export class LightInstance {
     return this.slot(async x => {
       const cls = await x.a('nl_proof_verify', ['number', 'number', 'number', 'number', 'number', 'number', 'number'],
         [leg, x.put(blob), x.put(new Uint8Array(lens.buffer)), keys.length, newestVerified, now.seconds, now.nanos]);
-      return { cls, why: x.res(RES.WHY) };
+      return { cls, why: x.res(RES.WHY), pair: [x.res(RES.PRIMARY), x.res(RES.WITNESS)] };
     });
   }
   proofCoins(blob, n) {
@@ -332,7 +337,7 @@ export class LightInstance {
   refreshList(i, newestVerified, now) {
     return this.slot(async x => {
       const code = await x.a('nl_refresh_list', ['number', 'number', 'number', 'number'], [i, newestVerified, now.seconds, now.nanos]);
-      if (code !== R.OK) return { code, why: x.res(RES.WHY), cls: x.res(RES.CODE) };
+      if (code !== R.OK) return { code, why: x.res(RES.WHY), cls: x.res(RES.CODE), pair: [x.res(RES.PRIMARY), x.res(RES.WITNESS)] };
       const nMembers = x.c('nl_list_count', [], []);
       const lp = x.c('nl_list_ptr', [], []);
       const members = [];
@@ -416,6 +421,7 @@ export class Light {
   #closed = false;
   #needRebuild = false;
   #counters = { instances: 0 };
+  #testsMade = 0;                           // untested nodes tested in this opening (5.1: at most 3)
 
   constructor(opts) {
     const o = opts ?? {};
@@ -561,6 +567,7 @@ export class Light {
     return this.#once('open', async () => {
       if (this.#role !== 'closed') return this.status();
       this.#alive();
+      this.#testsMade = 0;                   // 5.1: at most 3 untested nodes per OPENING
       try {
         // A wallet that is not saved has its own rows in memory and shares no
         // store with another tab: it takes no Web Lock (and is never a reader
@@ -590,6 +597,11 @@ export class Light {
       } catch (error) {
         // closed while opening: close what the steps since then opened
         if (this.#closed) { await this.#teardown(); throw new LightError('The light client was closed while it was opening.', 'closed'); }
+        // a failed open gives everything back (instances, channel, store unless
+        // the caller's, Web Lock, role) so that open() can be called again; what
+        // it learned about a lock stays in status().locked
+        await this.#teardown().catch(() => {});
+        this.#lockWaiting = null;
         throw error;
       }
     });
@@ -650,6 +662,10 @@ export class Light {
   async #makeMain(role) {
     this.#main = await this.#newInstance(role);
     this.#main.setBridge('nlStore', this.#bridge());
+    // the rows as the store holds them NOW, not the copy of the opening: after
+    // a release() the newest block and an attack record would be missing
+    this.#loaded = await this.#store.load();
+    this.#alive();
     await this.#loadRows(this.#main);
     this.#nodes = [];
     for (const e of shuffled(this.#opts.entries, n => this.#random(n))) await this.#addNode(this.#main, e, true);
@@ -697,10 +713,26 @@ export class Light {
       await this.#afterClient();
       if (!this.#locked) this.#state = NETWORK_STATE.BEING_CHECKED;
     } else if (mode === 2) {
+      // A lock this tab knows (a message of another tab, a record that is not
+      // in this store's rows yet) allows no new starting block either.
+      if (this.#locked) { this.#state = NETWORK_STATE.LOCKED; return; }
+      await this.#useUpNumber();
       await this.#freshStart();
     } else {
       throw new LightError('The light module found no root mode.', 'module');
     }
+  }
+
+  // 4.4: the number of this build is used up before any node is asked, on the
+  // path of a new starting block as on the others, when the store is not locked:
+  // an attack an OLDER build records afterwards finds the number used and stays
+  // locked until the next release.
+  async #useUpNumber() {
+    const build = this.#opts.build.clearNumber;
+    if (this.#locked || (this.#loaded?.clearNumber ?? 0) >= build) return;
+    await this.#store.setClearNumber(build);
+    this.#loaded.clearNumber = build;
+    this.#alive();
   }
 
   // 4.4: before any node is asked. The module compares the numbers, reads every
@@ -725,6 +757,8 @@ export class Light {
       this.#state = NETWORK_STATE.BEING_CHECKED;
       this.#post({ type: 'cleared' });
       this.#log('cleared', { number: build.clearNumber });
+      // once: the page empties its list of learned nodes and learns them again (4.4)
+      this.#opts.onCleared?.({ number: build.clearNumber });
     } else if (rc === CLEAR.NOTHING || rc === CLEAR.STAYS) {
       this.#locked = true;
       this.#state = NETWORK_STATE.LOCKED;
@@ -863,12 +897,21 @@ export class Light {
       const target = tip > ROOT_BELOW_TIP ? tip - ROOT_BELOW_TIP : tip;
       const answers = await Promise.all(helpers.map(async h => (h.open ? { h, r: await h.inst.probeBlock(h.index, target, now) } : { h, r: { code: R.NO_ANSWER } })));
       this.#alive();
+      // "All must agree" (K25-12) is about EVERY block that decoded at the height
+      // asked: they are compared first, a block that is old or ahead of the clock
+      // included. Any difference ends it, whatever the time says.
+      await this.#main.tallyReset();
+      for (const a of answers) {
+        if (!a.r.hash) continue;
+        const rc = await this.#main.tallyAdd(a.r.id, a.r.hash);
+        if (rc === R.DISAGREE) { this.#state = NETWORK_STATE.STARTING_BLOCKS_DISAGREE; return { state: this.#state }; }
+      }
+      // only then the time: ahead of the clock means the clock is wrong; a block
+      // 48 h old or older does not count towards the two
       if (answers.some(a => a.r.code === R.AHEAD)) { this.#state = NETWORK_STATE.CLOCK_WRONG; return { state: this.#state }; }
       await this.#main.tallyReset();
       for (const a of answers) {
-        if (a.r.code !== R.OK) continue;
-        const rc = await this.#main.tallyAdd(a.r.id, a.r.hash);
-        if (rc === R.DISAGREE) { this.#state = NETWORK_STATE.STARTING_BLOCKS_DISAGREE; return { state: this.#state }; }
+        if (a.r.code === R.OK) await this.#main.tallyAdd(a.r.id, a.r.hash);
       }
       this.#alive();
       const taken = await this.#main.tallyTake(2);
@@ -932,6 +975,11 @@ export class Light {
     this.#locked = sticky ? (storeLocked || this.#locked) : storeLocked;
     this.#state = this.#locked ? NETWORK_STATE.LOCKED : NETWORK_STATE.BEING_CHECKED;
     if (this.#loaded.blocks.length === 0 || order.length < 2) return;
+    // the 48 h rule before a client is built from the store (4.1): rootMode must
+    // say "the stored block"; a stored block 48 h old or older is not a
+    // starting point for a reader, which asks nobody and takes no new one
+    if ((await this.#main.rootMode(this.#now())) !== 1) { this.#state = this.#locked ? NETWORK_STATE.LOCKED : NETWORK_STATE.BEING_CHECKED; return; }
+    this.#alive();
     const rc = await this.#main.clientOpen(0, 0, order, this.#now());
     this.#alive();
     if (rc === R.OK) this.#order = order;
@@ -942,9 +990,13 @@ export class Light {
     this.#loaded = await this.#store.load();
     this.#trusted = this.#loaded.summary ?? this.#trusted;
     this.#alive();
-    await this.#main.clientFree(true);
+    // a reader never has a wait or an unsaved record (it writes nothing), so the
+    // object is freed without force like everywhere but close()
+    await this.#main.clientFree(false);
     await this.#loadRows(this.#main);
     await this.#readerClient({ sticky });
+    // the holder cleared: the page empties its list of learned nodes (4.4)
+    if (!sticky && !this.#locked) this.#opts.onCleared?.({ number: this.#loaded.clearNumber ?? 0 });
   }
 
   async #promote() {
@@ -958,7 +1010,9 @@ export class Light {
     this.#trusted = this.#loaded.summary ?? null;
     const lock = await this.#store.readLock();
     this.#alive();
-    this.#locked = lock.uncleared > 0;
+    // the lock this tab knows stays (known || stored): only the 'cleared'
+    // message or a successful clear lifts it
+    this.#locked = lock.uncleared > 0 || this.#locked;
     await this.#openHolder();
     this.#log('promoted');
   }
@@ -992,16 +1046,51 @@ export class Light {
     return this.#once('update', () => this.#update(maxMs));
   }
 
+  // Locked: no new block is verified and no learned node is dialled. When the
+  // module's client is gone (a release) it is built again from the store, never
+  // from a new starting block; when there is nothing to build from, the answer
+  // is "locked". A lock this tab knows that the library does not (a message of
+  // another tab, a record not in the store's rows yet) is honoured by not
+  // asking the library at all; a client that is locked whose record is not in
+  // the store is asked, its call is the library's own retry of the write.
+  async #updateLocked() {
+    if (!this.#main || this.#main.closed) {
+      await this.#makeMain('main');
+      const mode = await this.#main.rootMode(this.#now());
+      const open = mode === 1 ? await this.#openOrder(this.#pickOrder({ allowLearned: false })) : [];
+      if (open.length < 2) return this.#lockedResult();
+      const rc = await this.#main.clientOpen(0, 0, open, this.#now());
+      if (rc !== R.OK) return this.#lockedResult();
+      this.#order = open;
+    } else if (!this.#order.length || (await this.#main.stat(5)) === 0) {
+      return this.#lockedResult();
+    }
+    if ((await this.#main.storeInfo(3)) === 0 && (await this.#main.stat(6)) === 0) return this.#lockedResult();
+    await this.#reopenOrder();
+    return this.#result(await this.#stepOnce(), 'locked');
+  }
+
+  async #lockedResult() {
+    return {
+      state: NETWORK_STATE.LOCKED, code: S.LOCKED, advanced: false,
+      trustedHeight: this.#trusted ? this.#trusted.height : -1, tip: 0, asked: 0,
+      waiting: false, locked: true,
+      recordSaved: this.#main && !this.#main.closed ? (await this.#main.storeInfo(3)) > 0 : false,
+    };
+  }
+
   async #update(maxMs) {
     this.#need('holder');
-    if (this.#locked) {
-      // locked: no new block is verified; the library's own retry and resend run
-      await this.#reopenOrder();
-      return this.#result(await this.#stepOnce(), 'locked');
-    }
+    if (this.#locked) return this.#updateLocked();
     if (!this.#main || this.#main.closed || !this.#order.length || (await this.#main.stat(5)) === 0) {
       const rc = await this.#restartClient();
       if (rc && rc.state !== NETWORK_STATE.BEING_CHECKED && rc.state !== NETWORK_STATE.OK) return rc;
+    }
+    // a pair noted by a proof's header fetch (D8), or a learned primary: rebuilt
+    // now, never while a wait is open
+    if (this.#needRebuild && (await this.#main.stat(3)) === 0) {
+      this.#needRebuild = false;
+      await this.#rebuild({});
     }
     let waited = 0; let secondTry = false;
     // A provider that stays dead must not block the check for the whole
@@ -1063,7 +1152,10 @@ export class Light {
         case S.EXPIRED: {
           // 4.1 case 3: 48 hours old or older: a new starting block from the entry nodes
           const fresh = await this.#restartClient(true);
-          if (fresh && fresh.state !== NETWORK_STATE.BEING_CHECKED && fresh.state !== NETWORK_STATE.OK) return { ...this.#result(r, fresh.state), reason: fresh.reason };
+          if (fresh && ((fresh.state !== NETWORK_STATE.BEING_CHECKED && fresh.state !== NETWORK_STATE.OK) ||
+                        fresh.reason === 'wait-open' || fresh.reason === 'lock-not-saved')) {
+            return { ...this.#result(r, fresh.state), reason: fresh.reason };
+          }
           continue;
         }
         case S.CLOCK:
@@ -1075,10 +1167,13 @@ export class Light {
           this.#state = NETWORK_STATE.COULD_NOT_CHECK;
           return this.#result(r, 'could-not-check');
         case S.STORE:
-          // a store write did not complete (no space, a closed database): nothing
-          // was saved, the module's copy is as it was, the next update() works
-          // when the write works again
+          // a store write did not complete (no space, a closed database). A write
+          // that failed never changes the module's copy; a block written BEFORE
+          // the failing write (the new block itself, when only the pruning of
+          // old blocks failed) stays written, so the trusted block is read
+          // again. The next update() works when the write works again.
           this.#state = NETWORK_STATE.COULD_NOT_CHECK;
+          await this.#takeTrusted();
           return this.#result(r, 'could-not-check', { reason: 'store' });
         default:
           throw new LightError(`The light module failed (step ${r.code}).`, 'module');
@@ -1093,14 +1188,28 @@ export class Light {
   }
 
   async #afterAdvance(advanced) {
-    const t = await this.#main.trusted();
-    if (t) {
-      this.#trusted = { height: t.height, time: t.time, hash: t.hash };
-      if (advanced) this.#rememberTrusted();
-    }
+    await this.#takeTrusted(advanced);
   }
 
+  // The page takes over the newest trusted block of the module — after a step,
+  // after a proof check and after a list refresh (each can raise it: the header
+  // h + 1 of a proof is verified and kept) — so that newestVerified() and the
+  // 30-block rule of the next question start from it. A higher block than the
+  // page knew is written to the store's summary and told to the other tabs.
+  async #takeTrusted(advanced = false) {
+    if (!this.#main || this.#main.closed) return;
+    const t = await this.#main.trusted();
+    if (!t) return;
+    const grew = !this.#trusted || t.height > this.#trusted.height;
+    this.#trusted = { height: t.height, time: t.time, hash: t.hash };
+    if ((advanced || grew) && this.#role === 'holder') this.#rememberTrusted();
+  }
+
+  // Two signed histories were found (by a step or by the fetch of a proof's
+  // header): the lock, the learned sessions closed, the other tabs told. Once:
+  // a lock that is already known is not announced again.
   async #enterLocked(why) {
+    if (this.#locked && why === 'found') { await this.#closeLearned(); return; }
     this.#locked = true;
     this.#state = NETWORK_STATE.LOCKED;
     await this.#closeLearned();
@@ -1113,7 +1222,10 @@ export class Light {
     return {
       state, code: r.code, advanced: r.res.ADVANCED === 1,
       trustedHeight: r.res.TRUSTED, tip: r.res.TIP, asked: r.res.ASKED,
-      waiting: false, locked: this.#locked, ...extra,
+      waiting: false, locked: this.#locked,
+      // whether the record of a locked client is in the store (false: the write
+      // did not complete and the object holds the lock alone: it is not freed)
+      recordSaved: r.res.RECORD_SAVED === 1, ...extra,
     };
   }
 
@@ -1126,7 +1238,7 @@ export class Light {
     const open = await this.#openOrder(order);
     if (open.length < 2) return false;
     const freed = await this.#main.clientFree(false);
-    if (freed === R.WAIT_OPEN) return false;
+    if (freed === R.WAIT_OPEN || freed === R.LOCK_UNSAVED) return false;
     const rc = await this.#main.clientOpen(0, 0, open, this.#now());
     if (rc !== R.OK) return false;
     this.#order = open;
@@ -1148,10 +1260,20 @@ export class Light {
   // stored blocks when there is a fresh one, else a new starting block
   async #restartClient(forceFresh = false) {
     if (!this.#main || this.#main.closed) await this.#makeMain('main');
-    await this.#main.clientFree(true);
+    // never forced: an open wait, or a locked client whose record is not in the
+    // store yet, is not thrown away (5.1, K25-10); the caller goes on with it
+    const freed = await this.#main.clientFree(false);
+    if (freed === R.WAIT_OPEN || freed === R.LOCK_UNSAVED) {
+      return { state: this.#locked ? NETWORK_STATE.LOCKED : NETWORK_STATE.BEING_CHECKED, reason: freed === R.WAIT_OPEN ? 'wait-open' : 'lock-not-saved' };
+    }
     const now = this.#now();
     const mode = forceFresh ? 2 : await this.#main.rootMode(now);
-    if (mode === 2) return this.#freshStart();
+    if (mode === 2) {
+      // no new starting block under a lock (K25-10)
+      if (this.#locked) return { state: NETWORK_STATE.LOCKED, reason: 'locked' };
+      await this.#useUpNumber();
+      return this.#freshStart();
+    }
     const open = await this.#openOrder(this.#pickOrder({ allowLearned: !this.#locked }));
     if (open.length < 2) return this.#noStart('providers-silent', true);
     const rc = await this.#main.clientOpen(0, 0, open, now);
@@ -1242,6 +1364,17 @@ export class Light {
     try {
       const ver = await inst.proofVerify(leg, keys, newestVerified, this.#now());
       if (ver.cls === R.NO_HEADER) return { class: PROOF_CLASS.NO_HEADER, why: 0, height: read.height };
+      // The fetch of the header h + 1 is the same call a step makes: every
+      // outcome keeps its meaning. The caller gets NO_HEADER as before.
+      if (ver.cls === R.ATTACK) {
+        await this.#enterLocked('found');
+        return { class: PROOF_CLASS.NO_HEADER, why: 0, height: read.height, reason: 'locked' };
+      }
+      if (ver.cls === R.DIVERGE) {
+        this.#noteDiverge(ver.pair);
+        return { class: PROOF_CLASS.NO_HEADER, why: 0, height: read.height, reason: 'diverge' };
+      }
+      if (ver.cls === R.STORE) return { class: PROOF_CLASS.NO_HEADER, why: 0, height: read.height, reason: 'store' };
       if (ver.cls < 0) throw new LightError(`The proof check failed (${ver.cls}).`, 'module');
       if (ver.cls !== 0) return { class: PROOF_CLASS_BY_CODE[ver.cls] ?? PROOF_CLASS.CALLER, why: ver.why, height: read.height };
       const out = await finish(inst);
@@ -1249,7 +1382,17 @@ export class Light {
       return { class: PROOF_CLASS_BY_CODE[cls] ?? PROOF_CLASS.CALLER, why, height: read.height, ...rest };
     } finally {
       await inst.proofFree().catch(() => {});
+      // the header h + 1 may have been verified and kept: the page's newest
+      // trusted block is the module's again
+      await this.#takeTrusted().catch(() => {});
     }
+  }
+
+  // other proposer priorities found while a header was fetched (D8): the pair
+  // is not used together again and the next update() rebuilds
+  #noteDiverge(pair) {
+    if (pair && pair[0] >= 0 && pair[1] >= 0) this.#pairs.add(pairKey(pair[0], pair[1]));
+    this.#needRebuild = true;
   }
 
   // ── the list (5.1) ───────────────────────────────────────────────────────
@@ -1264,7 +1407,7 @@ export class Light {
     return this.#once('refresh', async () => {
       this.#need('holder');
       if (!this.#order.length) throw new LightError('The light client has no providers yet.', 'not-ready');
-      const out = { ok: false, bad: [], newerGeneration: [], height: 0 };
+      const out = { ok: false, bad: [], newerGeneration: [], olderGeneration: [], height: 0 };
       const open = [];
       for (const idx of this.#order) if ((await this.#main.sessInfo(idx, 0)) === 2) open.push(this.#nodes.find(n => n.index === idx));
       if (!(await this.mayDialLearned())) {
@@ -1279,10 +1422,17 @@ export class Light {
           out.ok = true; out.height = r.height; out.epoch = r.epoch; out.members = r.members; out.settings = r.settings;
           break;
         }
+        // only the KNOWN generation can lead to BAD_NODE; a newer one asks for an
+        // update (when an entry node says it), a LOWER one is an older node:
+        // no mark and no "update your wallet" (5.2)
         if (r.code === R.BAD_NODE) out.bad.push(node.pinHex);
         else if (r.code === R.NEWER_GEN) out.newerGeneration.push({ pin: node.pinHex, entry: node.entry });
+        else if (r.code === R.OLDER_GEN) out.olderGeneration.push({ pin: node.pinHex, entry: node.entry });
+        else if (r.code === R.ATTACK) { await this.#enterLocked('found'); out.last = r.code; break; }
+        else if (r.code === R.DIVERGE) { this.#noteDiverge(r.pair); }
         out.last = r.code;
       }
+      await this.#takeTrusted().catch(() => {});
       if (!out.ok) return out;
       out.validators = (await this.#main.valsetPins()) ?? [];
       out.addresses = await this.#askAddresses(open, [...out.validators, ...out.members.map(m => m.fp)]);
@@ -1325,7 +1475,11 @@ export class Light {
       if (!(await this.mayDialLearned())) return [];
       const web = shuffled(nodes.filter(n => n.web), n => this.#random(n));
       const rest = shuffled(nodes.filter(n => !n.web), n => this.#random(n));
-      const picked = [...web, ...rest].slice(0, Math.min(max, MAX_TESTS_PER_OPENING));
+      // at most 3 untested nodes per OPENING (5.1), not per call: the count is
+      // kept in this object
+      const room = Math.max(0, MAX_TESTS_PER_OPENING - this.#testsMade);
+      const picked = [...web, ...rest].slice(0, Math.min(max, room));
+      this.#testsMade += picked.length;
       const results = [];
       const scout = await this.#newInstance('scout');
       try {
@@ -1339,6 +1493,9 @@ export class Light {
           if (this.#opts.script) await this.#opts.script(scout, { index: idx, host: node.host, port: node.port, pinHex: node.pin, entry: false }, 'scout');
           const t = await scout.testNode(idx, this.newestVerified());
           await scout.sessClose(idx);
+          // a lock that appeared while the test ran: whatever the node said, the
+          // result is "locked", never "good" (a learned node is not used under a lock)
+          if (!(await this.mayDialLearned())) { results.push({ pin: node.pin, status: 'locked' }); continue; }
           results.push({ pin: node.pin, ...this.#testStatus(t) });
         }
       } finally {
@@ -1354,6 +1511,8 @@ export class Light {
       case R.OK: return { status: 'good', tip: t.tip, generation: t.generation };
       case R.BUSY: return { status: 'busy', code: t.code };
       case R.NEWER_GEN: return { status: 'newer-generation', generation: t.generation, code: t.code };
+      // a LOWER generation: an older node, no mark, and not "update your wallet"
+      case R.OLDER_GEN: return { status: 'older-generation', generation: t.generation, code: t.code };
       case R.BEHIND: return { status: 'behind', tip: t.tip, code: t.code };
       case R.KEY: return { status: 'wrong-key', code: t.code };
       default: return { status: 'no-answer', code: t.code };
@@ -1364,11 +1523,15 @@ export class Light {
 
   // release(): the work is done. Sessions close always; the module is freed
   // unless a witness's wait is open — the object may not go while a wait is
-  // open, so the instance stays and only its sessions close (5.1).
+  // open, so the instance stays and only its sessions close (5.1). It does not go
+  // either while the client is locked and its attack record is not in the store
+  // (reason 'lock-not-saved'): then the object holds the lock alone. `force`
+  // overrides only the wait; nothing forces the lock out but close().
   release({ force = false } = {}) {
     return this.#once('release', async () => {
       if (!this.#main || this.#main.closed) return { released: true };
       await this.#main.sessCloseAll();
+      if ((await this.#main.stat(6)) === 1) return { released: false, reason: 'lock-not-saved' };
       if (!force && (await this.#main.stat(3)) === 1) return { released: false, reason: 'wait-open' };
       await this.#main.drop();
       this.#instances.delete(this.#main);
