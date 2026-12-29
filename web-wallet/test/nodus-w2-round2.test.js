@@ -31,13 +31,15 @@ const row = (extra = {}) => ({ chain: 'nodus', address: OWN, to: TO, symbol: 'NO
 
 function client(extra = {}) {
   const calls = { asked: [], scans: 0, opens: [] };
-  return Object.assign({
+  const made = Object.assign({
     state: 'ready', fingerprint: OWN, proofable: true, calls, serverFingerprint: () => hex(0xe1),
     scanConfirm: async () => { calls.scans++; return { tip: '1005', found: false }; },
     list: async () => ({ tip: '1005', coins: [], truncated: false }),
     stateProof: async request => { calls.asked.push(request); return { raw: Uint8Array.of(7), serverError: 0 }; },
-    keptDrop: async () => true, secondOpen: async a => { calls.opens.push(a); return {}; }, secondClose: async () => {}
+    keptDrop: async () => true,
+    withSecond: async (target, use) => { calls.opens.push(target); return use({ stateProof: args => made.stateProof({ ...args, session: 1 }), resend: args => made.resend({ ...args, session: 1 }) }); }
   }, extra);
+  return made;
 }
 // a light client whose answers the test scripts; `options` records how withLight was called
 function light({ script, newest = 100 }) {

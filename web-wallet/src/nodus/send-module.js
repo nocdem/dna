@@ -680,6 +680,8 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       if (rc === -2) error.final = true;
       throw error;
     },
+    // Closes the session and keeps the identity: connectNetwork() connects again (src/nodus/client.js disconnect).
+    async disconnect() { check(await call('nsw_disconnect')); },
     // The native row (total / spendable, as ever) and one row per PINNED
     // token (nodus-send-wasm.c nsw_bal_pin_*; design 2026-10-22-connect-
     // native-tokens-design.md §6 items 2 and 9): [{ tokenId, total,
@@ -826,13 +828,16 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
       return num('nsw_kept_drop', ['string'], [intentId]) === 0;
     },
     // The second session (plan 6.8): one node, the one key given for its address. -> { fingerprint } (the key hash
-    // the module saw). A new open closes the one before.
-    async secondOpen({ host, port, pin } = {}) {
+    // the module saw). A new open closes the one before. `throwaway`: with a random identity instead of the wallet's.
+    async secondOpen({ host, port, pin, throwaway = false } = {}) {
       if (typeof host !== 'string' || !IPV4.test(host) || !Number.isInteger(port) || port < 1 || port > 65535 || typeof pin !== 'string' || !HEX128.test(pin)) throw new Error('Invalid node address.');
-      check(await call('nsw_second_open', ['string', 'number', 'string'], [host, port, pin]));
+      check(await call('nsw_second_open', ['string', 'number', 'string', 'number'], [host, port, pin, throwaway === true ? 1 : 0]));
       return { fingerprint: str('nsw_second_fp') };
     },
     async secondClose() { check(await call('nsw_second_close')); },
+    // Synchronous: true = the next call asks the second session, false = the main one again (src/nodus/client.js switches
+    // around one queued call).
+    secondUse(on) { num('nsw_second_use', ['number'], [on ? 1 : 0]); },
     // The keepalive. It is also what redials after a drop (nodus_client_tick), and
     // that redial may pick any address of this module's list. A learned address
     // is dialled only while the stored lock allows it (plan 6.3, O4): when the

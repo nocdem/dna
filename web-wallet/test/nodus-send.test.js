@@ -136,6 +136,23 @@ test('lock order: queue stopped -> cancel flag -> socket closed -> memory zeroed
   assert.deepEqual(slow.log, ['cancel', 'lock', 'release']); assert.equal(slow.state.zeroAtRelease, true);
 });
 
+// Leaving a node with the same client (Connect's own page keeps no words to make a new one). Mock module: the C side
+// (nsw_disconnect, then nsw_connect again) runs in the trial network.
+test('disconnect: the session closes, the identity stays, nothing goes out meanwhile, and connectNetwork connects again', async () => {
+  const mock = createMockNodusModule(), states = [], cleared = [];
+  mock.module.disconnect = async () => { mock.log.push('disconnect'); mock.state.connected = false; };
+  const client = createNodusClient({ factory: mock.factory, onState: state => states.push(state), setInterval: () => 7, clearInterval: id => cleared.push(id) });
+  await client.identify({ seed: new Uint8Array(32).fill(5), fingerprint: FINGERPRINT });
+  await client.disconnect(); assert.equal(mock.log.includes('disconnect'), false, 'nothing to leave');
+  await client.connectNetwork(); states.length = 0;
+  const leaving = client.disconnect();
+  await assert.rejects(client.balance(), /not ready/); await leaving;
+  assert.deepEqual(states, ['identified']); assert.deepEqual(cleared, [7], 'no keepalive without a session'); assert.equal(client.identified, true);
+  assert.equal(await client.connectLocal(() => 'local'), 'local');
+  await client.connectNetwork(); assert.equal(client.state, 'ready'); assert.equal((await client.balance()).total, '450000000');
+  client.lock(); await assert.rejects(client.disconnect(), /locked/);
+});
+
 // LOCAL FIRST (identify / connectNetwork): the client's state machine.
 // Against the mock module: proves the JS gates and the queue, not the C
 // side (nodus-send-wasm.c nsw_identify / nsw_connect, nc_wasm.c session_ok).

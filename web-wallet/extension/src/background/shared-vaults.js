@@ -1,4 +1,4 @@
-import { NODUS_REVIEW_MS } from '../../../src/adapters/nodus.js';
+import { NODUS_REVIEW_MS, resolveChainName } from '../../../src/adapters/nodus.js';
 import { formatUnits } from '../../../src/core.js';
 import { NODUS_ASSET } from '../../../src/nodus/network.js';
 import { provenNameAnswer } from '../../../src/nodus/proven-names.js';
@@ -19,9 +19,11 @@ export function createSharedVaults({ active }) {
     async read(method, fields) {
       if (!SHARED_READS.includes(method)) throw new Error('Unsupported shared-vault read.');
       const session = active(), client = session.client;
-      // The page has no light client: the name of a member is proven here, in the background, and the answer carries
-      // `committedHeight` as the page's parseNameOf wants it (and `reportedByOne` when only an entry node says it).
-      const value = method === 'nameOf' ? await provenNameAnswer(client, fields?.owner) : await client[method](fields);
+      // The page has no light client: the name of a member, and the owner of a name typed for a new member, are proven here, in
+      // the background. The answer to nameOf carries `committedHeight` as the page's parseNameOf wants it (and `reportedByOne`
+      // when only an entry node says it); a name that is false, or that nobody holds, is an error.
+      const value = method === 'nameOf' ? await provenNameAnswer(client, fields?.owner)
+        : method === 'nameLookup' ? await resolveChainName(client, fields?.name) : await client[method](fields);
       same(session, client); return value;
     },
     async prepare(method, fields) {

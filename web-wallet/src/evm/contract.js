@@ -240,12 +240,12 @@ export class EvmAccount {
     const locked = this.lockedInputs();
     const candidates = coins.filter(c => !locked.has(c.nullifier));
     if (candidates.length === 0) throw new Error(locked.size ? 'Your coins are held by a pending transaction. Wait for it to be included or to expire.' : 'Insufficient NODUS balance for the network fee.');
-    const d = decodeEvmBuilt(await basis.build(extra => this.client.evmBuild({
+    const d = decodeEvmBuilt(await basis.build((extra, options) => this.client.evmBuild({
       op, to: op === 'call' ? req.to : '', valueWei: weiToWord(valueWei), gasLimit: isVm ? gasLimit.toString() : '0',
       nonce: acct.nonce.toString(), data, accessList: req.accessList ?? [], amount: (req.amountRaw ?? 0n).toString(),
       dest: req.dest ?? '', ticketId: req.ticketId ?? '', units: units.toString(), estimateUnits: estimateUnits.toString(),
       estimateGas: estimateGas.toString(), expiryHeight: expiryHeight.toString(), coins: candidates, ...extra
-    })));
+    }, options)));
     basis.finish('transaction');
     // The signed envelope must be exactly what was requested.
     const same = d.op === op && d.chainId === this.client.chainId && d.expiryHeight === expiryHeight &&
@@ -330,13 +330,22 @@ export class EvmAccount {
   // { status: 'applied-success' | 'applied-failed', receipt } or { status:
   // 'refused' } once the chain is past `expiryHeight` without a receipt
   // (refused before execution, or never included: nothing was charged).
+  // Whether the expiry has passed. The connected node's height only starts the question ("refused" lets the user send the same
+  // again): the answer is the height the light client verified, or, when there is none, that of a node the wallet came with.
+  async expired(expiryHeight, signal) {
+    const heights = this.client.verifier?.heights;
+    let height = null;
+    if (typeof heights === 'function') { try { height = await heights(); } catch { height = null; } }
+    if (typeof height !== 'bigint' || height <= 0n) height = parseRulesetInfo(await this.client.rulesetInfo({ signal, entry: true })).tip;
+    return height > expiryHeight;
+  }
   async waitForReceipt(intentId, expiryHeight, { signal } = {}) {
     let delay = POLL_MIN_MS;
     for (let round = 0; round < POLL_MAX_ROUNDS; round++) {
       const receipt = await this.client.evmReceipt({ intentId }, { signal });
       if (receipt) return { status: receipt.status, receipt };
       const tip = parseRulesetInfo(await this.client.rulesetInfo({ signal })).tip;
-      if (tip > expiryHeight) {
+      if (tip > expiryHeight && await this.expired(expiryHeight, signal)) {
         // one more read: the receipt may have landed in the last block seen
         const last = await this.client.evmReceipt({ intentId }, { signal });
         return last ? { status: last.status, receipt: last } : { status: 'refused' };

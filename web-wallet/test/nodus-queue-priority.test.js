@@ -321,7 +321,7 @@ test('Q10: a view has the whole surface except the connection operations; getter
   const { client } = await readyClient();
   let view;
   await client.userFlow(opened => { view = opened; });
-  const absent = ['unlock', 'identify', 'connectNetwork', 'checkLiveness'];
+  const absent = ['unlock', 'identify', 'connectNetwork', 'disconnect', 'checkLiveness'];
   assert.deepEqual(Object.keys(view).sort(), Object.keys(client).filter(key => !absent.includes(key)).sort());
   for (const key of absent) assert.equal(typeof view[key], 'undefined', key);
   assert.equal(typeof view.userFlow, 'function'); assert.equal(typeof view.lock, 'function');

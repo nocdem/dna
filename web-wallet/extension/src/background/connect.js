@@ -1,4 +1,5 @@
 import { createMessagesSession } from '../../../src/connect/ui/messages.js';
+import { createSecondMemory } from '../../../src/connect/second-nodes.js';
 import { counterStorageKey, deleteVaultHistory, StorageError, MAX_INVOCATIONS } from '../../../src/connect/store.js';
 
 const ACTIONS = new Set([
@@ -16,6 +17,9 @@ export function createConnect({ storage, sessionFactory = createMessagesSession,
   deleteHistory = deleteVaultHistory, onChange } = {}) {
   let epoch = 0, client, session, pending = Promise.resolve();
   let closingText = 'Messages opens as soon as your wallet is open.';
+  // A reconnect is a new session here; what the opening remembers of its nodes stays until the wallet is locked or another opens.
+  const secondMemory = createSecondMemory();
+  let memoryOf;
   const enqueue = run => {
     const job = pending.catch(() => {}).then(run);
     pending = job; return job;
@@ -50,8 +54,9 @@ export function createConnect({ storage, sessionFactory = createMessagesSession,
     close();
     const currentEpoch = epoch;
     client = detail.client;
+    if (memoryOf !== client.fingerprint) { secondMemory.clear(); memoryOf = client.fingerprint; }
     let opened;
-    opened = session = sessionFactory({ counterStorage, onChange: () => {
+    opened = session = sessionFactory({ counterStorage, secondMemory, onChange: () => {
       if (epoch === currentEpoch && session === opened) onChange?.();
     } });
     try { await opened.open(detail); }
@@ -84,6 +89,7 @@ export function createConnect({ storage, sessionFactory = createMessagesSession,
   }
   const unread = () => session?.unread?.() ?? { count: 0, caughtUp: false };
   return { open, ready, close, getState, action, unread,
+    locked() { close(); secondMemory.clear(); memoryOf = undefined; },
     sent: detail => session?.walletExtension.nodusSent(detail),
     async deleteHistory(vaultId) { close(); await deleteHistory(vaultId, undefined, counterStorage); }
   };

@@ -109,7 +109,7 @@ export async function parseHistory(text, id, key, now = Date.now()) {
   for (const [chain, h] of Object.entries(value)) {
     // the proven coins: an unreadable list is left out (the coins are proven again), never the whole history
     if (chain === NODUS_COINS_KEY) {
-      if (h && typeof h.address === 'string' && h.address.length > 0 && h.address.length <= 128) { try { fromSavedCoins(h.coins); out[chain] = { address: h.address, readAt: h.readAt, coins: h.coins }; } catch { /* proven again */ } }
+      if (h && typeof h.address === 'string' && /^[0-9a-f]{128}$/.test(h.address) && Number.isSafeInteger(h.readAt) && h.readAt > 0 && h.readAt <= now + 60000) { try { fromSavedCoins(h.coins); out[chain] = { address: h.address, readAt: h.readAt, coins: h.coins }; } catch { /* proven again */ } }
       continue;
     }
     const nodus = chain === NODUS_ASSET.chain;

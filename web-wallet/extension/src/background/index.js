@@ -110,7 +110,7 @@ export async function createBackground({ storage = chrome.storage.local, alarms 
   attention = createAttention({ action, notifications, runtime, windows, tabs, messenger, approvals, getUnread: () => connect.unread(), getUiState, showConnectIn });
   const nodus = createNodus({ ...nodusOptions, storage, lockCoordinator, getAddresses: () => walletKeys.getAddresses(), getPqAddresses: () => walletKeys.getPqAddresses(),
     onActivityChanged: (rows, options) => { void transactionNotifications?.observe(rows, options).catch(() => {}); },
-    onLock: () => { void incomingNotifications?.stop().catch(() => {}); evm?.lock(); connectedSites?.clear(); },
+    onLock: () => { connect.locked(); void incomingNotifications?.stop().catch(() => {}); evm?.lock(); connectedSites?.clear(); },
     getWords: () => walletKeys.getRecoveryPhrase(), onClient: client => { walletKeys?.replaceNodusClient(client); connect.ready(client); },
     onIdentified: detail => connect.open(detail), onClientClosing: client => connect.close(client), onSent: detail => connect.sent(detail),
     onStateChanged() {

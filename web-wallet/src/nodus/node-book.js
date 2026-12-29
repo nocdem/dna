@@ -47,12 +47,11 @@ export const KEEP_SECONDS = 14 * 86400;      // an entry is deleted 14 days afte
 export const BAD_SECONDS = 7 * 86400;        // a node proven wrong, and an address that failed
 export const REFRESH_SECONDS = 24 * 3600;    // one list refresh in 24 hours of use
 export const BOOK_LIST = 'node-book';        // the name of the list in the light store
-// Whether the wallet's OWN session (balance, names, fee, sending, messages) may run at a learned node. FALSE until
-// package W2 is in: names, balances and fees are not proven yet, so a stranger could give a false address for a
-// name. The light client uses learned nodes either way; learning, testing and keeping go on. It is turned on when
-// every row of plan section 9 marked "changed" is proven by the wallet itself. createNodeList takes it as the default
-// of its option `sessionsAtLearned`, so a test can set either value.
-export const SESSIONS_AT_LEARNED_NODES = false;
+// Whether the wallet's OWN session (balance, names, fee, sending, messages) may run at a learned node. What such a node says
+// is proven, harmless, or asked at an entry node instead (plan section 9; src/nodus/client.js ENTRY_OPS). The light client uses
+// learned nodes either way. createNodeList takes it as the default of its option `sessionsAtLearned`, so a test can set
+// either value.
+export const SESSIONS_AT_LEARNED_NODES = true;
 export const RETRY_MINUTES = Object.freeze([1, 2, 5, 10]);   // after a round that did not end in "ok": then every 10 minutes
 export const RETRY_DISAGREE_MINUTES = 30;                    // starting blocks that disagree: every 30 minutes
 export const RETRY_LOCKED_MINUTES = 10;                      // locked and the record not saved: every 10 minutes
@@ -124,7 +123,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   // when the two differ or none is known. It goes with the stored book and is checked when read (priceOf).
   let price = null;
   let cycle = new Set();        // pins used by the attempts of this opening
-  const sessionSkip = new Set(); // asked and found newer than we know: not asked again in this opening
+  const sessionSkip = new Set(); // asked and found newer than we know, or its height did not fit the chain: not used again in this opening
   const failedAttempts = new Map(); // learned addresses of failed attempts, held when a later attempt connects
 
   const shuffle = list => {
@@ -265,7 +264,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       if (allowLearned) {
         for (const n of learned.values()) {
           // only the address that was tested good
-          if (dialableNode(n)) pool.push({ host: n.goodHost, port: WEB_PORT, pin: n.pin, entry: false });
+          if (dialableNode(n) && !sessionSkip.has(n.pin)) pool.push({ host: n.goodHost, port: WEB_PORT, pin: n.pin, entry: false });
         }
       }
       // A round: every node is used once before one is used twice. What is left of a round is drawn first, the
@@ -292,11 +291,49 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       return chosen.map(c => ({ host: c.host, port: c.port, pin: c.pin, entry: c.entry, label: c.label }));
     },
 
+    // ── drawing for Connect's second opinion (plan 6.8) ──────────────────
+    // The nodes Connect may ask over the second session with a throw-away key: every node with a known owner and a browser
+    // entry that is not marked, did not fail and is not the node of the main session; an untested learned node may be drawn
+    // (the one key makes the dial safe). An entry node is ours; a learned node of one of our owner addresses counts as ours too
+    // (two owner addresses of ours must not make "another owner"). A learned validator has no proven owner and is never drawn.
+    // -> [{ host, port, pin, entry, ours, owner, label? }], in no order.
+    drawable({ main = '', skip = [] } = {}) {
+      const barred = new Set([main, ...skip]);
+      const out = entries.filter(e => !barred.has(e.pin)).map(e => ({ host: e.host, port: e.port, pin: e.pin, entry: true, ours: true, owner: 'ours', label: e.label }));
+      for (const n of learned.values()) {
+        if (barred.has(n.pin) || n.owner === null || n.web !== true || marked(n)) continue;
+        const host = goodNow(n) ? n.goodHost : usableHosts(n)[0];
+        if (!host) continue;
+        const mine = ours.has(n.owner);
+        out.push({ host, port: WEB_PORT, pin: n.pin, entry: false, ours: mine, owner: mine ? 'ours' : n.owner });
+      }
+      return out;
+    },
+    // One random node out of drawable(). `chosen` holds the nodes already taken for this question (at most one is used): the
+    // next one comes from ANOTHER owner, another /16 network preferred and not required. Nothing a node sends orders the draw
+    // (the device's randomInt); no clock is read, and the rounds of attempt() are left alone. -> a node or null (none).
+    drawNode({ main = '', skip = [], chosen = [] } = {}) {
+      const taken = chosen.filter(c => c && typeof c.pin === 'string');
+      let pool = book.drawable({ main, skip: [...skip, ...taken.map(c => c.pin)] });
+      if (taken.length > 0) {
+        const owners = new Set(taken.map(c => c.owner));
+        pool = pool.filter(c => !owners.has(c.owner));
+        const networks = new Set(taken.map(c => group16(c.host)));
+        const apart = pool.filter(c => !networks.has(group16(c.host)));
+        if (apart.length > 0) pool = apart;
+      }
+      return pool.length > 0 ? pool[randomInt(pool.length)] : null;
+    },
+    // The way out: `count` different nodes of ours (browser entries), never `main`, never a pin of `skip`. Fewer when fewer remain.
+    drawOurs({ main = '', skip = [], count = 2 } = {}) {
+      return shuffle(entries.filter(e => e.pin !== main && !skip.includes(e.pin))).slice(0, count)
+        .map(e => ({ host: e.host, port: e.port, pin: e.pin, entry: true, ours: true, owner: 'ours', label: e.label }));
+    },
+
     // What came of an attempt. `connected` is the key hash that answered ('' when none did). A learned node that
     // answered is good. The learned addresses of an attempt that failed are NOT held against anybody yet: a device
     // without network fails every address. They are held when a later attempt connects (so the network worked):
-    // then none of them is dialled again for 7 days, whatever key it is named for; that is no mark against the
-    // node (plan 5.2).
+    // then none of them is dialled again for 7 days for that key; that is no mark against the node (plan 5.2).
     //
     // An attempt that connected also tells which addresses failed: the C client dials the list in order from its
     // first address (nodus_client.c nodus_client_connect), so every address BEFORE the one that answered failed.
@@ -307,13 +344,16 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         for (const a of addresses) if (!a.entry) failedAttempts.set(`${a.host}|${a.pin}`, { host: a.host, pin: a.pin });
         return;
       }
+      // The module does not say why an address of the attempt failed: silent, or another key. A learned address is dialled here only
+      // after the right key answered there (dialableNode), so the failure is held against this key at this address and not against
+      // the address: the light client's next test tells the two apart (applyTests).
       const n = learned.get(connected);
       const at = addresses.findIndex(a => a.pin === connected);
       // good belongs to the address that answered
       if (n && at >= 0) { n.goodAt = Math.max(blockTime, 1); n.goodHost = addresses[at].host; }
-      for (const f of failedAttempts.values()) if (f.pin !== connected) markFailed(f.host, f.pin);
+      for (const f of failedAttempts.values()) if (f.pin !== connected) markFailed(f.host, f.pin, false);
       failedAttempts.clear();
-      for (const a of at > 0 ? addresses.slice(0, at) : []) if (!a.entry) markFailed(a.host, a.pin);
+      for (const a of at > 0 ? addresses.slice(0, at) : []) if (!a.entry) markFailed(a.host, a.pin, false);
     },
 
     // ── trying (plan 5.1 "Trying") ───────────────────────────────────────
@@ -370,6 +410,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
 
     // The lock was cleared (plan 4.4): the list of learned nodes is emptied and learned again.
     // The price goes too: it was read from the same history as the list.
+    skip(pin) { sessionSkip.add(pin); },
     clearLearned() { learned = new Map(); refreshedAt = 0; cycle = new Set(); price = null; },
 
     // Refresh: once in 24 hours of use, and when fewer than 4 good learned nodes are left (plan 5.1).
@@ -511,6 +552,8 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
   // always writes its own memory)
   let role = saved ? 'unknown' : 'holder';
   let dirty = false;                    // changes kept in memory because this tab may not write
+  let noLight = false;                  // leaveDevice() could not take the lock along: no store is opened again in this session
+  let wantsDevice = false;              // becomeSaved() was called and has not succeeded yet
   let retryTimer, retryStep = 0, settled = false, recordSaved = false, onlineHandler = null;
   const state = { checks: 0 };
 
@@ -581,7 +624,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
   function scheduleRetry() {
     clearRetry();
     if (stopped) return;
-    if (settled) { retryStep = 0; return; }
+    if (settled && !(wantsDevice && !saved)) { retryStep = 0; return; }
     liveState();
     let minutes;
     if (locked || network === NETWORK_STATE.LOCKED) {
@@ -593,7 +636,8 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
       minutes = RETRY_MINUTES[Math.min(retryStep, RETRY_MINUTES.length - 1)];
       retryStep++;
     }
-    retryTimer = after(() => { retryTimer = undefined; void controller.check({ force: true }); }, minutes * 60_000);
+    // a wallet that was saved while its list could not be moved to the device: the move is tried again first (it ends with a check)
+    retryTimer = after(() => { retryTimer = undefined; void (wantsDevice && !saved ? controller.becomeSaved() : controller.check({ force: true })); }, minutes * 60_000);
   }
 
   // One use of the light client at a time: a round of the list (check) and a question of the wallet (withLight) never
@@ -623,6 +667,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
 
   // The wallet's light client, made and opened once. null when the wallet ended or there is no device store.
   async function openLight() {
+    if (noLight) return null;
     await controller.start();
     if (stopped || !storeOk) return null;
     const mine = light ?? (light = makeLight());
@@ -670,8 +715,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     // The addresses of the next connection attempt. Answers at once with entry nodes when nothing learned is good
     // yet, or while the book is still being read.
     async attempt() {
-      // the wallet's own session stays at the nodes it came with until package W2 proves what a node says
-      // (SESSIONS_AT_LEARNED_NODES); the light client uses the learned ones regardless
+      // without it the wallet's own session stays at the nodes it came with; the light client uses the learned ones regardless
       if (!sessionsAtLearned) return book.attempt({ allowLearned: false });
       const hasLearned = loadedBook && book.counts().good > 0;
       const allowLearned = hasLearned && await mayDialLearned();
@@ -733,11 +777,13 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
           recordSaved = r.recordSaved === true;
           trustedNow();
           liveState();
+          // a list that was due and could not be read is no finished round: it is tried again like any other
+          let listRead = true;
           if (r.state === 'ok') {
-            if (book.needsRefresh() && !locked) await refreshList(mine);
+            if (book.needsRefresh() && !locked) listRead = await refreshList(mine);
             if (!locked && book.needsTests()) await testSome(mine);
           }
-          settled = mine.status().state === NETWORK_STATE.OK;
+          settled = listRead && mine.status().state === NETWORK_STATE.OK;
           emit();
         };
         try {
@@ -890,12 +936,47 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
       return true;
     },
 
+    // The node the session is at reports a height that does not fit the verified one (plan section 9, the row on the expiry height):
+    // the surface leaves it. No mark, it may only be behind; a learned one is not taken again in this opening.
+    leaveNode(pin) {
+      if (typeof pin !== 'string' || pin === '' || serverFingerprint?.() !== pin) return false;
+      if (!book.isEntry(pin)) book.skip(pin);
+      note('node list: the connected node reports a height that does not fit the chain; another one is taken', true);
+      try { onLeave?.({ pin }); } catch { /* the surface's reaction never stops the list */ }
+      return true;
+    },
+
     // Every node a browser can reach that the wallet may dial now: the entry nodes and, unless two signed histories are known,
     // the learned nodes that were tested good (plan 9.1 step 6 sends a payment again to one of them that is a validator).
     webNodes() {
       liveState();
       return [...webEntries.map(e => ({ host: e.host, port: e.port, pin: e.pin })), ...(locked ? [] : book.lightLearned().map(n => ({ host: n.host, port: n.port, pin: n.pin })))];
     },
+
+    // ── Connect's second opinion (plan 6.8) ──────────────────────────────
+    // Whether the list of this opening was read, for the first record of a new account: waits for the round that runs (or
+    // starts the one that is due), at most `maxMs`. -> { learned, locked }. `learned`: at least one node of the chain is known;
+    // without one, or while the two signed histories lock the list, the caller takes nodes of ours at once.
+    async listed({ maxMs = 90_000 } = {}) {
+      if (stopped) return { learned: false, locked };
+      if (!locked && (running || book.refreshedAt === 0)) {
+        let timer;
+        const limit = new Promise(resolve => { timer = after(resolve, maxMs); });
+        try { await Promise.race([controller.check({ maxMs }), limit]); } finally { stopAfter(timer); }
+      }
+      return { learned: !locked && book.drawable().some(n => !n.entry), locked };
+    },
+    // One node for the second opinion: { main, skip, chosen } as book.drawNode. Nodes of ours only while the stored lock
+    // forbids learned nodes (the lock of case 7) or the book was not read from the device. `ours: true` asks for two of ours
+    // at once (the way out). -> a node, or null when there is none.
+    async draw({ main = '', skip = [], chosen = [], ours: onlyOurs = false } = {}) {
+      if (stopped) return null;
+      const learnedOk = !onlyOurs && loadedBook && await mayDialLearned();
+      if (!learnedOk) return book.drawOurs({ main, skip: [...skip, ...chosen.map(c => c.pin)], count: 1 })[0] ?? null;
+      return book.drawNode({ main, skip, chosen });
+    },
+    // The way out: up to `count` different nodes of ours.
+    ourNodes({ main = '', skip = [], count = 2 } = {}) { return stopped ? [] : book.drawOurs({ main, skip, count }); },
 
     // ── ending ───────────────────────────────────────────────────────────
     // The wallet locks, is taken over by another tab, or closes: the light client, the Web Lock and the store go.
@@ -916,11 +997,42 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
       store = null; storeOk = false;
     },
 
-    // The saved wallet is deleted: so is the light store of this site (plan 6.3), also when the open session is a
-    // temporary one (saved false): the store on the device belongs to the site, not to this session.
-    async forgetDevice() {
-      await controller.stop();
+    // The saved wallet is deleted from this device while it stays open (the reverse of becomeSaved): the light client is closed, the
+    // attack records go to a memory store, the list goes on in memory, and the store of this site is deleted, also from a session that
+    // was never saved. The lock is not lost with the store: a record that cannot be carried leaves this wallet without a light client
+    // (nothing is verified, nothing learned is dialled) until it is opened again.
+    // Rejects when the store cannot be deleted now (another tab holds it).
+    async leaveDevice() {
+      wantsDevice = false;
+      const release = async () => { const old = light; light = null; lightOpen = false; try { await old?.close(); } catch { /* the lock goes with the page anyway */ } };
+      let moved = false;
+      if (saved && !stopped) {
+        try { await starting; } catch { /* a store that did not open: nothing to carry */ }
+        liveState();
+        await release();              // ends a round that is running, so that the deletion does not wait for the network
+        await exclusive(async () => {
+          if (stopped) return;
+          await release();
+          let memory = null;
+          try {
+            // a device store that never opened may hold a lock nobody read; a lock that is known (another tab said so, or its record
+            // was never written) without a record to carry would not reach the new light client
+            if (!store) throw new Error('the device store was not read');
+            memory = await D.openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: built.clearNumber });
+            const carried = await D.carryAttackRecords(store, memory);
+            if (locked && !(carried > 0)) throw new Error('the lock has no record');
+          } catch (error) {
+            try { memory?.close(); } catch { /* nothing left */ }
+            memory = null; noLight = true;
+            note(`node list: the lock record could not be kept in memory (${error?.message ?? error}); nothing is checked until the wallet is opened again`, true);
+          }
+          try { store?.close(); } catch { /* the device store */ }
+          store = memory; storeOk = memory !== null; saved = false; role = 'holder'; dirty = true;
+          moved = storeOk;
+        });
+      }
       await D.deleteLightStore({ chainId: built.chainId });
+      if (moved && !stopped) void controller.check({ force: true });
     },
 
     // A wallet that was open without being saved is saved now (plan 6.3): from then on the list and the lock live on
@@ -929,7 +1041,8 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     // missed), its attack records that are not cleared are written to the device store, and only then the memory store
     // is dropped. When a step fails the memory store stays in use and the next round makes a light client on it again.
     async becomeSaved() {
-      if (saved || stopped) return;
+      if (saved || stopped || noLight) return;
+      wantsDevice = true;
       try { await starting; } catch { /* a store that did not open: nothing to carry */ }
       // no round and no question of the wallet uses the light client while it is made again
       const moved = await exclusive(async () => {
@@ -967,6 +1080,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     return { host: a?.host ?? n?.hosts?.[0] ?? 'unknown', origin: 'learned', pin: fp };
   }
 
+  // -> whether the list was read
   async function refreshList(light) {
     const out = await light.refreshList();
     // a newer generation named by an ENTRY node (and not by a learned one alone) is the notice (plan 5.2)
@@ -984,6 +1098,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     // node that was just read in again is marked too
     if (out.bad?.length) { book.markBad(out.bad); note(`node list: ${out.bad.length} node(s) answered wrongly and are left out for 7 days`); }
     if (out.ok) await rememberPrice(light);
+    return out.ok === true && out.validators?.length > 0;
   }
 
   // The chain's settings were proven as a whole with the refresh: the price of a gas unit in force at the next block is kept

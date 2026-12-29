@@ -709,7 +709,7 @@ test('the end of the wallet: the light client, the store and the dial source go;
   assert.equal(FakeLight.instances.length, 1, 'a stopped list opens nothing again');
   const saved = setup({ saved: true }), temporary = setup({ saved: false });
   await saved.list.start(); await temporary.list.start();
-  await saved.list.forgetDevice(); await temporary.list.forgetDevice();
+  await saved.list.leaveDevice(); await temporary.list.leaveDevice();
   assert.deepEqual(saved.deleted, [{ chainId: built.chainId }]);
   assert.deepEqual(temporary.deleted, [{ chainId: built.chainId }], 'the store of the site goes with the saved wallet, from whichever session it is deleted');
   assert.deepEqual(deleted, []);
@@ -747,8 +747,8 @@ const settle = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise
 const goodStore = async (n = 3) => { const store = fakeStore(); await store.putList('node-book', learnedBook(n, { good: Array.from({ length: n }, (_, i) => 100 + i) }).serialize()); return store; };
 
 // 1. Fails on the code before the change: attempt() then holds learned nodes, the constant does not exist.
-test('1: the wallet\u2019s own session stays at the nodes it came with (SESSIONS_AT_LEARNED_NODES false); the light client still gets the learned ones; true lets a session go to one', async () => {
-  assert.equal(SESSIONS_AT_LEARNED_NODES, false);
+test('1: the wallet\u2019s own session may go to a learned node (SESSIONS_AT_LEARNED_NODES); with the option off it stays at the nodes it came with, and the light client still gets the learned ones', async () => {
+  assert.equal(SESSIONS_AT_LEARNED_NODES, true);
   const learnedSeen = async list => {
     const seen = new Set();
     for (let i = 0; i < 60; i++) for (const a of await list.attempt()) seen.add(a.pin);
@@ -761,10 +761,10 @@ test('1: the wallet\u2019s own session stays at the nodes it came with (SESSIONS
   assert.equal(FakeLight.instances[0].opts.learned.length, 3, 'the light client uses learned nodes either way');
   assert.deepEqual(await learnedSeen(off.list), []);
   await off.list.stop();
-  // the default of the option is the constant: no option given, no learned node in an attempt
+  // the default of the option is the constant: no option given, learned nodes are among the attempts
   const dflt = createNodeList({ built, saved: true, randomInt: seeded(3), deps: { Light: FakeLight, openLightStore: async () => goodStore(), readStoredLock: async () => ({ total: 0, uncleared: 0 }) } });
   await dflt.start();
-  assert.deepEqual(await learnedSeen(dflt), []);
+  assert.ok((await learnedSeen(dflt)).length > 0);
   await dflt.stop();
   const on = setup({ store: await goodStore(), sessionsAtLearned: true });
   await on.list.start();
@@ -1110,8 +1110,9 @@ test('5: another key answered at the address: only the false claim is left alone
 
 test('5: the failed addresses are bounded, kept with the book, and joined at merge', () => {
   const book = createNodeBook({ built, randomInt: seeded(6) });
-  for (let i = 0; i < 300; i++) book.noteAttempt({ addresses: [{ host: `70.${i >> 8}.${i & 255}.1`, port: 443, pin: pin(900), entry: false }], connected: '' });
-  book.noteAttempt({ addresses: [], connected: pin(1) });
+  // the light client's test says that an address did not answer; the wallet's own attempt cannot tell and holds only the key there
+  book.ingest(two(900, 901));
+  for (let i = 0; i < 300; i++) book.applyTests([{ pin: pin(900), status: 'no-answer' }], [{ pin: pin(900), host: `70.${i >> 8}.${i & 255}.1` }]);
   const kept = Object.keys(book.failedAddresses()).length;
   assert.ok(kept > 0 && kept <= 256, `${kept} addresses`);
   assert.ok(book.serialize().failedAddresses.length <= 256);
@@ -1205,10 +1206,10 @@ test('9: a store that cannot be opened is tried again on the same schedule; a re
 test('11: deleting the saved wallet deletes the light store of the site, also from a temporary session', async () => {
   const temporary = setup({ saved: false });
   await temporary.list.start();
-  await temporary.list.forgetDevice();
+  await temporary.list.leaveDevice();
   assert.deepEqual(temporary.deleted, [{ chainId: built.chainId }]);
   const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
-  assert.match(source, /ending \? ending\.forgetDevice\(\) : deleteNodeStore\(\)\)\.catch\(error => sessionLog\.log\('net'/, 'a blocked deletion goes to the session log');
+  assert.match(source, /nodeList \? nodeList\.leaveDevice\(\) : deleteNodeStore\(\)\)\.catch\(error => sessionLog\.log\('net'/, 'a blocked deletion goes to the session log');
 });
 
 // 12. Fails on the code before the change: becomeSaved did not exist.
@@ -1268,7 +1269,7 @@ test('12: saving during the session: the light client is closed before the recor
   await failing.list.start(); await failing.list.afterReady({ fingerprint: pin(1) });
   await failing.list.becomeSaved();
   assert.deepEqual(failing.events, ['light closed', 'carried', 'device closed'], 'the memory store stays open');
-  assert.equal(failing.timers.length, 1, 'and the next round is planned');
+  assert.equal(failing.timers.length, 2, 'the list could not be read (planned once), and the move is planned again');
   await failing.list.check({ force: true });
   assert.equal(FakeLight.instances.at(-1).opts.saved, false, 'on the memory store again');
   await failing.list.stop();
@@ -1307,3 +1308,96 @@ test('a remembered price is proven again when it is older than 24 epochs of bloc
   assert.equal(PRICE_KEEP_BLOCKS, 17280);
   assert.equal(await seen(101 + PRICE_KEEP_BLOCKS), null);
 });
+
+// ── corrections after the independent check of 968325bd9 ──
+// Fails on the code before the change: the round counted as finished, and the list was asked again only after 24 hours.
+test('a list that was due and could not be read is tried again; one that was read is not', async () => {
+  const t = setup();
+  await t.list.start();
+  FakeLight.script.list = { ok: false };
+  await t.list.afterReady({ fingerprint: pin(1) });
+  assert.equal(t.list.status().network, 'ok'); assert.equal(t.timers.live()[0]?.ms, 60000);
+  FakeLight.script.list = { ok: true, validators: [pin(300)], members: [], addresses: [] };
+  t.timers.fire(t.timers.live()[0]); await t.list.check();
+  assert.equal(t.timers.live().length, 0);
+  await t.list.stop();
+});
+// Fails on the code before the change: after one failure the open wallet kept its list and its lock record in memory until it was closed.
+test('a wallet that was saved: a failed move of its list to the device is tried again until it succeeds', async () => {
+  let opens = 0; const timers = [];
+  const memory = fakeStore(), device = fakeStore();
+  FakeLight.script.list = { ok: true, validators: [pin(300)], members: [], addresses: [] };
+  const list = createNodeList({ built, saved: false, randomInt: seeded(3), setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    deps: { Light: FakeLight, readStoredLock: async () => ({ total: 0, uncleared: 0 }), carryAttackRecords: async () => {},
+      openLightStore: async args => { if (!args.saved) return memory; if (++opens === 1) throw new Error('busy'); return device; } } });
+  await list.start(); await list.afterReady({ fingerprint: pin(1) });
+  const before = timers.length;
+  await list.becomeSaved(); assert.equal(opens, 1); assert.equal(timers.length, before + 1, 'planned again');
+  timers.at(-1)(); await list.becomeSaved(); await list.check();
+  assert.equal(opens, 2); assert.equal(FakeLight.instances.at(-1).opts.saved, true, 'on the device now');
+  await list.stop();
+});
+// A learned address that failed in the wallet's own attempt: the module does not say whether nothing or another key answered.
+test('an address that failed for one key in the wallet\u2019s own attempt is still tried for another node', () => {
+  const book = createNodeBook({ built, randomInt: seeded(9) });
+  book.ingest({ validators: [pin(300), pin(301)], members: [], addresses: [pin(300), pin(301)].map(fp => ({ fp, addr: '40.0.0.1:4004', web: true, from: pin(1) })), proofTime: T0 });
+  book.applyTests([{ pin: pin(300), status: 'good' }], [{ pin: pin(300), host: '40.0.0.1' }]);
+  book.noteAttempt({ addresses: [{ host: '40.0.0.1', port: 443, pin: pin(300), entry: false }, { host: '1.1.1.1', port: 443, pin: pin(1), entry: true }], connected: pin(1) });
+  assert.equal(book.attempt().some(a => a.pin === pin(300)), false, 'not for the key that failed');
+  assert.deepEqual(book.untested().map(n => [n.pin, n.host]), [[pin(301), '40.0.0.1']]);
+});
+// The saved copy of an open wallet is deleted. Fails on the code before the change: the list was stopped (the open wallet then had no
+// light client), and a new one would have started without the lock of two signed histories.
+test('deleting the saved wallet while it is open: the attack records and the lock go on in memory, and the device store is deleted', async () => {
+  const make = async ({ carry, records = [[1, [4, 5]]] } = {}) => {
+    const { openLightStore, carryAttackRecords } = await import('../src/nodus/light-store.js');
+    const device = await openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 }), memory = await openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 });
+    for (const [seq, bytes] of records) await device.putRecord(seq, new Uint8Array(bytes));
+    const events = [], endDevice = device.close.bind(device); device.close = () => { events.push('device closed'); endDevice(); };
+    const t = setup({ store: device, openLightStore: async args => (args.saved ? device : memory) });
+    return { t, memory, events };
+  };
+  const real = await make();
+  await real.t.list.start(); await real.t.list.afterReady({ fingerprint: pin(1) });
+  await real.t.list.leaveDevice(); await real.t.list.check();
+  assert.equal(FakeLight.instances.at(-1).opts.saved, false, 'a light client on the memory store');
+  assert.equal(FakeLight.instances.at(-1).opts.store, real.memory);
+  assert.deepEqual((await real.memory.load()).records.map(r => [...r.bytes]), [[4, 5]], 'the record of the attack is there');
+  assert.deepEqual(real.events, ['device closed']); assert.deepEqual(real.t.deleted, [{ chainId: built.chainId }]);
+  await real.t.list.stop();
+});
+test('deleting the saved wallet while it is open: a lock without a record to carry, and a store that never opened, leave no light client', async () => {
+  const { openLightStore, carryAttackRecords } = await import('../src/nodus/light-store.js');
+  const run = async ({ lockHeard = false, neverOpened = false }) => {
+    FakeLight.instances = [];
+    FakeLight.script = { age: 7200, list: { ok: false }, update: 'ok', open: { role: 'holder', state: lockHeard ? 'locked' : 'being-checked', locked: lockHeard }, tests: 'good' };
+    const list = createNodeList({ built, saved: true, randomInt: seeded(3), setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      deps: { Light: FakeLight, readStoredLock: async () => ({ total: 0, uncleared: 0 }), carryAttackRecords, deleteLightStore: async () => {},
+        openLightStore: async args => { if (args.saved && neverOpened) throw new Error('blocked'); return openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 }); } } });
+    await list.start(); await list.afterReady({ fingerprint: pin(1) });
+    const before = FakeLight.instances.length;
+    FakeLight.script.open = { role: 'holder', state: 'being-checked', locked: false };   // a new light client would know of no lock
+    await list.leaveDevice(); await list.check({ force: true });
+    const used = await list.withLight(async () => 1);
+    if (!used.ok) await list.becomeSaved();                       // saving again in the same session opens none either
+    const made = FakeLight.instances.length - before;
+    await list.stop();
+    return { used: used.ok ? 'yes' : used.reason, made };
+  };
+  assert.deepEqual(await run({ lockHeard: true }), { used: 'no-store', made: 0 });
+  assert.deepEqual(await run({ neverOpened: true }), { used: 'no-store', made: 0 });
+  assert.deepEqual(await run({}), { used: 'yes', made: 1 }, 'without a lock the wallet goes on in memory');
+});
+test('deleting the saved wallet while it is open: a record that cannot be carried leaves no light client that would not know the lock', async () => {
+  FakeLight.instances = [];
+  FakeLight.script = { age: 7200, list: { ok: false }, update: 'ok', open: { role: 'holder', state: 'being-checked', locked: false }, tests: 'good' };
+  const deleted = [], list = createNodeList({ built, saved: true, randomInt: seeded(3), setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    deps: { Light: FakeLight, openLightStore: async () => fakeStore(), readStoredLock: async () => ({ total: 0, uncleared: 0 }), carryAttackRecords: async () => { throw new Error('unreadable'); }, deleteLightStore: async args => { deleted.push(args); } } });
+  await list.start(); await list.afterReady({ fingerprint: pin(1) });
+  const before = FakeLight.instances.length;
+  await list.leaveDevice(); assert.equal(deleted.length, 1);
+  assert.deepEqual(await list.withLight(async light => light.newestVerified()), { ok: false, reason: (await list.withLight(async () => 1)).reason });
+  assert.equal(FakeLight.instances.length, before, 'nothing is verified'); assert.ok((await list.attempt()).every(a => a.entry), 'nothing learned is dialled');
+  await list.stop();
+});
+

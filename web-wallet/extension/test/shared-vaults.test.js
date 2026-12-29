@@ -15,11 +15,15 @@ test('shared vault bridge covers every reference client operation and reviews si
   const client = { state: 'ready', vaultable: true, nameable: true };
   for (const method of methods) client[method] = async fields => { calls.push([method, fields]); return method === 'vaultReview' ? review : { method }; };
   const session = { client }, api = createSharedVaults({ active: () => session });
-  for (const method of SHARED_READS.filter(method => method !== 'nameOf')) assert.deepEqual(await api.read(method, {}), method === 'vaultReview' ? review : { method });
+  for (const method of SHARED_READS.filter(method => !['nameOf', 'nameLookup'].includes(method))) assert.deepEqual(await api.read(method, {}), method === 'vaultReview' ? review : { method });
   // a member's name is answered by the background after its proof (package W2): a client with no light client counts as before
   client.nameOf = async fields => { calls.push(['nameOf', fields]); return { found: false, committedHeight: '5' }; };
   assert.deepEqual(await api.read('nameOf', { owner: 'ab'.repeat(64) }), { found: false, committedHeight: '5' });
   assert.deepEqual(calls.filter(call => call[0] === 'nameOf'), [['nameOf', { owner: 'ab'.repeat(64) }]]);
+  // so is the owner of a name typed for a new member: this address will share the vault's coins (src/adapters/nodus.js resolveChainName)
+  client.nameLookup = async fields => { calls.push(['nameLookup', fields]); return { found: true, owner: 'cd'.repeat(64), registeredHeight: '3', committedHeight: '5' }; };
+  assert.equal((await api.read('nameLookup', { name: 'alice' })).owner, 'cd'.repeat(64));
+  client.nameLookup = async () => ({ found: false, committedHeight: '5' }); await assert.rejects(api.read('nameLookup', { name: 'alice' }), /No one has registered/);
   for (const method of ['vaultApprove', 'vaultSubmit']) {
     const prepared = await api.prepare(method, { descriptor: 'public-fixture', request, digest: request.digest });
     assert.equal(calls.some(call => call[0] === method), false);

@@ -6,13 +6,17 @@
 //                                 for exactly this owner (proofs.proveNames, leg 4 of the state proof; every name of a round goes
 //                                 into ONE request). The answer is one of:
 //                                   { kind: 'proven', name }    the chain's own block says this owner holds the name
-//                                   { kind: 'reported', name }  no proof could be had, and the answer came from an entry node
+//                                   { kind: 'reported', name }  no proof could be had, and an entry node says it
 //                                   { kind: 'none' }            an entry node says the address holds no name
 //                                   { kind: 'unknown' }         every other case: a node the wallet did not come with and no
 //                                                               proof, a proof that says another owner or a free name (a lie),
 //                                                               and "no name" from a node that is not an entry node
 //                                 "No name" cannot be proven (a name that is not there leaves nothing in a block to prove),
 //                                 so it counts only from an entry node, as the word of one node, as before.
+//                                 While the session is at a node the wallet did not come with, an entry node is asked too
+//                                 (`{ entry: true }`, src/nodus/client.js atEntry): for "no name", for a name no proof could be
+//                                 had for, and at once for a caller that waits for the first answer (`onAnswer`). When none of
+//                                 them answers, the answer stays 'unknown'.
 //   An entry node is judged as src/adapters/nodus.js sameEntryNode does: the session was at the same entry node before and
 //   after the question (the module redials by itself). A surface without a light client counts as before (an entry node).
 //
@@ -84,11 +88,17 @@ export async function provenNameOf(client, owner, { signal, onAnswer } = {}) {
   const known = session?.proven.get(owner);
   if (known) return { kind: 'proven', ...known };
   const before = client.serverFingerprint?.() ?? '';
-  const answer = await client.nameOf({ owner }, { signal });
-  const found = parseNameOf(answer);
-  const committedHeight = answer.committedHeight;
-  try { onAnswer?.({ found: found.found, name: found.found ? found.name : '', entry: sameEntryNode(client, before) }); } catch { /* the caller's own failure never changes the proof */ }
-  if (!found.found) return sameEntryNode(client, before) ? { kind: 'none', committedHeight } : { kind: 'unknown' };
+  let answer = await client.nameOf({ owner }, { signal });
+  let found = parseNameOf(answer), entry = sameEntryNode(client, before);
+  // -> whether an entry node answered; its answer then stands in for the first one
+  const askEntry = async () => {
+    if (entry || typeof client.verifier?.entryNodes !== 'function') return entry;
+    try { answer = await client.nameOf({ owner }, { signal, entry: true }); found = parseNameOf(answer); entry = true; } catch { /* none can be reached: the first answer stays */ }
+    return entry;
+  };
+  if (!found.found || onAnswer) await askEntry();
+  try { onAnswer?.({ found: found.found, name: found.found ? found.name : '', entry }); } catch { /* the caller's own failure never changes the proof */ }
+  if (!found.found) return entry ? { kind: 'none', committedHeight: answer.committedHeight } : { kind: 'unknown' };
   let proof = { unavailable: 'no-proofs' };
   if (proofs && (typeof proofs.proveNames === 'function' || typeof proofs.proveName === 'function') && DEC.test(String(answer.registeredHeight ?? ''))) {
     proof = await proveInRound(proofs, session, client, { name: found.name, owner, registeredHeight: BigInt(answer.registeredHeight) });
@@ -96,10 +106,13 @@ export async function provenNameOf(client, owner, { signal, onAnswer } = {}) {
   // a false answer (a proof that says another owner or a free name, or one that is provably wrong) is never shown as a name
   // (`disproven`: the answer was shown to be false, which is more than "no proof could be had")
   if (proof.bad) return { kind: 'unknown', disproven: true };
-  if (proof.unavailable) return sameEntryNode(client, before) ? { kind: 'reported', name: found.name, committedHeight } : { kind: 'unknown' };
+  if (proof.unavailable) {
+    if (!await askEntry()) return { kind: 'unknown' };
+    return found.found ? { kind: 'reported', name: found.name, committedHeight: answer.committedHeight } : { kind: 'none', committedHeight: answer.committedHeight };
+  }
   if (proof.state !== 'OWNED') return { kind: 'unknown', disproven: true };
-  session.proven.set(owner, { name: found.name, committedHeight });
-  return { kind: 'proven', name: found.name, committedHeight };
+  session.proven.set(owner, { name: found.name, committedHeight: answer.committedHeight });
+  return { kind: 'proven', name: found.name, committedHeight: answer.committedHeight };
 }
 
 // The answer in the shape the callers read since the plain nameOf: { found: true, name, committedHeight } | { found: false,

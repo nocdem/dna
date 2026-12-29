@@ -226,6 +226,7 @@ export function createMockNodusModule(options = {}) {
     module.keptDrop = ({ intentId }) => op('keptDrop', async () => { state.keptDrops.push(intentId); return state.kept.delete(intentId); });
     module.secondOpen = ({ host, port, pin }) => op('secondOpen', async () => { state.seconds.push({ host, port, pin }); return { fingerprint: pin }; });
     module.secondClose = () => op('secondClose', async () => { state.seconds.push('closed'); });
+    module.secondUse = on => { state.atSecond = on; };
   }
   // Holds the next call of `name` until the returned function is called.
   const gate = name => { let open; (gates[name] ||= []).push(new Promise(resolve => { open = resolve; })); return open; };
@@ -250,12 +251,12 @@ export function lightStandIn(state, calls = []) {
   const light = { present: new Set(), waiting: new Set(), module: {
     async stateProof(request) { calls.push(['stateProof', request.leg]); return { raw: Uint8Array.of(1), serverError: 0 }; },
     async resend({ intentId, session = 0 }) { calls.push(['resend', intentId, session]); return { accepted: true }; },
-    async keptHas() { return true; }, async keptDrop() { return true; }, async secondOpen() { return {}; }, async secondClose() {}
+    async keptHas() { return true; }, async keptDrop() { return true; }, async secondOpen() { return {}; }, async secondClose() {}, secondUse() {}
   } };
   const verified = () => Number(state.tip ?? '10');
   light.createList = () => ({
     // a lock ends a read that is running, as the real controller does (node-book.js withLight: 'stopped')
-    start() { return Promise.resolve(); }, stop() { stopHeld(); return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); },
+    start() { return Promise.resolve(); }, stop() { stopHeld(); return Promise.resolve(); }, afterReady() {}, watch() {}, leaveDevice() { return Promise.resolve(); },
     status: () => ({ network: 'ok' }), isEntry: fp => fp === ENTRY_FP, markBadNode() {},
     withLight: async (use, options = {}) => {
       if (options.tolerate) {

@@ -34,6 +34,7 @@ import {
 import { amountUnits, formatUnits } from '../core.js';
 import { chainName } from '../nodus/names.js';
 import { provenNameOf } from '../nodus/proven-names.js';
+import { resolveChainName } from '../adapters/nodus.js';
 import { NODUS_ASSET } from '../nodus/network.js';
 import { nodusHistoryRow, NODUS_HISTORY_LIMIT } from '../nodus/history.js';
 // The session log (src/session-log.js, memory only, scrubbed).
@@ -617,8 +618,8 @@ async function resolveMember(text) {
   const name = chainName(text);
   if (!name) throw new Error(`"${text.trim()}" is neither a chain name nor an ID.`);
   if (!client.nameable) throw new Error('Chain names cannot be looked up right now.');
-  const r = await client.nameLookup({ name });
-  if (!r?.found || !HEX128.test(r.owner ?? '')) throw new Error(`No one has registered the chain name "${name}".`);
+  // the owner is proven as for a payment (src/adapters/nodus.js resolveChainName): this address will share the vault's coins
+  const r = await resolveChainName(client, name);
   entered.set(r.owner, name);
   return r.owner;
 }

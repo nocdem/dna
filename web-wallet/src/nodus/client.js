@@ -310,7 +310,19 @@ const TOKEN_OPS = ['tokenPins', 'tokenBuildAndSign'];
 // received, the kept signed bytes of a payment (sent again by intent id only) and the second session. A module
 // without all of them still unlocks and sends; this client then answers "not available" and the wallet frees no
 // coin and calls no payment expired (src/nodus/coin-proofs.js).
-const PROOF_OPS = ['stateProof', 'resend', 'keptHas', 'keptDrop', 'secondOpen', 'secondClose'];
+const PROOF_OPS = ['stateProof', 'resend', 'keptHas', 'keptDrop', 'secondOpen', 'secondClose', 'secondUse'];
+// QUESTIONS ONLY A NODE THE WALLET CAME WITH MAY ANSWER (docs/plans/approved/2026-12-29-wallet-node-list.md section 9, the rows
+// "not changed", and 6.8 use 2): nothing proves these answers, so they are asked at an entry node. While the main session is at a
+// learned node, the call goes to an entry node over the second session (atEntry below); the builds that read the same values
+// (bonds, name prices, the witness list) go with them. Every other call asks the main session, unless the caller passes
+// `{ entry: true }` (a name or a height no proof could be had for).
+const ENTRY_OPS = new Set(['claimStatus', 'claimBuild', 'claimSubmit', 'validators', 'delegations', 'stakeBuild', 'storageByOwner', 'hf6Bonds',
+  'hf6Build', 'namePrices', 'nameBuild', 'vaultBalance', 'vaultCoins', 'vaultHistory', 'vaultPropose', 'vaultReview', 'vaultApprove', 'vaultSubmit', 'evmQuery']);
+// Those that send: never repeated by themselves when the session moved while they ran.
+const ENTRY_ONCE = new Set(['claimSubmit', 'vaultSubmit']);
+const ENTRY_TRIES = 3;               // how many entry nodes are dialled for one question
+export const SECOND_IDLE_MS = 20_000; // the second session stays open this long after a question to an entry node
+export const ENTRY_UNREACHABLE_TEXT = 'Only a node this wallet came with may answer this, and none of them answers right now. Try again later.';
 const U32_DEC = /^(0|[1-9]\d{0,9})$/;
 // A page request, checked: `limit` 1..NODUS_HISTORY_MAX_LIMIT (default
 // NODUS_HISTORY_LIMIT); `before` (optional) the cursor { h, i, q } of
@@ -515,7 +527,8 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     running = true;
     entry.run().finally(() => { running = false; pump(); });
   }
-  function enqueue(op, args, { signal, assertCurrent } = {}, flow) {
+  // `second`: the call asks the second session (module.secondUse around this one call; nothing else runs meanwhile).
+  function enqueue(op, args, { signal, assertCurrent, second = false } = {}, flow) {
     if (stopped || !module) return Promise.reject(lockedError());
     if (signal?.aborted) return Promise.reject(new Error('Request cancelled.'));
     const user = flow !== undefined, queue = user ? userWaiting : otherWaiting, queued = stopwatch();
@@ -544,7 +557,10 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
         // Site approval may have waited behind a network operation. Recheck
         // its captured origin/account permission immediately before key use.
         assertCurrent?.();
-        const value = await module[op](args);
+        let value;
+        if (second) module.secondUse(true);
+        try { value = await module[op](args); }
+        finally { if (second && !stopped && module) module.secondUse(false); }
         if (op === 'siteSignMessage' && (stopped || signal?.aborted)) {
           if (value instanceof Uint8Array) value.fill(0);
           throw stopped ? lockedError() : new Error('Request cancelled.');
@@ -567,6 +583,81 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     return result;
   }
   function ready() { if (state !== 'ready') throw new Error('Nodus connection is not ready.'); }
+  // The key hash of the node the main session is at now, '' when the client is not ready or the module cannot say.
+  const serverAt = () => (!stopped && module && state === 'ready' && typeof module.serverFingerprint === 'function' ? module.serverFingerprint() : '');
+
+  // ── THE SECOND SESSION (plan 6.8) ──
+  // The module has one, beside the main one. Its users take turns here: withSecond opens it to ONE node with that node's one
+  // key, runs `use` with calls that go to it, and closes it. The calls are user class, whatever the caller's class is: a user
+  // flow that waits for its turn would otherwise wait for a call that waits for the flow to end. For the same reason `use`
+  // waits for nothing but its own calls (no light client, no other session).
+  //   target    { host, port, pin, throwaway }   throwaway: a random identity instead of the wallet's
+  //   use       async ({ call, stateProof, resend, connect }) -> value
+  //   keep      the session stays open for SECOND_IDLE_MS, for the next question to the same node; a failed `use` closes it
+  // A session that could not be opened rejects with `notOpened: true`.
+  let secondTail = Promise.resolve(), secondAt = '', secondTimer;
+  function endSecondTimer() { if (secondTimer !== undefined) { stopAfter(secondTimer); secondTimer = undefined; } }
+  async function closeSecond() {
+    endSecondTimer();
+    if (secondAt === '') return;
+    secondAt = '';
+    try { await enqueue('secondClose', undefined, undefined, SYSTEM_FLOW); } catch { /* it ends with the module */ }
+  }
+  function withSecond({ host, port, pin, throwaway = false } = {}, use, { signal, keep = false } = {}, flow) {
+    const as = flow ?? SYSTEM_FLOW, at = `${pin}|${host}|${port}|${throwaway === true}`;
+    const run = secondTail.then(async () => {
+      if (signal?.aborted) throw new Error('Request cancelled.');
+      ready();
+      if (!proofable) throw new Error('A second Nodus connection is not available in this wallet version.');
+      endSecondTimer();
+      if (secondAt !== at) {
+        secondAt = '';
+        try { await enqueue('secondOpen', { host, port, pin, throwaway: throwaway === true }, undefined, as); }
+        catch (error) { throw stopped ? error : Object.assign(new Error(error?.message ?? 'The second Nodus connection could not be opened.'), { notOpened: true }); }
+        secondAt = at;
+      }
+      let done = false;
+      try {
+        const value = await use({
+          pin,
+          call: (op, args) => enqueue(op, args, { signal, second: true }, as),
+          connect: work => enqueue('connect', work, { signal, second: true }, as),
+          stateProof: args => enqueue('stateProof', { ...args, session: 1 }, { signal }, as),
+          resend: args => enqueue('resend', { ...args, session: 1 }, { signal }, as)
+        });
+        done = true;
+        return value;
+      } finally {
+        if (done && keep && !stopped) {
+          secondTimer = after(() => { secondTimer = undefined; secondTail = secondTail.then(() => (secondTimer === undefined ? closeSecond() : undefined)); }, SECOND_IDLE_MS);
+          secondTimer?.unref?.();
+        } else await closeSecond();
+      }
+    });
+    secondTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  // One question for a node the wallet came with. The main session answers when it is at one, before and after the question (the
+  // module redials by itself); otherwise the second session asks up to ENTRY_TRIES of them, one after the other, until one can be
+  // reached. What that node answers, a refusal too, is the answer. Without a node list (verifier.entryNodes) there is no learned
+  // node either, and the main session is asked as before. With one, nothing falls back to the learned node's word.
+  async function atEntry(op, args, options, flow) {
+    const v = verifier, known = typeof v?.isEntry === 'function' && typeof v.entryNodes === 'function';
+    if (!known) return enqueue(op, args, options, flow);
+    const mine = serverAt();
+    if (mine !== '' && v.isEntry(mine)) {
+      const value = await enqueue(op, args, options, flow);
+      if (ENTRY_ONCE.has(op) || serverAt() === mine) return value;
+    }
+    const nodes = v.entryNodes().map(node => ({ node, order: secondAt.startsWith(`${node.pin}|`) ? -1 : Math.random() }))
+      .sort((a, b) => a.order - b.order).slice(0, ENTRY_TRIES).map(({ node }) => node);
+    for (const node of nodes) {
+      try { return await withSecond(node, session => session.call(op, args), { signal: options?.signal, keep: true }, flow); }
+      catch (error) { if (error?.notOpened !== true) throw error; }
+    }
+    throw new Error(ENTRY_UNREACHABLE_TEXT);
+  }
   // One keepalive entry, from the timer or from the resume check: registered
   // as the queued one when it is enqueued and released when it settles. The
   // clear hangs off a handled branch, so a rejecting tick raises nothing unhandled.
@@ -671,6 +762,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
       }
       stopped = true;
       if (timer !== undefined) { stopEvery(timer); timer = undefined; }
+      endSecondTimer();
       // 1. Stop the queue: nothing queued will start, and nobody waits on the
       //    call in flight (its late result is discarded).
       for (const entry of waiting) entry.reject(lockedError());
@@ -813,12 +905,28 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     }).finally(() => { connecting = undefined; });
     return connecting;
   }
+  // Leaves the node the session is at: the connection closes, the identity and what was derived from it stay, and the client is
+  // 'identified' again, as after a failed attempt; connectNetwork() makes the next one, to addresses the dial source gives then.
+  // For a page that keeps no recovery words and so cannot make a new client. The state moves first: nothing new is queued.
+  async function disconnect() {
+    if (stopped) throw lockedError();
+    if (state !== 'ready') return;
+    if (typeof module.disconnect !== 'function') throw new Error('This wallet version cannot leave a node.');
+    if (timer !== undefined) { stopEvery(timer); timer = undefined; }
+    setState('identified');
+    secondTail = secondTail.then(closeSecond);
+    await secondTail;
+    await enqueue('disconnect', undefined, undefined, SYSTEM_FLOW);
+  }
   const identified = () => !stopped && !!module && fingerprint !== undefined && (state === 'identified' || state === 'connecting' || state === 'ready');
   // The client's operation surface. `flow` is the class of every queued call made through it: undefined for the
   // top-level client (other class), a flow object for a view (user class). The getters are live accessors on each.
   // (The body keeps the indentation it had before it moved into this function, so the diff shows only real changes.)
   function surface(flow) {
-  const call = (op, as = flow) => (args, options) => { try { ready(); } catch (error) { return Promise.reject(error); } return enqueue(op, args, options, as); };
+  const call = (op, as = flow) => (args, options) => {
+    try { ready(); } catch (error) { return Promise.reject(error); }
+    return ENTRY_OPS.has(op) || options?.entry === true ? atEntry(op, args, options, as) : enqueue(op, args, options, as);
+  };
   const claimCall = op => (args, options) => claimable ? call(op)(args, options) : Promise.reject(new Error('Claiming is not available in this wallet version.'));
   const stakeCall = op => (args, options) => stakeable ? call(op)(args, options) : Promise.reject(new Error('Staking is not available in this wallet version.'));
   const noHf6 = () => new Error('Witness and storage roles are not available in this wallet version.');
@@ -845,7 +953,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     // The key hash (128 hex) of the node the session is connected to NOW, '' when the client is not ready or the
     // module cannot say (OPTIONAL module.serverFingerprint). The page tells an entry node from a learned one by it
     // (src/nodus/node-book.js).
-    serverFingerprint() { return !stopped && module && state === 'ready' && typeof module.serverFingerprint === 'function' ? module.serverFingerprint() : ''; },
+    serverFingerprint: serverAt,
     // Always user class: its only caller runs it after the user approved the window.
     siteSignMessage: ({ origin, message } = {}, options) => {
       if (stopped) return Promise.reject(lockedError());
@@ -871,7 +979,10 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     // What the page gives every build that spends coins (src/adapters/nodus.js senderBasis: prepare, prepareStake, prepareHf6,
     // prepareName and the smart-contract builds) to judge the connected node's height, price and the payments waiting for a check:
     // { heights: async () => BigInt | null, gasPrice: async ({ force }) => BigInt | null, entryNode: () => boolean,
-    //   isEntry: fp => boolean, isProven: coin => boolean, unresolved: () => number, proofs }.
+    //   isEntry: fp => boolean, entryNodes: () => [{ host, port, pin }], leave: fp => void, isProven: coin => boolean,
+    //   unresolved: () => number, proofs }.
+    // `entryNodes()`: the nodes the wallet came with that this surface can dial (atEntry). `leave(fp)`: the main session is at a node
+    // whose height does not fit the chain; the surface makes a new connection elsewhere.
     // `gasPrice()` is the proven price of a gas unit, the one remembered from the last list refresh when there is one;
     // `gasPrice({ force: true })` proves the settings again. `proofs.book` holds the coins the wallet proved (the height each
     // input was proven at goes into its record when it is made).
@@ -885,8 +996,8 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     resend: proofCall('resend'),
     keptHas: proofCall('keptHas'),
     keptDrop: proofCall('keptDrop'),
-    secondOpen: proofCall('secondOpen'),
-    secondClose: proofCall('secondClose'),
+    // The second session, one user at a time (withSecond above): the only way to it.
+    withSecond: (target, use, options) => proofable ? withSecond(target, use, options, flow) : Promise.reject(new Error('A second Nodus connection is not available in this wallet version.')),
     scanConfirm: call('scanConfirm'),
     rulesetInfo: (options) => call('rulesetInfo')(undefined, options),
     // Update notice (COMPAT_OPS): the module's compatibility with the node's
@@ -1021,11 +1132,12 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     try { done = Promise.resolve(work(surface(flow))); } catch (error) { close(); return Promise.reject(error); }
     return done.then(value => { close(); return value; }, error => { close(); throw error; });
   }
-  // The top-level client: the view's surface plus the four connection operations, added as properties so the getters stay live.
+  // The top-level client: the view's surface plus the five connection operations, added as properties so the getters stay live.
   const client = surface(undefined);
   client.unlock = unlock;
   client.identify = identify;
   client.connectNetwork = connectNetwork;
+  client.disconnect = disconnect;
   client.checkLiveness = checkLiveness;
   return client;
 }

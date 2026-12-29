@@ -39,6 +39,9 @@ const U64 = /^(0|[1-9]\d{0,19})$/;
 export function keptChainName(entry) {
   return entry && typeof entry === 'object' && chainNameOk(entry.name) ? entry.name : '';
 }
+// Whether the kept name was PROVEN against a block (`proven: true`, chainNameAfterLookup). An entry an earlier version kept has no such
+// mark: it is one node's word, shown as "reported by one node" and asked again until it is proven.
+export const keptNameProven = entry => keptChainName(entry) !== '' && entry.proven === true;
 
 // The least time between two lookups of the same ID (milliseconds), whatever
 // asks (the sync round or opening a conversation) and whatever the outcome:
@@ -127,7 +130,7 @@ export function chainLookupNeeded({ asked, known, recheck, opened, lastTry, now 
   return !asked && (recheck === true || !known);
 }
 
-// A confirmed lookup answer (src/nodus/names.js parseNameOf: { found, name })
+// A confirmed lookup answer (src/nodus/names.js parseNameOf: { found, name }; a found name was PROVEN, src/nodus/proven-names.js)
 // against the kept entry `before` (or undefined).
 //   keep  the ID's name may be kept (this wallet or a contact)
 //   now   unix seconds as a decimal string
@@ -140,9 +143,11 @@ export function chainNameAfterLookup(before, found, { keep, now }) {
   if (!found || (found.found !== true && found.found !== false) || (found.found === true && !chainNameOk(found.name))) return { name: kept ? kept.name : '', entry: kept, changed: false };
   if (found.found === true) {
     if (!keep) return { name: found.name, entry: kept, changed: false };
-    if (kept && kept.name === found.name) return { name: found.name, entry: kept, changed: false };
-    return { name: found.name, entry: { name: found.name, at: now }, changed: true };
+    if (kept && kept.name === found.name && kept.proven === true) return { name: found.name, entry: kept, changed: false };
+    return { name: found.name, entry: { name: found.name, at: now, proven: true }, changed: true };
   }
+  // nobody can prove "no name", and a name is permanent: it does not take a proven one away
+  if (kept?.proven === true) return { name: kept.name, entry: kept, changed: false };
   return { name: '', entry: null, changed: before !== undefined };
 }
 

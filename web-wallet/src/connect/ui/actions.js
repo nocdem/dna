@@ -230,6 +230,34 @@ export function transferVerdict(card, entries, { incoming, counterparty, ownFp }
   return total === want ? { state: 'confirmed', height: String(own[0].h) } : { state: 'mismatch' };
 }
 
+// Which proven coin stands for which received card (plan section 9, row "Payment cards in Connect"). The history of one node
+// says a card's payment arrived; the card counts as RECEIVED only when a coin of its amount and token for this wallet is
+// proven, and each proven coin counts for one card. The rule is the one src/nodus/coin-proofs.js markProvenIncoming applies to
+// the lines of the history: a coin the wallet made itself (its change, its refund) is no payment from somebody else, and a coin
+// first proven BEFORE the block the history names cannot be that block's payment. The card names the transaction's wire id and
+// the coin carries its intent id, so nothing but the amount, the token and the order connects them; who paid stays what one node
+// reported. The block must therefore not be a learned node's word alone: messages.js checkTransfers asks an entry node before a
+// card is called received.
+//   cards  [{ key, units (decimal text, raw units), height (the block the history names) }], in the order the cards arrived
+//   book   the coin book of the wallet (createCoinBook: entries() -> [id, { amount, tokenId, first, own }])
+//   used   coin ids that cards decided earlier already stand for (kept verdicts, this session's)
+// -> Map(card key -> coin id); a card without a coin is not in it.
+export function matchProvenCoins(cards, book, used = new Set()) {
+  const taken = new Set(used), out = new Map();
+  if (!book || typeof book.entries !== 'function') return out;
+  for (const card of cards || []) {
+    if (!card || typeof card.units !== 'string' || card.units === '0') continue;
+    const block = /^(0|[1-9]\d{0,15})$/.test(String(card.height)) ? Number(card.height) : Infinity;
+    for (const [id, coin] of book.entries()) {
+      if (taken.has(id) || coin.own || coin.amount !== card.units || coin.tokenId !== NATIVE_TOKEN || coin.first < block) continue;
+      taken.add(id);
+      out.set(card.key, id);
+      break;
+    }
+  }
+  return out;
+}
+
 // One payment, one card (web 0.1.96, BUGS W-06): among the CONFIRMED cards
 // of one direction naming one wire, the earliest (local order) is the payment
 // and every other is a copy — whatever order they were confirmed in.

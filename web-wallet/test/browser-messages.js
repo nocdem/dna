@@ -233,7 +233,12 @@ try {
       connect: async run => run(api), connectLocal: async run => run(api), connectSync: run => run(api),
       nameOf: async () => { throw new Error('no names here'); },
       historyReadable: true,
-      addrHistory: async () => ({ enabled: true, fromHeight: 1n, entries: window.__history })
+      addrHistory: async () => ({ enabled: true, fromHeight: 1n, entries: window.__history }),
+      // a card counts as received only for a coin of this wallet that was proven (plan section 9, "Payment cards in Connect"): the
+      // book holds the one coin of B's 2.5 NODUS, first proven at block 905 (after the history's block 900), and nothing is left to prove
+      proofable: true,
+      list: async () => ({ coins: [], tip: 905 }),
+      verifier: { proofs: { book: { entries: () => [['c0'.repeat(64), { amount: '250000000', tokenId: '0'.repeat(128), first: 905, own: false }]] }, proveCoins: async () => ({ checking: [] }) } }
     };
     window.__paid = [];
     window.__walletExtension = walletExtension;
@@ -404,12 +409,14 @@ try {
   assert.ok(after <= before + 3, 'a local delete adds no new item (sets republish the same items)');
   assert.ok(!(await page.evaluate(() => window.__published.flat())).some(m => m.text.includes('"hide"')), 'the local mark is never sent');
 
-  // Payment cards: the real one is "Received · block 900" (own history:
-  // spend_in, that wire, from B, 2.5 NODUS); the forged one says it does not
-  // match. The chat list never takes the card's word.
-  await page.waitForFunction(() => [...document.querySelectorAll('.transfer-state')].some(n => n.textContent === 'Received · block 900'));
+  // Payment cards: the real one is "Received · block 900 …" (own history:
+  // spend_in, that wire, from B, 2.5 NODUS, AND a proven coin of 2.5 NODUS; the
+  // block and who paid stay "reported by one node"); the forged one says it does
+  // not match. The chat list never takes the card's word.
+  const RECEIVED = 'Received · block 900 and who paid: reported by one node';
+  await page.waitForFunction(text => [...document.querySelectorAll('.transfer-state')].some(n => n.textContent === text), RECEIVED);
   const states = await page.locator('.transfer-card').evaluateAll(cards => cards.map(c => [c.querySelector('.transfer-amount').textContent, c.querySelector('.transfer-state').textContent, c.className]));
-  assert.deepEqual(states.map(s => s[1]), ['Received · block 900', 'Not confirmed by your account history — do not rely on this card', 'A copy of a payment card shown above — not a second payment']);
+  assert.deepEqual(states.map(s => s[1]), [RECEIVED, 'Not confirmed by your account history — do not rely on this card', 'A copy of a payment card shown above — not a second payment']);
   assert.match(states[1][2], /transfer-mismatch/);
   if (shots) await page.screenshot({ path: `${shots}/messages-payments.png` });
 

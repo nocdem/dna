@@ -24,7 +24,7 @@
 import { Mnemonic, randomBytes } from 'ethers';
 import { VAULT_KEY, decryptVault } from '../../vault.js';
 import { normalizePhrase, validateNodusPhrase } from '../../recovery.js';
-import { nodusSendModuleFactory } from '../../nodus/send-module.js';
+import { nodusSendModuleFactory, NODUS_BUILT_IN } from '../../nodus/send-module.js';
 import { createNodusClient, NODUS_CONNECT_BOUND_MS } from '../../nodus/client.js';
 import { sessionLog, stepLog } from '../../session-log.js';
 import { createNodeList, networkNotice } from '../../nodus/node-book.js';
@@ -81,7 +81,7 @@ function releaseSession() { const release = sessionRelease; sessionRelease = und
 function lock(reason = 'Messages locked.') {
   opening++;
   clearTimeout(idleTimer); idleTimer = undefined; idleDeadline = 0;
-  resetMessages();
+  walletExtension.locked();
   const c = client; client = undefined;
   try { c?.lock(); } catch { /* the rest of the lock must still run */ }
   endNodeList();
@@ -119,7 +119,7 @@ class Closed extends Error {}
 // this one locks the client it built.
 async function open(getPhrase, { persistent, isFresh }) {
   const leftClient = client; client = undefined;
-  resetMessages();
+  walletExtension.locked();
   try { leftClient?.lock(); } catch { /* nothing left to do */ }
   const run = ++opening;
   endedByHistories = false;
@@ -151,6 +151,7 @@ async function open(getPhrase, { persistent, isFresh }) {
       // two signed histories: a connection that is, or may be redialled, at a learned node ends the page's client
       serverFingerprint: () => client?.serverFingerprint() ?? '',
       onLocked: ({ recycle }) => { if (nodeList === list && recycle) { endedByHistories = true; built?.lock(); } },
+      onLeave: () => { if (nodeList === list && built) void leaveNode(run, built); },
     });
     void list.start();
     built = createNodusClient({
@@ -172,12 +173,18 @@ async function open(getPhrase, { persistent, isFresh }) {
         }
       }
     });
-    // The verifier the wallet gives its client (src/app.js connectNodus), for NAMES only: the names Messages shows are proven
-    // against the light client's blocks (src/nodus/proven-names.js). Payment cards and records are not part of it.
+    // The verifier the wallet gives its client (src/app.js connectNodus): the names Messages shows and the coins its payment
+    // cards stand for are proven against the light client's blocks (src/nodus/proven-names.js, coin-proofs.js; `address` is the
+    // wallet's own NODUS address). Connect's two nodes (src/connect/second-nodes.js) come from the node list. `leave`: this page
+    // keeps no recovery words to make a new client, so the same client closes its connection and connects again (leaveNode).
     built.setVerifier({
-      proofs: createPaymentProofs({ client: built, get nodeList() { return list; }, book: createCoinBook(), log: line => sessionLog.log('net', line) }),
+      proofs: createPaymentProofs({ client: built, get address() { return address; }, get nodeList() { return list; }, book: createCoinBook(), markBad: pin => list.markBadNode(pin),
+        webNodes: () => list.webNodes(), alternates: entryNodes, log: line => sessionLog.log('net', line) }),
       entryNode: () => list.isEntry(built.serverFingerprint()),
-      isEntry: fp => list.isEntry(fp)
+      isEntry: fp => list.isEntry(fp),
+      entryNodes,
+      leave: fp => list.leaveNode(fp),
+      draw: options => list.draw(options), ourNodes: options => list.ourNodes(options), listed: options => list.listed(options)
     });
     seed = nodusSigningSeed(phrase);
     // LOCAL FIRST: the identity only (no session); Messages opens from what
@@ -198,6 +205,17 @@ async function open(getPhrase, { persistent, isFresh }) {
     // The identity never opened: back to the start, nothing kept.
     lock(error instanceof Closed || /password|phrase|words/i.test(error.message) ? error.message : 'Messages could not connect right now. Try again in a minute.');
   } finally { seed?.fill(0); }
+}
+
+// The nodes this page came with that a browser can reach.
+const entryNodes = () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin }));
+
+// The node the session is at gave a false answer, or none where others had one (src/nodus/node-book.js onLeave): the connection is
+// closed and made again to other addresses, with the same identity; Messages keeps what it shows meanwhile.
+async function leaveNode(run, built) {
+  if (run !== opening || built !== client || built.state !== 'ready') return;
+  try { await built.disconnect(); } catch { return; /* a client that ended says so itself (onState) */ }
+  if (run === opening && built === client) await connectLoop(run, built);
 }
 
 // The connection of an identified client, tried again on the SAME client

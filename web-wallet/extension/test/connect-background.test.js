@@ -149,3 +149,22 @@ test('saved-wallet deletion closes first and serializes counter removal after pe
   gate.resolve(); await Promise.all([writing, deleting]);
   assert.deepEqual(events, ['write-start', 'delete-database', 'write-end', 'counter-remove', 'deleted']);
 });
+
+// Plan 2026-12-29-wallet-node-list 6.8: what an opening remembers of the nodes it asked, and of a first record two nodes have not
+// returned yet, must outlive the reconnect that leaves a node; here a reconnect is a new session. Proves the wrapper hands the SAME
+// memory to the next session of the same wallet and an empty one after a lock or for another wallet. Fails when each session makes its
+// own. The use of the memory: test/connect-first-record.test.js.
+test('the memory of the second nodes outlives a reconnect and ends with the lock or with another wallet', async () => {
+  const f = fixture(), of = i => f.instances[i].config.secondMemory;
+  await f.connect.open({ client: { fingerprint: 'aa' } });
+  of(0).unconfirmed.add('profile'); of(0).barred.add('node');
+  f.connect.close();
+  await f.connect.open({ client: { fingerprint: 'aa' } });
+  assert.deepEqual([[...of(1).unconfirmed], [...of(1).barred]], [['profile'], ['node']], 'the same wallet, another connection');
+  f.connect.locked(); assert.equal(f.instances[1].closed, true);
+  await f.connect.open({ client: { fingerprint: 'aa' } });
+  assert.equal(of(2).unconfirmed.size + of(2).barred.size, 0, 'a lock ends it');
+  of(2).barred.add('node'); f.connect.close();
+  await f.connect.open({ client: { fingerprint: 'bb' } });
+  assert.equal(of(3).barred.size, 0, 'another wallet starts empty');
+});

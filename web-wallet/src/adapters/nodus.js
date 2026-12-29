@@ -176,7 +176,7 @@ export function parseNameLookup(result) {
 // Package W2 (plan section 9, row "Name to address"): the connected node's answer is proven against a block the light client
 // verified (leg 4: name and owner, src/nodus/coin-proofs.js proveName) before money goes to it. A lie is refused. When no
 // proof can be had the answer of an ENTRY node counts as it did before, and the review says "reported by one node"; the answer
-// of a node the wallet did not come with is never used alone.
+// of a node the wallet did not come with is never used alone: the lookup is then made again at an entry node (client.js atEntry).
 // An answer counts as an ENTRY node's only when the session was at the same entry node before and after the call (the module
 // redials by itself): serverFingerprint() read on both sides, not empty, equal, and an entry node. A surface without a
 // verifier (no light client) has nothing to compare with and counts as before.
@@ -192,7 +192,7 @@ export async function resolveChainName(client, name) {
   if (!client || client.state !== 'ready' || !client.nameable) throw new Error('Sending to a chain name needs the Nodus network connection, which is not available right now.');
   if (!chainNameOk(name)) throw new Error('Not a chain name: 3 to 36 letters a-z and digits.');
   const fingerprintBefore = client.serverFingerprint?.() ?? '';
-  const found = parseNameLookup(await client.nameLookup({ name }));
+  let found = parseNameLookup(await client.nameLookup({ name }));
   const proofs = client.verifier?.proofs;
   let proof = { unavailable: 'no-proofs' };
   // asked through `client` — the view of the user flow that is resolving the name (a call on another client would wait
@@ -203,8 +203,12 @@ export async function resolveChainName(client, name) {
   if (proof.unavailable) {
     // no proof: only an entry node's word is used, marked as such. The node counts as an entry node only when the session was at
     // the same entry node before and after the lookup (the module redials by itself).
-    const entry = sameEntryNode(client, fingerprintBefore);
-    if (!entry) throw new Error('The chain name could not be checked yet, so nothing was sent. Try again later.');
+    if (!sameEntryNode(client, fingerprintBefore)) {
+      // a client that cannot reach an entry node beside its session would ask the same node again
+      if (typeof client.verifier?.entryNodes !== 'function') throw new Error('The chain name could not be checked yet, so nothing was sent. Try again later.');
+      try { found = parseNameLookup(await client.nameLookup({ name }, { entry: true })); }
+      catch { throw new Error('The chain name could not be checked yet, so nothing was sent. Try again later.'); }
+    }
     if (!found.found) throw new Error(`No one has registered the chain name "${name}". Nothing was sent.`);
     return { ...found, ...(client.verifier ? { reportedByOne: true } : {}) };
   }
@@ -473,27 +477,45 @@ export async function balances(chain, address, _endpoint, { signal, client, proo
   // known of the book answers at once and the proof of the rest runs in the background (a later read finds it done). `balance`
   // stays the sum the node reports until the screens that show balances (src/portfolio-view.js, the extension's balance
   // screens) show the two parts apart: reducing it to the proven part with the rest invisible would show a wallet's funds as
-  // missing. A coin list that cannot be read hands out no `checking`.
+  // missing. A coin list that cannot be read leaves the whole sum "being checked". A token's coins are proven and shown the same way.
   let checking = 0n;
+  const tokenChecking = new Map();   // token id -> the part not proven; none = its coins could not be read: the whole sum
   if (proofs?.checkingOf) {
     try {
       const before = client.serverFingerprint?.() ?? '';
       const listing = await client.list({ signal });
       // the node that gave this list: known only when the session was at the same node before and after the question
       const lister = before === (client.serverFingerprint?.() ?? '') ? before : '';
+      // the part of `sum` that no proven coin of the list covers: a node that names a larger sum than its list holds, or cuts the
+      // list, leaves the difference "being checked"
+      const total = list => list.reduce((sum, coin) => sum + BigInt(coin.amount), 0n);
+      const unproven = (list, sum) => { const proven = total(list) - total(proofs.checkingOf(list)); return sum > proven ? sum - proven : 0n; };
       const coins = parseCoins(listing);
-      checking = proofs.checkingOf(coins).reduce((sum, coin) => sum + BigInt(coin.amount), 0n);
-      if (checking > spendable) checking = spendable;
+      checking = unproven(coins, spendable);
+      const tokens = [];
+      for (const pin of pinnedTokens(client)) {
+        const own = parseTokenCoins(listing, pin.tokenId);
+        tokens.push(...own.coins);
+        const sum = pin.available ? tokenBalanceOf(result, pin.tokenId)?.spendable : undefined;
+        if (own.listed && sum !== undefined) tokenChecking.set(pin.tokenId, unproven(own.coins, sum));
+      }
       const complete = listing.truncated !== true;
       // a round also when the list leaves out a coin the wallet proved (plan 9, row "A coin the wallet knew is missing")
-      if (checking > 0n || (complete && proofs.missesKnown?.(coins))) void proofs.proveInBackground(coins, { complete, height: listing.tip ?? null, lister });
-    } catch { checking = 0n; }
+      if (checking > 0n || [...tokenChecking.values()].some(part => part > 0n) || (complete && proofs.missesKnown?.(coins))) {
+        void proofs.proveInBackground([...coins, ...tokens], { complete, height: listing.tip ?? null, lister });
+      }
+    } catch { checking = spendable; tokenChecking.clear(); }
   }
   const rows = [{ symbol: NODUS_ASSET.symbol, balance: formatUnits(spendable, DECIMALS), ...(checking > 0n ? { checking: formatUnits(checking, DECIMALS) } : {}) }];
+  const tokenPart = (pin, sum) => {
+    if (!proofs?.checkingOf || sum === 0n) return {};
+    const part = tokenChecking.get(pin.tokenId) ?? sum;
+    return part > 0n ? { checking: formatUnits(part, pin.decimals) } : {};
+  };
   for (const pin of pinnedTokens(client)) {
     const row = pin.available ? tokenBalanceOf(result, pin.tokenId) : null;
     rows.push(!pin.available ? { symbol: pin.symbol, error: true, unavailable: true }
-      : row ? { symbol: pin.symbol, balance: formatUnits(row.spendable, pin.decimals) } : { symbol: pin.symbol, error: true });
+      : row ? { symbol: pin.symbol, balance: formatUnits(row.spendable, pin.decimals), ...tokenPart(pin, row.spendable) } : { symbol: pin.symbol, error: true });
   }
   return rows;
 }
@@ -504,10 +526,11 @@ export async function balances(chain, address, _endpoint, { signal, client, proo
 // builder signs an expiry that counts from the connected node's word or builds with a price that node names unchecked:
 //   - the expiry counts from the height the light client verified (`heights`), after the client moved forward; a node whose
 //     tip is more than 30 blocks above or below it is not believed; when no height can be verified the tip of an ENTRY node
-//     counts, marked "reported by one node"; a node the wallet did not come with is never believed alone, and then nothing is built;
+//     counts, marked "reported by one node". While the main session is at a node the wallet did not come with, an entry node is
+//     asked over the second session (`{ entry: true }`, src/nodus/client.js atEntry); when none answers nothing is built;
 //   - the price of a gas unit is the proven one (`verifier.gasPrice()`), and the module refuses a node that reports another;
 //     when the two differ the settings are proven again once (`gasPrice({ force: true })`, a vote can change the price); when
-//     they cannot be proven an entry node's price counts, marked;
+//     they cannot be proven an entry node's price counts, marked: the build then reads it at an entry node (`run(extra, options)`);
 //   - an answer is an entry node's only when the session was at the same entry node before and after each call (`seen`);
 //   - the light client has a time of its own (`within`): 20 s for the height and the price together, 60 s when a name was typed;
 //   - more payments waiting for their check than a saved record can hold are refused BEFORE anything is built.
@@ -541,7 +564,9 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
   };
   if (typeof verifier?.unresolved === 'function') unresolved = Math.max(unresolved, verifier.unresolved());
   const isEntryNode = () => (verifier ? entrySteady : entryNode);
-  const facts = { tip: 0n, base: 0n, verified: null, reportedByOne: false, price: null, priceReportedByOne: false };
+  // heightAtEntry / priceAtEntry: asked at an entry node over the second session, so where the main session is does not matter
+  const facts = { tip: 0n, base: 0n, verified: null, reportedByOne: false, price: null, priceReportedByOne: false, heightAtEntry: false, priceAtEntry: false };
+  const canAskEntry = () => typeof verifier?.entryNodes === 'function';
   const priceWaits = () => new Error('The network fee could not be checked yet, so nothing was sent. Try again later.');
   const basis = {
     verifier, seen, within,
@@ -560,14 +585,21 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
       facts.reportedByOne = false;
       if (facts.verified !== null) {
         const spread = BigInt(PROOF_WINDOW_BLOCKS);
-        if (tip > facts.verified + spread || tip + spread < facts.verified) throw new Error('The connected Nodus node reports a block height that does not fit the chain. Nothing was sent; try again later.');
+        if (tip > facts.verified + spread || tip + spread < facts.verified) {
+          const at = client.serverFingerprint?.() ?? '';
+          if (at !== '') verifier?.leave?.(at);
+          throw new Error('The connected Nodus node reports a block height that does not fit the chain. Nothing was sent; try again later.');
+        }
         facts.base = facts.verified;
       } else if (isEntryNode()) {
         // marked only where the surface has a light client (a verifier): a page without one has nothing to compare with
         facts.base = tip;
         facts.reportedByOne = verifier !== null;
       } else {
-        throw new Error('The block height could not be checked yet, so nothing was sent. Try again later.');
+        const waits = () => new Error('The block height could not be checked yet, so nothing was sent. Try again later.');
+        if (!canAskEntry()) throw waits();
+        try { facts.base = parseRulesetInfo(await client.rulesetInfo({ entry: true })).tip; } catch { throw waits(); }
+        facts.reportedByOne = true; facts.heightAtEntry = true;
       }
       return facts.base;
     },
@@ -579,20 +611,21 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
       if (typeof verifier?.gasPrice === 'function' && (facts.verified !== null || typeof heights !== 'function')) { try { proven = await within(() => verifier.gasPrice()); } catch { proven = null; } }
       facts.priceReportedByOne = false;
       if (typeof proven === 'bigint') { facts.price = proven; return proven; }
-      if (!isEntryNode()) throw priceWaits();
+      if (!isEntryNode()) { if (!canAskEntry()) throw priceWaits(); facts.priceAtEntry = true; }
       facts.price = null;
       facts.priceReportedByOne = verifier !== null;
       return null;
     },
-    // `run({ expiryBase?, gasPrice? })` makes the module's build call; the node's answers count as an entry node's only while
-    // the session stays at one (`seen`). A node that reports another price than the proven one makes the module refuse
+    // `run({ expiryBase?, gasPrice? }, options)` makes the module's build call; the node's answers count as an entry node's only while
+    // the session stays at one (`seen`). `options` go to the client's call: { entry: true } when the price comes from an entry node. A node that reports another price than the proven one makes the module refuse
     // (`error.gasMismatch`): the settings are then proven again, once, and the build repeated with what they say.
     async build(run) {
       const extra = () => ({
         ...(facts.base !== facts.tip ? { expiryBase: facts.base.toString() } : {}),
         ...(facts.price !== null ? { gasPrice: facts.price.toString() } : {})
       });
-      try { return await seen(() => run(extra())); }
+      const options = () => (facts.priceAtEntry ? { entry: true } : undefined);
+      try { return await seen(() => run(extra(), options())); }
       catch (error) {
         if (error?.gasMismatch !== true || facts.price === null) throw error;
         let again = null;
@@ -601,15 +634,16 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
           // the node still names another price than the chain's settings say: it is wrong, nothing is built
           if (again === facts.price) throw error;
           facts.price = again; facts.priceReportedByOne = false;
-        } else if (isEntryNode()) {
+        } else if (isEntryNode() || canAskEntry()) {
+          facts.priceAtEntry = !isEntryNode();
           facts.price = null; facts.priceReportedByOne = verifier !== null;
         } else throw priceWaits();
-        return seen(() => run(extra()));
+        return seen(() => run(extra(), options()));
       }
     },
     // After the build: the node's price, height and listing counted as an entry node's only while the session stayed at one.
     finish(what = 'transfer') {
-      if (verifier && !entrySteady && (facts.reportedByOne || facts.priceReportedByOne)) throw new Error(`The connection to the network changed while the ${what} was being made. Nothing was sent; try again.`);
+      if (verifier && !entrySteady && ((facts.reportedByOne && !facts.heightAtEntry) || (facts.priceReportedByOne && !facts.priceAtEntry))) throw new Error(`The connection to the network changed while the ${what} was being made. Nothing was sent; try again.`);
     },
     // The review rows that say what rests on one node's word.
     rows() {
@@ -715,7 +749,7 @@ export async function prepare({ client, from, to, amount, tokenId, locked = new 
     }
   }
   const request = { to: recipient, amount: units.toString(), expiryHeight: expiryHeight.toString(), coins: candidates };
-  const buildWith = list => basis.build(extra => (asset.native ? client.buildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId }) : client.tokenBuildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId })));
+  const buildWith = list => basis.build((extra, options) => (asset.native ? client.buildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId }, options) : client.tokenBuildAndSign({ ...request, ...extra, coins: list, tokenId: asset.tokenId }, options)));
   // Proven coins are taken first (plan 9.1): the build is tried with them alone, and with every candidate only when they do not
   // cover it. A resend of exact coins (`inputs`) is built as it is.
   const verifier = basis.verifier;
@@ -1463,9 +1497,10 @@ export async function nameQuote({ client, from, name: typed, signal } = {}) {
   registerReady(client, from);
   const name = chainName(typed);
   if (!name) throw new Error('A chain name is 3 to 36 letters a-z and digits (no spaces, dots or dashes). A name made only of 0-9 and a-f with 8 or more characters is not allowed, because it would look like an ID.');
-  const own = parseNameOf(await client.nameOf({ owner: from }, { signal }));
+  // a node the wallet came with: "no name" and "free" cannot be proven from a learned node's word (src/nodus/client.js atEntry)
+  const own = parseNameOf(await client.nameOf({ owner: from }, { signal, entry: true }));
   if (own.found) return { status: 'has-name', ownName: own.name };
-  const found = parseNameLookup(await client.nameLookup({ name }, { signal }));
+  const found = parseNameLookup(await client.nameLookup({ name }, { signal, entry: true }));
   if (found.found) return { status: 'taken', name };
   const { prices, scheduled } = parseNamePrices(await client.namePrices({ signal }));
   const price = namePriceFor(prices, name);

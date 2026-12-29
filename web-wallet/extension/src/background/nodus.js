@@ -33,6 +33,8 @@ import { SWAP_PAYMENT_APPROVAL } from '../constants/swap.js';
 
 // Approved plan §3.5 holder 3 / §5.4–5.5: the web-wallet client and its one
 // module queue live in the background. No secret or signed envelope enters UI state.
+// The nodes the wallet came with that a browser can reach (other nodes for a question to the second session).
+const builtInWebNodes = () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin }));
 export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged, createList = createNodeList, proofClock }) {
   let session, nextReview = 0, writes = Promise.resolve();
   const log = createSessionLog();
@@ -223,8 +225,8 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
           // builder which height was verified and how many payments wait for their check (adapter prepare).
           s.proofs = createPaymentProofs({
             client, get address() { return s.addresses.nodus; }, get nodeList() { return s.nodeList; }, book: s.coinBook,
-            alternates: () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin })),
-            webNodes: () => s.nodeList?.webNodes?.() ?? NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin })),
+            alternates: builtInWebNodes,
+            webNodes: () => s.nodeList?.webNodes?.() ?? builtInWebNodes(),
             pendingInputs: () => adapter.lockedInputs(s.rows.filter(row => !terminal(row.status))),
             ownIntents: () => new Set(s.rows.filter(row => row.chain === 'nodus').map(row => row.hash)),
             markBad: pin => s.nodeList?.markBadNode(pin),
@@ -238,6 +240,10 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
             heights: async () => { const out = await s.nodeList?.withLight(light => light.newestVerified()); return out?.ok && out.value > 0 ? BigInt(out.value) : null; },
             entryNode: () => !s.nodeList || s.nodeList.isEntry(client.serverFingerprint()),
             isEntry: fp => !s.nodeList || s.nodeList.isEntry(fp),
+            entryNodes: builtInWebNodes,
+            // Connect's two nodes (src/connect/second-nodes.js): undefined while there is no node list
+            draw: options => s.nodeList?.draw(options), ourNodes: options => s.nodeList?.ourNodes(options), listed: options => s.nodeList?.listed(options),
+            leave: fp => s.nodeList?.leaveNode(fp),
             isProven: coin => s.coinBook.matches(coin.nullifier, coin),
             unresolved: () => s.rows.filter(row => !terminal(row.status)).length + s.quarantined.filter(row => !s.releasedQuarantine.has(row)).length
           });

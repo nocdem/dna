@@ -1520,8 +1520,9 @@ async function startNodusSend(source, address) {
   nodusClient = client; quarantineReadAt = QUARANTINE_NEVER_READ;
   // Payments are ended by proof, never by the connected node's word (plan 9.1); the same client tells the send builder
   // which height was verified and how many payments wait for their check (src/adapters/nodus.js prepare).
+  // `nodeList` below is this wallet's list only: a proof that is still under way when the wallet is locked never asks the next one's
   nodusProofs = createPaymentProofs({
-    client, get address() { return source.addresses.nodus; }, get nodeList() { return nodeList; }, book: coinBook, alternates: proofAlternates, markBad: pin => nodeList?.markBadNode(pin),
+    client, get address() { return source.addresses.nodus; }, get nodeList() { return nodeListFor === source ? nodeList : undefined; }, book: coinBook, alternates: proofAlternates, markBad: pin => nodeList?.markBadNode(pin),
     webNodes: () => nodeList?.webNodes() ?? proofAlternates(),
     pendingInputs: () => adapters.nodus.lockedInputs(history.filter(row => !terminal(row.status))),
     ownIntents: () => new Set(history.filter(row => row.chain === NODUS_ASSET.chain).map(row => row.hash)),
@@ -1533,6 +1534,10 @@ async function startNodusSend(source, address) {
     heights: async () => { const out = await nodeList?.withLight(light => light.newestVerified()); return out?.ok && out.value > 0 ? BigInt(out.value) : null; },
     entryNode: () => !nodeList || nodeList.isEntry(client.serverFingerprint()),
     isEntry: fp => !nodeList || nodeList.isEntry(fp),
+    entryNodes: proofAlternates,
+    // Connect's two nodes (src/connect/second-nodes.js): undefined while there is no node list
+    draw: options => nodeList?.draw(options), ourNodes: options => nodeList?.ourNodes(options), listed: options => nodeList?.listed(options),
+    leave: fp => nodeList?.leaveNode(fp),
     isProven: coin => coinBook.matches(coin.nullifier, coin),
     unresolved: () => history.filter(row => !terminal(row.status)).length + quarantinedRows.filter(row => !releasedQuarantine.has(row)).length
   });
@@ -3231,7 +3236,7 @@ $('unlock-form').onsubmit = async event => {
     nodusHistory = nodusSaved = keptHistory[NODUS_ASSET.chain] ?? null; delete keptHistory[NODUS_ASSET.chain];
     // the proven coins of this wallet (plan 9.3): read back into the book, or none when the list was left out or unreadable
     coinBook.clear();
-    if (keptHistory[NODUS_COINS_KEY]) { try { fromSavedCoins(keptHistory[NODUS_COINS_KEY].coins, coinBook); } catch { coinBook.clear(); } }
+    if (keptHistory[NODUS_COINS_KEY] && (!wallet.addresses.nodus || keptHistory[NODUS_COINS_KEY].address === wallet.addresses.nodus)) { try { fromSavedCoins(keptHistory[NODUS_COINS_KEY].coins, coinBook); } catch { coinBook.clear(); } }
     delete keptHistory[NODUS_COINS_KEY];
     historyByChain = keptHistory;
     addressBook = keptBook; addressBookNote = bookProblem; addressBookUnreadable = !!bookProblem;
@@ -3390,11 +3395,10 @@ $('vault-delete').onclick = async () => {
     // Nodus Connect page) closes it first, so the delete is not blocked.
     if (previous) raise('vaultDeleting');
     // The light store of this site (the chain's blocks and the node list) goes with the saved wallet (plan 6.3).
-    // The open wallet's own light client lets go of it first; a store held by another tab is deleted when that
-    // tab lets go, as the message history is.
-    const ending = nodeList; endNodeList();
+    // The open wallet's own light client lets go of it first and goes on in memory, with its lock when there is one
+    // (node-book.js leaveDevice); a store held by another tab is deleted when that tab lets go, as the message history is.
     // always, also when the open session is a temporary one; a deletion that another tab blocks goes to the session log
-    await (ending ? ending.forgetDevice() : deleteNodeStore()).catch(error => sessionLog.log('net', `The light store of this site could not be deleted now (${error?.message || error}); it goes when the other tab lets go.`, { error: true }));
+    await (nodeList ? nodeList.leaveDevice() : deleteNodeStore()).catch(error => sessionLog.log('net', `The light store of this site could not be deleted now (${error?.message || error}); it goes when the other tab lets go.`, { error: true }));
     const messages = await withActivityLock(async () => {
       if (localStorage.getItem(VAULT_KEY) !== previous) throw new Error('Saved wallet changed before deletion.');
       localStorage.removeItem(VAULT_KEY); localStorage.removeItem(ACTIVITY_KEY); localStorage.removeItem(BALANCES_KEY); localStorage.removeItem(HISTORY_KEY); localStorage.removeItem(ADDRESS_BOOK_KEY); localStorage.removeItem(IDENTITY_KEY); localStorage.removeItem(SESSION_OWNER_KEY);

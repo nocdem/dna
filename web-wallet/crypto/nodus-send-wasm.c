@@ -3086,6 +3086,32 @@ int nsw_site_sign_message(int origin_len, int len) {
     return nsw_end(rc);
 }
 
+/* ── which session a call's questions go to (plan 6.8) ──
+ * The main session, or, between nsw_second_use(1) and nsw_second_use(0), the
+ * second one: the answers no proof can cover are asked at a node the wallet
+ * came with while the main session is at a learned node, and Messages reads a
+ * record at another node. The page switches around ONE call
+ * (src/nodus/client.js); every query below asks nsw_q(), and nsw_session_ok
+ * then judges the second session. Pinned tokens are always read on the main
+ * one: their values are compared with this module's own pins. */
+static nodus_client_t g_client2;
+static int g_client2_inited;
+static int g_ask_second;
+
+static nodus_client_t *nsw_q(void) {
+    return g_ask_second ? &g_client2 : &g_client;
+}
+
+/* 0 = open and ready, -1 (reason in nsw_error) */
+static int nsw_second_ready(void) {
+    if (!g_client2_inited || !nodus_client_is_ready(&g_client2))
+        return nsw_fail("The second Nodus connection is not open.");
+    return 0;
+}
+
+/* Synchronous, no wait. 1 = the next call asks the second session. */
+void nsw_second_use(int on) { g_ask_second = on ? 1 : 0; }
+
 /* The node's chain id must be the configured one (design §3 A3: "chain id
  * pinned in the build -> a different chain id = refusal"). Remembers which
  * server key it checked, so a reconnect to another pinned server re-checks.
@@ -3097,6 +3123,7 @@ int nsw_site_sign_message(int origin_len, int len) {
 static void nsw_pins_check(void);
 
 static int nsw_check_chain(void) {
+    if (g_ask_second) return nsw_second_ready();  /* checked when it opened */
     bool has = false;
     uint8_t c[DNA_CHAIN_ID_LEN];
     int rc = nodus_client_dnac_chain_id32(&g_client, &has, c);
@@ -3173,6 +3200,7 @@ static void nsw_pins_check(void) {
 
 static int nsw_session_ok(void) {
     if (!g_unlocked) return nsw_fail("Nodus connection is not ready.");
+    if (g_ask_second) return nsw_second_ready();
     if (!nodus_client_is_ready(&g_client))
         return nsw_fail("Nodus connection is not ready. Try again shortly.");
     if (!g_client.has_server_dil_pk ||
@@ -3266,7 +3294,7 @@ static int nsw_select_generation(nsw_gen_t *out) {
     nodus_dnac_ruleset_info_t ri;
     memset(&ri, 0, sizeof(ri));
     memset(&g_rc, 0, sizeof(g_rc));     /* no answer kept until one is read */
-    int rc = nodus_client_dnac_ruleset_info(&g_client, &ri);
+    int rc = nodus_client_dnac_ruleset_info(nsw_q(), &ri);
     if (rc != 0)
         return nsw_fail_rc(rc, "This Nodus node did not say which transaction "
                            "rules it runs (an older node, or an unreadable "
@@ -3436,6 +3464,20 @@ int nsw_connect(void) {
     return nsw_end(nsw_connect_core());
 }
 
+/* Leaves the node: the session is closed, the identity stays, and nsw_connect
+ * may run again (state: identified). The next connection is checked like the
+ * first one (chain, pinned tokens). 0, also when none was open. */
+int nsw_disconnect(void) {
+    if (nsw_begin() != 0) return -1;
+    if (g_client_inited) nsw_client_drop();
+    g_unlocked = 0;
+    /* a new client counts its connections from the start: without this the same
+     * node on the next session would pass for the connection already checked */
+    memset(g_checked_server_pk, 0, sizeof(g_checked_server_pk));
+    g_checked_generation = 0;
+    return nsw_end(0);
+}
+
 /* ── balance: dnac_balance — the native row (nsw_bal_total / _spendable) and
  * one row per pinned token (nsw_bal_pin_*) ──
  * The node refuses the whole answer for an owner holding more than
@@ -3449,7 +3491,7 @@ int nsw_balance(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_balance_result_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_balance(&g_client, g_fp_hex, &res);
+    int rc = nodus_client_dnac_balance(nsw_q(), g_fp_hex, &res);
     if (rc != 0) return nsw_end(nsw_fail_rc(rc, "Balance unavailable (rc=%d).", rc));
     static const uint8_t zero64[64] = {0};
     uint64_t total = 0, spendable = 0;      /* an empty "tk" is a real zero
@@ -3509,7 +3551,7 @@ int nsw_list(void) {
      * takes a row of the page, and says whether the page was cut. Against
      * an older node the lock check below still removes locked coins. */
     bool list_trunc = false;
-    int rc = nodus_client_dnac_utxo_spendable(&g_client, g_fp_hex, zero64,
+    int rc = nodus_client_dnac_utxo_spendable(nsw_q(), g_fp_hex, zero64,
                                               NODUS_DNAC_MAX_UTXO_RESULTS,
                                               &res, &list_trunc);
     if (rc != 0) {
@@ -3556,7 +3598,7 @@ int nsw_list(void) {
         nodus_dnac_utxo_result_t tres;
         memset(&tres, 0, sizeof(tres));
         bool tlist_trunc = false;
-        int trc = nodus_client_dnac_utxo_spendable(&g_client, g_fp_hex, praw,
+        int trc = nodus_client_dnac_utxo_spendable(nsw_q(), g_fp_hex, praw,
                                                    NODUS_DNAC_MAX_UTXO_RESULTS,
                                                    &tres, &tlist_trunc);
         if (trc != 0) {
@@ -3677,7 +3719,7 @@ static int nsw_build_net(const char *to_hex, int pin, const char *amount_dec,
     if (nsw_select_generation(&gen) != 0) return nsw_end(-1);
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    int rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    int rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)                             /* a failed query is not price 0
                                               * (nodus-cli cmd_v2_spend)     */
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
@@ -3823,7 +3865,7 @@ static void nsw_req_env_free(void) {
 
 static int nsw_dnac_spend(const uint8_t tx_hash[64], const uint8_t *bytes,
                           size_t len, int *approved) {
-    return nsw_dnac_spend_on(&g_client, tx_hash, bytes, len, approved);
+    return nsw_dnac_spend_on(nsw_q(), tx_hash, bytes, len, approved);
 }
 
 /* What the node's answer to a submission means: 0 = accepted by its mempool
@@ -3941,15 +3983,17 @@ int nsw_submit(void) {
 
 /* ── the second session (plan 6.8) ──
  * A second client object, one at a time beside the main one, to one node with
- * one key (a dial offers that key only), for a proof request and for sending
- * the same bytes again to another node. It uses the wallet's own identity
- * (the wallet's own key: a node allows four sessions of one identity,
- * nodus_server.h NODUS_MAX_SESSIONS_PER_IDENTITY). Closed when the work is
- * done and at the lock. The page decides which node: it never dials the one
- * the main session is at for a question about that node's own word. */
-static nodus_client_t g_client2;
-static int g_client2_inited;
+ * one key (a dial offers that key only): for a proof request, for sending the
+ * same bytes again to another node, and for the calls nsw_second_use sends to
+ * it (nsw_q). It uses the wallet's own identity (a node allows four sessions
+ * of one identity, nodus_server.h NODUS_MAX_SESSIONS_PER_IDENTITY), or, when
+ * the page asks for it, a random one made for this session and wiped with it:
+ * the node Messages reads a record at is not told whose wallet asks. Closed
+ * when the work is done and at the lock. The page decides which node: it
+ * never dials the one the main session is at for a question about that node's
+ * own word. */
 static nodus_key_t g_client2_pin;           /* the config keeps the pointer */
+static nodus_identity_t g_second_id;        /* the throw-away identity      */
 static char g_second_fp_hex[129];
 
 static void nsw_second_drop(void) {
@@ -3960,17 +4004,12 @@ static void nsw_second_drop(void) {
     g_second_fp_hex[0] = '\0';
 }
 
-/* 0 = open and ready, -1 (reason in nsw_error) */
-static int nsw_second_ready(void) {
-    if (!g_client2_inited || !nodus_client_is_ready(&g_client2))
-        return nsw_fail("The second Nodus connection is not open.");
-    return 0;
-}
-
 /* Opens the second session to `ip`:`port` with the one key `fp_hex` (128 hex,
  * SHA3-512 of the node's public key); a session that is open is closed first.
+ * `throwaway` 1: with a random identity instead of the wallet's.
  * The chain id is checked as the main session's is. 0 / -1 (nsw_error). */
-int nsw_second_open(const char *ip, int port, const char *fp_hex) {
+int nsw_second_open(const char *ip, int port, const char *fp_hex,
+                    int throwaway) {
     if (nsw_begin() != 0) return -1;
     int rc = -1;
     nodus_client_config_t cfg;
@@ -3999,7 +4038,14 @@ int nsw_second_open(const char *ip, int port, const char *fp_hex) {
     cfg.connect_timeout_ms     = NSW_CONNECT_TIMEOUT_MS;
     memcpy(cfg.chain_id, g_net.chain, sizeof(cfg.chain_id));
     cfg.has_chain_id           = true;
-    if (nodus_client_init(&g_client2, &cfg, &g_id) != 0) {
+    if (throwaway && nodus_identity_generate(&g_second_id) != 0) {
+        nsw_fail("The second Nodus connection could not be set up.");
+        goto out;
+    }
+    const int irc = nodus_client_init(&g_client2, &cfg,
+                                      throwaway ? &g_second_id : &g_id);
+    nsw_wipe(&g_second_id, sizeof(g_second_id));   /* the client has its copy */
+    if (irc != 0) {
         nsw_wipe(&g_client2.identity, sizeof(g_client2.identity));
         nsw_fail("The second Nodus connection could not be set up.");
         goto out;
@@ -4168,7 +4214,7 @@ const char *nsw_claim_output(void)   { return g_cs.out_hex; }
  * nodus-cli.c:2779/:2815): 0 open, 1 not yet open, 2 closed. */
 static int nsw_claim_tip_window(uint64_t *tip, int *window) {
     bool has = false;
-    int rc = nodus_client_dnac_supply_tip(&g_client, &has, tip);
+    int rc = nodus_client_dnac_supply_tip(nsw_q(), &has, tip);
     if (rc != 0 || !has || *tip == 0 || *tip == UINT64_MAX)
         return nsw_fail_rc(rc, "The current Nodus block height is unknown "
                            "(rc=%d).", rc);
@@ -4211,7 +4257,7 @@ int nsw_claim_status(void) {
     if (g_cancel) return nsw_end(-1);
     nodus_dnac_supply_buckets_t b;
     memset(&b, 0, sizeof(b));
-    int rc = nodus_client_dnac_supply_buckets(&g_client, &b);
+    int rc = nodus_client_dnac_supply_buckets(nsw_q(), &b);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The allocation state could not be "
                                    "read (rc=%d).", rc));
@@ -4336,7 +4382,7 @@ int nsw_scan(const char *intent_hex, const char *from_dec, const char *to_dec) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     bool has_tip = false;
     uint64_t tip = 0;
-    int rc = nodus_client_dnac_supply_tip(&g_client, &has_tip, &tip);
+    int rc = nodus_client_dnac_supply_tip(nsw_q(), &has_tip, &tip);
     if (rc != 0 || !has_tip)
         return nsw_end(nsw_fail_rc(rc, "The current Nodus block height is "
                                    "unknown (rc=%d).", rc));
@@ -4350,7 +4396,7 @@ int nsw_scan(const char *intent_hex, const char *from_dec, const char *to_dec) {
             if (g_cancel) return nsw_end(-1);
             nodus_dnac_v3_block_result_t page;
             memset(&page, 0, sizeof(page));
-            rc = nodus_client_dnac_v3_block(&g_client, h, idx, 0, &page);
+            rc = nodus_client_dnac_v3_block(nsw_q(), h, idx, 0, &page);
             if (rc != 0)
                 return nsw_end(nsw_fail_rc(rc, "Block %llu could not be read "
                                            "(rc=%d).", (unsigned long long)h,
@@ -4474,7 +4520,7 @@ int nsw_validators(void) {
         if (g_cancel) return nsw_end(-1);
         nodus_dnac_validator_list_result_t page;
         memset(&page, 0, sizeof(page));
-        int rc = nodus_client_dnac_validator_list(&g_client, -1, offset,
+        int rc = nodus_client_dnac_validator_list(nsw_q(), -1, offset,
                                                   NSW_VAL_PAGE, &page);
         if (rc != 0) {
             nodus_client_free_validator_list_result(&page);
@@ -4557,7 +4603,7 @@ int nsw_delegations(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_delegations_result_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_delegations(&g_client, g_id.pk.bytes,
+    int rc = nodus_client_dnac_delegations(nsw_q(), g_id.pk.bytes,
                                            NODUS_PK_BYTES, NSW_MAX_DELEGATIONS,
                                            &res);
     if (rc != 0) {
@@ -4618,7 +4664,7 @@ int nsw_delegations(void) {
  * cancelled. */
 static int nsw_name_precheck(int is_stake, int gen4, int vi) {
     int dnr = NODUS_DLG_NAME_RULE_UNKNOWN;
-    int rc = nodus_client_dnac_delegate_name_rule(&g_client, &dnr);
+    int rc = nodus_client_dnac_delegate_name_rule(nsw_q(), &dnr);
     if (rc != 0)
         return nsw_fail_rc(rc, "Could not check whether %s needs a chain "
                            "name (rc=%d). Nothing was built.",
@@ -4643,7 +4689,7 @@ static int nsw_name_precheck(int is_stake, int gen4, int vi) {
     }
     nodus_dnac_name_result_t r;
     memset(&r, 0, sizeof(r));
-    rc = nodus_client_dnac_name_of(&g_client, g_fp_hex, &r);
+    rc = nodus_client_dnac_name_of(nsw_q(), g_fp_hex, &r);
     if (rc != 0)
         return nsw_fail_rc(rc, "Could not check whether this wallet has a "
                            "chain name (rc=%d). Nothing was built.", rc);
@@ -4744,7 +4790,7 @@ int nsw_stake_build(int op, const char *validator_fp_hex, const char *amount_dec
     }
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    int rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    int rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
@@ -4791,7 +4837,7 @@ int nsw_hf6_bonds(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    int rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    int rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network's bond amounts could not "
                                    "be read (rc=%d).", rc));
@@ -4899,7 +4945,7 @@ int nsw_hf6_build(int op, const char *consent_text, const char *target_hex,
     if (nsw_hf6_gen_ok(&gen) != 0) goto out;
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0) {
         rc = nsw_fail_rc(rc, "The network fee is unknown (rc=%d). Nothing "
                          "was built.", rc);
@@ -5008,7 +5054,7 @@ int nsw_name_lookup(const char *name) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_name_result_t r;
     memset(&r, 0, sizeof(r));
-    int rc = nodus_client_dnac_name_lookup(&g_client, name, &r);
+    int rc = nodus_client_dnac_name_lookup(nsw_q(), name, &r);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The chain name could not be looked up "
                                    "(an older node, or no readable answer; "
@@ -5031,7 +5077,7 @@ int nsw_name_of(const char *owner_hex) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_name_result_t r;
     memset(&r, 0, sizeof(r));
-    int rc = nodus_client_dnac_name_of(&g_client, owner_hex, &r);
+    int rc = nodus_client_dnac_name_of(nsw_q(), owner_hex, &r);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The chain name of this ID could not be "
                                    "read (an older node, or no readable "
@@ -5062,7 +5108,7 @@ int nsw_profile_address(const char *owner_hex, const char *field) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nc_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.client = &g_client;
+    ctx.client = nsw_q();
     ctx.keys = NULL;                         /* a read: no Messages key used */
     ctx.fresh = false;
     ctx.cancel = &g_cancel;
@@ -5356,7 +5402,7 @@ int nsw_name_prices(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_name_prices_t np;
     memset(&np, 0, sizeof(np));
-    int rc = nodus_client_dnac_name_prices(&g_client, &np);
+    int rc = nodus_client_dnac_name_prices(nsw_q(), &np);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The Nodus node did not give name "
                                    "prices (an older node, or no readable "
@@ -5426,7 +5472,7 @@ int nsw_name_build(const char *name, const char *expiry_dec) {
                        "Nothing was built."));
     nodus_dnac_name_result_t r;
     memset(&r, 0, sizeof(r));
-    int rc = nodus_client_dnac_name_lookup(&g_client, name, &r);
+    int rc = nodus_client_dnac_name_lookup(nsw_q(), name, &r);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "Could not check whether the name is "
                                    "free (rc=%d). Nothing was built.", rc));
@@ -5435,7 +5481,7 @@ int nsw_name_build(const char *name, const char *expiry_dec) {
                                 "Nothing was built.", name));
     if (g_cancel) return nsw_end(-1);
     memset(&r, 0, sizeof(r));
-    rc = nodus_client_dnac_name_of(&g_client, g_fp_hex, &r);
+    rc = nodus_client_dnac_name_of(nsw_q(), g_fp_hex, &r);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "Could not check whether this wallet "
                                    "already has a name (rc=%d). Nothing was "
@@ -5447,7 +5493,7 @@ int nsw_name_build(const char *name, const char *expiry_dec) {
     if (g_cancel) return nsw_end(-1);
     nodus_dnac_name_prices_t np;
     memset(&np, 0, sizeof(np));
-    rc = nodus_client_dnac_name_prices(&g_client, &np);
+    rc = nodus_client_dnac_name_prices(nsw_q(), &np);
     if (rc != 0)                             /* never a guessed price      */
         return nsw_end(nsw_fail_rc(rc, "The Nodus node did not give the name "
                                    "price (rc=%d). Nothing was built.", rc));
@@ -5459,7 +5505,7 @@ int nsw_name_build(const char *name, const char *expiry_dec) {
     if (g_cancel) return nsw_end(-1);
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
@@ -5719,7 +5765,7 @@ int nsw_msig_member_add(const char *fp_hex) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nc_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.client = &g_client;
+    ctx.client = nsw_q();
     ctx.keys = NULL;                         /* a read: no Messages key used */
     ctx.fresh = false;
     ctx.cancel = &g_cancel;
@@ -5800,7 +5846,7 @@ int nsw_msig_balance(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_balance_result_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_balance(&g_client, g_ms.addr_hex, &res);
+    int rc = nodus_client_dnac_balance(nsw_q(), g_ms.addr_hex, &res);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The vault balance is unavailable "
                                    "(rc=%d).", rc));
@@ -5867,7 +5913,7 @@ int nsw_msig_coins(void) {
     memset(&res, 0, sizeof(res));
     bool trunc = false;
     static const uint8_t zero64[64] = {0};
-    int rc = nodus_client_dnac_msig_utxo_token(&g_client, g_ms.addr_hex,
+    int rc = nodus_client_dnac_msig_utxo_token(nsw_q(), g_ms.addr_hex,
                                                g_ms.desc, g_ms.desc_len,
                                                zero64,
                                                NODUS_DNAC_MAX_UTXO_RESULTS,
@@ -6167,14 +6213,14 @@ int nsw_msig_build(const char *to_hex, const char *amount_dec) {
     if (nsw_select_generation(&gen) != 0) return nsw_end(-1);
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    int rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    int rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
     if (nsw_gas_refused(fi.gas_price)) return nsw_end(-1);
     bool has_tip = false;
     uint64_t tip = 0;
-    rc = nodus_client_dnac_supply_tip(&g_client, &has_tip, &tip);
+    rc = nodus_client_dnac_supply_tip(nsw_q(), &has_tip, &tip);
     if (rc != 0 || !has_tip)
         return nsw_end(nsw_fail_rc(rc, "The current Nodus block height is "
                                    "unknown (rc=%d). Nothing was built.", rc));
@@ -6277,7 +6323,7 @@ int nsw_msig_review(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     bool has_tip = false;
     uint64_t tip = 0;
-    int rc = nodus_client_dnac_supply_tip(&g_client, &has_tip, &tip);
+    int rc = nodus_client_dnac_supply_tip(nsw_q(), &has_tip, &tip);
     if (rc != 0 || !has_tip || tip == 0)
         return nsw_end(nsw_fail_rc(rc, "The current Nodus block height is "
                                    "unknown (rc=%d).", rc));
@@ -7252,7 +7298,7 @@ static int nsw_evm_net(dna_evm_call_t *call, const char *units_dec,
     if (nsw_select_generation(&gen) != 0) return nsw_end(-1);
     nodus_dnac_fee_info_t fi;
     memset(&fi, 0, sizeof(fi));
-    int rc = nodus_client_dnac_fee_info(&g_client, &fi);
+    int rc = nodus_client_dnac_fee_info(nsw_q(), &fi);
     if (rc != 0)
         return nsw_end(nsw_fail_rc(rc, "The network fee is unknown (rc=%d). "
                                    "Nothing was built.", rc));
@@ -7585,7 +7631,7 @@ int nsw_evm_query(const char *method, int len) {
     }
     uint8_t *reply = NULL;
     size_t rlen = 0;
-    int rc = nodus_client_dnac_query_raw(&g_client, method, ab,
+    int rc = nodus_client_dnac_query_raw(nsw_q(), method, ab,
                                          cbor_encoder_len(&enc), (size_t)n,
                                          &reply, &rlen);
     free(ab);
@@ -7761,7 +7807,7 @@ int nsw_addr_history(const char *before_dec, const char *bi_dec,
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_addr_history_result_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_addr_history(&g_client, g_fp_hex,
+    int rc = nodus_client_dnac_addr_history(nsw_q(), g_fp_hex,
                                             has_before ? &cur : NULL,
                                             (uint32_t)limit, &res);
     if (g_cancel) {
@@ -7891,7 +7937,7 @@ int nsw_storage_by_owner(void) {
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_storage_by_owner_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_storage_by_owner(&g_client, g_fp_hex, &res);
+    int rc = nodus_client_dnac_storage_by_owner(nsw_q(), g_fp_hex, &res);
     if (g_cancel) {
         nodus_dnac_storage_by_owner_free(&res);
         return nsw_end(-1);
@@ -7941,7 +7987,7 @@ int nsw_msig_history(const char *before_dec, const char *bi_dec,
     if (nsw_session_ok() != 0) return nsw_end(-1);
     nodus_dnac_addr_history_result_t res;
     memset(&res, 0, sizeof(res));
-    int rc = nodus_client_dnac_msig_addr_history(&g_client, g_ms.addr_hex,
+    int rc = nodus_client_dnac_msig_addr_history(nsw_q(), g_ms.addr_hex,
                                                  g_ms.desc, g_ms.desc_len,
                                                  has_before ? &cur : NULL,
                                                  (uint32_t)limit, &res);
@@ -8201,9 +8247,10 @@ const char *nc_host_error(void)    { return g_error; }
  * reason with its busy mark (declared there, next to its use — nc_core.h
  * is outside this change). */
 int nc_host_error_busy(void)       { return g_error_busy; }
-/* The client only once CONNECTED (session open, chain checked). */
+/* The client only once CONNECTED (session open, chain checked); the second
+ * session's while nsw_second_use sends this call there. */
 nodus_client_t *nc_host_client(void) {
-    return (g_unlocked && !g_locked && !g_cancel) ? &g_client : NULL;
+    return (g_unlocked && !g_locked && !g_cancel) ? nsw_q() : NULL;
 }
 /* The identity already once IDENTIFIED (nsw_identify): the Messages keys,
  * the history key and the kept-profile checks need no network. */
@@ -8270,6 +8317,8 @@ void nsw_lock(void) {
         }
         nsw_wipe(&g_client2.identity, sizeof(g_client2.identity));
     }
+    nsw_wipe(&g_second_id, sizeof(g_second_id));
+    g_ask_second = 0;
     for (int i = 0; i < NSW_KEPT_MAX; i++) {
         if (g_busy) { if (g_kept[i].env) nsw_wipe(g_kept[i].env, g_kept[i].len); }
         else nsw_kept_free(i);

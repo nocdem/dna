@@ -140,8 +140,12 @@ function stubClient({ list = [], scan = { tip: '1005', found: false }, fp = hex(
     stateProof: async request => { calls.asked.push(request); if (client.proofError) throw client.proofError; return { raw: Uint8Array.of(1, 2, 3), serverError: 0 }; },
     keptHas: async () => { calls.keptHas++; return client.kept !== false; },
     keptDrop: async ({ intentId }) => { calls.drops.push(intentId); return true; },
-    secondOpen: async args => { calls.opens.push(args); return { fingerprint: args.pin }; },
-    secondClose: async () => { calls.closes++; },
+    // the second session as the real client gives it (src/nodus/client.js withSecond; its own tests: nodus-entry-questions.test.js)
+    withSecond: async (target, use) => {
+      calls.opens.push(target);
+      try { return await use({ stateProof: args => client.stateProof({ ...args, session: 1 }), resend: args => client.resend({ ...args, session: 1 }) }); }
+      finally { calls.closes++; }
+    },
     resend: async args => { calls.resends.push(args); return { accepted: true }; }
   };
   return client;
@@ -321,7 +325,8 @@ test('no proof can be had: nothing changes, nothing is freed, every reason', asy
   for (const cls of ['BAD_NODE', 'UNKNOWN_GENERATION', 'TOO_OLD', 'NOT_READABLE', 'NO_HEADER', 'CALLER', 'ASK_AGAIN']) {
     const client = stubClient({ scan: { tip: '1500', found: false } });
     const update = await checkNodusActivity(row(), { client, proofs: makeProofs(client, stubNodeList({ read: async () => ({ class: cls, height: 98, states: ['PRESENT', 'PRESENT', 'PRESENT', 'PRESENT'] }) })) });
-    assert.equal(client.calls.asked.length, 1, cls);
+    // a header that is not there yet is waited for; anything else is asked once more, at another node (plan 9.2)
+    assert.deepEqual(client.calls.asked.map(a => a.session), cls === 'NO_HEADER' ? [0] : [0, 1], cls);
     assert.equal(update.freed, undefined, cls); assert.equal(update.pf, undefined, cls); assert.notEqual(update.status, 'expired', cls);
   }
   // the node refused or was busy
@@ -338,14 +343,14 @@ test('no proof can be had: nothing changes, nothing is freed, every reason', asy
 
 test('the occasion rule: the light client moves forward, newestVerified() is read, the node is asked, the module reads with THAT height', async () => {
   const client = stubClient({});
-  const nodeList = stubNodeList({ newest: [100, 5000], read: rightStates('PRESENT', 'PRESENT', 'ABSENT_NEVER_SEEN', 'ABSENT_NEVER_SEEN') });
+  const nodeList = stubNodeList({ newest: [100, 104], read: rightStates('PRESENT', 'PRESENT', 'ABSENT_NEVER_SEEN', 'ABSENT_NEVER_SEEN') });
   const order = [];
   const ask = client.stateProof;
   client.stateProof = async request => { order.push('ask'); nodeList.events.push('ask'); return ask(request); };
   await checkNodusActivity(row(), { client, proofs: makeProofs(client, nodeList) });
   // the light client is moved forward and the height read; the node is asked OUTSIDE the light lock (the wallet's queue may be
   // held by a user flow); the light client is moved forward again and the module reads the answer with the first height
-  assert.deepEqual(nodeList.events.map(e => (Array.isArray(e) ? e[0] : e)), ['forward', 'newest', 'ask', 'forward', 'read']);
+  assert.deepEqual(nodeList.events.map(e => (Array.isArray(e) ? e[0] : e)), ['forward', 'newest', 'ask', 'forward', 'newest', 'read'], 'the second reading only says how old the answer is');
   assert.deepEqual(nodeList.events.at(-1), ['read', 100], 'the height read BEFORE the question, not the one read later');
   assert.ok(FRESH_SECONDS > 0 && FRESH_SECONDS <= 30 * 5);
 });
@@ -416,6 +421,7 @@ test('a coin not seen before is "being checked" until its leaf is proven; the pr
   client.calls.asked.length = 0;
   await proofs.proveCoins(coins, { complete: true });
   assert.equal(client.calls.asked[0].keys.length, 1);
+  client.calls.opens.length = 0;
   // a coin missing from a whole listing is NOT deleted on the listing's word: it is asked at another entry node over the second
   // session; "gone" there removes it (round 2, point 14)
   const marks = [];
@@ -478,7 +484,7 @@ test('the node that left out a coin is the one that gave the list, not the one t
       list: async () => { if (during === 'list') fp = hex(0xf2); return { tip: '98', coins: [], truncated: false }; } });
     const proofs = makeProofs(client, stubNodeList({ read: rightStates('PRESENT') }), { markBad: pin => marks.push(pin) });
     proofs.book.prove(hex(0x71), { amount: '500', txHash: hex(0x61), outputIndex: 0 }, 90);
-    const open = client.secondOpen; client.secondOpen = async args => { if (during === 'proof') fp = hex(0xf2); return open(args); };
+    const open = client.withSecond; client.withSecond = async (target, use) => { if (during === 'proof') fp = hex(0xf2); return open(target, use); };
     await balances('nodus', OWN, undefined, { client, proofs }); await proofs.idle();
     assert.equal(client.calls.asked.length, 1); assert.equal(proofs.book.has(hex(0x71)), true);
     return marks;

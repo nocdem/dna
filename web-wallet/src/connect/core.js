@@ -42,8 +42,15 @@
 //     after the copy; the C copy is wiped on every path). The Messages KEM
 //     keys are derived from them; they must belong to the wallet session's
 //     address or nothing is connected. fresh: true ONLY for words this
-//     session generated (decision Q1): a restored identity never creates a
-//     record.
+//     session generated (decision Q1); the module only reports it back. It
+//     creates nothing by itself: a first record is created only by a call
+//     that carries the permission (firstOk, groupPut `first`), which the page
+//     gives after two nodes of different owners said "does not exist"
+//     (src/connect/second-nodes.js).
+//   core.reader(session) -> { profileGet, contactsGet, groupGet }   the same
+//     three reads at another node, over the second session of one
+//     client.withSecond (session.connect). Reads only: nothing is stored
+//     through it.
 //   core.profileGet(fp) -> { outcome, why, profile?, record? }
 //     outcome 'found' | 'empty' | 'unreadable'. 'empty' is NOT proof of
 //     absence (design §2.1). profile.claimed_name is a claim (G9).
@@ -185,10 +192,13 @@
 //   same call — nc_wasm.c nc_group_put / nc_group_bucket_send):
 //     core.groupGet({ purpose, gid, secret, x, owner }) -> { outcome, why,
 //       data? }   purpose 'head' | 'packet' | 'record'
-//     core.groupPut({ purpose, gid, secret, x, value: Uint8Array }) ->
+//     core.groupPut({ purpose, gid, secret, x, value: Uint8Array, first? }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'stale' |
 //         'conflict' | 'no_name' (the owner has no chain name: a group
-//         record has no end, plan 7.3) | 'failed', outcome, why, putRc, put }
+//         record has no end, plan 7.3) | 'empty' (first: 'ask' only: the
+//         first version of a new group, nothing was written) | 'failed',
+//         outcome, why, putRc, put }
+//       first: 'later' (default) | 'ask' | 'allowed' (GROUP_FIRST below)
 //     core.groupBucketSend({ gid, salt, v, day, items: [itemHex] }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'refused' | 'full' |
 //         'failed', ids: [message_id] }   items: EVERY own item this device
@@ -361,6 +371,9 @@ function putHistory(b, value, what) {
 
 // ── groups (G2 + G3) ───────────────────────────────────────────────────
 const GROUP_PURPOSE = { head: 1, packet: 2, record: 3 };
+// Where a group write stands (connect/nc_wasm.c nc_group_put `first`): 'later' a later version, 'ask' the first version of a new
+// group (an EMPTY read answers 'empty' and writes nothing), 'allowed' the first version once two nodes said it does not exist.
+const GROUP_FIRST = { later: 0, ask: 1, allowed: 2 };
 const GROUP_IN_MAX = 1048576;              // connect/nc_wasm.c nc_group_in_alloc (NC_GROUP_BUCKET_MAX)
 const GROUP_JSON_MAX = 2048;               // connect/nc_group.h NC_GROUP_JSON_MAX
 const HEX = /^[0-9a-f]*$/;
@@ -460,12 +473,14 @@ export function createNodusConnectCore({ nodus } = {}) {
   // `local`: an export that needs only the identity (no network), allowed
   // once the wallet client is identified (nodus.connectLocal); every other
   // one needs the client 'ready' (nodus.connect).
-  function enqueue(run, { local = false } = {}) {
+  // `through`: a second session's connect (src/nodus/client.js withSecond: session.connect): the same call, asked at that
+  // node. Only the reads of `reader` below use it.
+  function enqueue(run, { local = false, through = null } = {}) {
     if (stopped) return Promise.reject(lockedError());
     const entry = { generation, requestId: nextRequestId++ };
     const promise = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
     pending.add(entry);
-    (local ? nodus.connectLocal : nodus.connect)(async api => {
+    (through ?? (local ? nodus.connectLocal : nodus.connect))(async api => {
       if (stopped || entry.generation !== generation) throw lockedError();
       return run(bridge(api));
     }).then(value => {
@@ -519,12 +534,31 @@ export function createNodusConnectCore({ nodus } = {}) {
     } finally { words.fill(0); }
   }
 
+  // The three reads that the second opinion repeats at other nodes (src/connect/second-nodes.js); one body each, used by the
+  // main session's call and by `reader`.
+  const READS = {
+    profileGet: async (b, who) => { b.check(await b.call('nc_profile_get', ['string'], [fp(who)])); return b.result(); },
+    contactsGet: async b => { b.check(await b.call('nc_contacts_get')); return b.result(); },
+    groupGet: async (b, { purpose, gid, secret, x, owner } = {}) => {
+      b.check(await b.call('nc_group_get', ['number', 'string', 'string', 'string', 'string'],
+        [purposeOf(purpose), hexN(gid, 64, 'group id'), hexN(secret, 64, 'group secret'), dec64(x, 'group address'), fp(owner)]));
+      return b.result();
+    }
+  };
+
   return {
     get state() { return state; },
     get fingerprint() { return fingerprint; },
     get generation() { return generation; },
     unlock,
-    profileGet: op(async (b, who) => { b.check(await b.call('nc_profile_get', ['string'], [fp(who)])); return b.result(); }),
+    // The same three reads at another node, over a second session `session` (withSecond's `use` argument). NOTHING that
+    // stores is offered here: what is stored goes only through the main session, so a second node can only be asked.
+    reader(session) {
+      if (!session || typeof session.connect !== 'function') throw new Error('A second connection is needed.');
+      const over = fn => (...args) => { try { ready(); } catch (error) { return Promise.reject(error); } return enqueue(b => fn(b, ...args), { through: session.connect }); };
+      return Object.freeze({ profileGet: over(READS.profileGet), contactsGet: over(READS.contactsGet), groupGet: over(READS.groupGet) });
+    },
+    profileGet: op(READS.profileGet),
     profileLoad: localOp(async (b, who, record, name = '') => {
       if (typeof record !== 'string' || record.length === 0 || record.length > 65536 || typeof name !== 'string') throw new Error('Invalid stored profile.');
       b.check(b.num('nc_profile_load', ['string', 'string', 'string'], [fp(who), record, name]));
@@ -575,7 +609,7 @@ export function createNodusConnectCore({ nodus } = {}) {
       const r = b.result();
       return { status: r.status, outcome: r.outcome, why: r.why, choice: r.choice, salt: r.salt, putRc: r.put_rc, put: r.put };
     }),
-    contactsGet: op(async b => { b.check(await b.call('nc_contacts_get')); return b.result(); }),
+    contactsGet: op(READS.contactsGet),
     contactsAdd: op(async (b, entries, { firstOk = false } = {}) => {
       // [] is taken by the module only to renew the list as it is (ownSet renewList)
       if (!Array.isArray(entries) || entries.length > 4096) throw new Error('Invalid contact list.');
@@ -763,15 +797,13 @@ export function createNodusConnectCore({ nodus } = {}) {
       return b.result().json;
     }),
     // ── groups: network ──
-    groupGet: op(async (b, { purpose, gid, secret, x, owner } = {}) => {
-      b.check(await b.call('nc_group_get', ['number', 'string', 'string', 'string', 'string'],
-        [purposeOf(purpose), hexN(gid, 64, 'group id'), hexN(secret, 64, 'group secret'), dec64(x, 'group address'), fp(owner)]));
-      return b.result();
-    }),
-    groupPut: op(async (b, { purpose, gid, secret, x, value } = {}) => {
-      const args = [purposeOf(purpose), hexN(gid, 64, 'group id'), hexN(secret, 64, 'group secret'), dec64(x, 'group address')];
+    groupGet: op(READS.groupGet),
+    groupPut: op(async (b, { purpose, gid, secret, x, value, first = 'later' } = {}) => {
+      const mode = GROUP_FIRST[first];
+      if (mode === undefined) throw new Error('Invalid group write.');
+      const args = [purposeOf(purpose), hexN(gid, 64, 'group id'), hexN(secret, 64, 'group secret'), dec64(x, 'group address'), mode];
       putIn(b, value);
-      b.check(await b.call('nc_group_put', ['number', 'string', 'string', 'string'], args));
+      b.check(await b.call('nc_group_put', ['number', 'string', 'string', 'string', 'number'], args));
       const r = b.result();
       return { status: r.status, outcome: r.outcome, why: r.why, putRc: r.put_rc, put: r.put };
     }),

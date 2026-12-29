@@ -60,11 +60,12 @@ import {
 import { el, untrusted, untrustedLinked, button, website, fillAvatar } from './dom.js';
 import {
   REACTION_EMOJIS, messageHash, buildReaction, reactionSummary, ownReactionOn, buildDelete, deletions, buildReply, parseReply,
-  buildTransfer, parseTransfer, transferVerdict, nodusUnits, validNodusCard, copyCards
+  buildTransfer, parseTransfer, transferVerdict, nodusUnits, validNodusCard, copyCards, matchProvenCoins
 } from './actions.js';
+import { parseCoins } from '../../adapters/nodus.js';
 import { provenNameAnswer } from '../../nodus/proven-names.js';
 import { isNodusBusy } from '../../nodus/client.js';
-import { keptChainName as keptNameOf, createNamesRounds, chainLookupNeeded, chainNameAfterLookup, chainNoNameFresh, chainNoNameAfterLookup, resolveContactName, NAME_CHECK_TEXT } from './chain-names.js';
+import { keptChainName as keptNameOf, keptNameProven, createNamesRounds, chainLookupNeeded, chainNameAfterLookup, chainNoNameFresh, chainNoNameAfterLookup, resolveContactName, NAME_CHECK_TEXT } from './chain-names.js';
 import { newDiag, diagSalt, diagDay, errorText, diagText } from './diag.js';
 // The session log (memory only, cleared on lock): Messages' failures as
 // shown, with the bounded error text (diag.js errorText) — never a message
@@ -83,11 +84,12 @@ import { createGroupsEngine, needsProfile } from '../groups/engine.js';
 import { createGroupsView } from '../groups/ui.js';
 import { controlType } from '../groups/model.js';
 import { createOpenScans } from '../open-scan.js';
+import { createSecondMemory, createSecondNodes, SECOND_TEXTS } from '../second-nodes.js';
 
 // One session owns its core, history and groups. The browser page uses the
 // default instance below; the extension worker owns a separate headless instance.
 // Presentation fields are plain strings, never a DOM substitute.
-export function createMessagesSession({ onChange, counterStorage, remote } = {}) {
+export function createMessagesSession({ onChange, counterStorage, remote, secondMemory = createSecondMemory() } = {}) {
 const values = {}, notices = {};
 // Form event handlers display their failure in the retained view. Group and
 // vault operations keep their rejecting promise for their existing guards.
@@ -189,7 +191,13 @@ const TRANSFER_KEPT = ['confirmed', 'mismatch', 'duplicate'];
 function keptVerdict(m) {
   const v = m.verdict;
   if (!v || typeof v !== 'object' || !TRANSFER_KEPT.includes(v.state)) return undefined;
-  if (v.state === 'confirmed') return /^(0|[1-9]\d{0,19})$/.test(String(v.height)) ? { state: 'confirmed', height: String(v.height) } : undefined;
+  if (v.state === 'confirmed') {
+    if (!/^(0|[1-9]\d{0,19})$/.test(String(v.height))) return undefined;
+    // A received card is kept only with the coin that proved it (plan section 9); a verdict kept without one rests on one
+    // node's word and is judged again. A card this device sent is kept as before.
+    if (m.dir === 'in') return typeof v.coin === 'string' && HEX128.test(v.coin) ? { state: 'confirmed', height: String(v.height), coin: v.coin } : undefined;
+    return { state: 'confirmed', height: String(v.height) };
+  }
   return { state: v.state };
 }
 const cardVerdict = m => transferVerdicts.get(cardKey(m)) || keptVerdict(m);
@@ -197,7 +205,9 @@ const PAY_WINDOW_MS = 10 * 60 * 1000;    // a send counts for the chat it was st
 const TRANSFER_CHECK_MS = 60 * 1000;     // history is read for pending cards at most this often
 const TRANSFER_HISTORY_PAGES = 3;        // pages of 100 rows read per check
 const TRANSFER_PENDING_MAX_MS = 60 * 60 * 1000;  // a card not found this long after it arrived is "not found"
-const TRANSFER_FINAL = ['confirmed', 'mismatch', 'duplicate', 'unchecked'];   // settled for this session
+// settled for this session; 'reported': one node says it was received and no coin of this wallet can be proven for it (spent
+// again, or none listed): not "Received", not kept, read again in a later session
+const TRANSFER_FINAL = ['confirmed', 'mismatch', 'duplicate', 'unchecked', 'reported'];
 const drawnUpTo = new Map();             // fp -> highest local seq drawn (BigInt)
 const hashCache = new Map();             // `fp|seq` -> content hash (actions.js messageHash)
 const profiles = new Map();              // fp -> verified profile, this session
@@ -219,6 +229,7 @@ const chainNameReported = new Set();     // IDs whose name only an entry node re
 const chainTried = new Map();            // fp -> page clock (ms) of its last chain name lookup, this session (spacing only)
 let ownNameConfirmed = false;            // the own name was confirmed by this session's lookup
 let nodusClient;                         // the wallet's client (nameOf), this session
+let secondOpinion;                       // the second opinion of this session (src/connect/second-nodes.js), made when first needed
 // LOCAL FIRST: Messages opens on the wallet's IDENTIFIED client from what
 // this device keeps (openLocal), then the NETWORK phase runs in the
 // background once the client is ready (goOnline -> sync).
@@ -260,7 +271,7 @@ function wipe() {
   try { c?.lock(); } catch { /* the rest must still run */ }
   try { store?.close(); } catch { /* same */ }
   store = undefined; state = undefined; requestRecovery = undefined; messages = []; ownFp = undefined; ownProfile = undefined;
-  fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined;
+  fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined; secondOpinion = undefined;
   requestScans.clear(); oldFormatScans.clear(); oldFormatWriters = []; ownOldFormat.clear(); ownFormatAsked.clear(); remoteOldFormat = false;
   contactListReadNote = ''; contactListNeedsSave = false; contactListReadable = false;
   accepting.clear(); acceptanceSent.clear();
@@ -412,7 +423,25 @@ async function openLocal(gen) {
       reloadProfile,
       hasKemKey: fp => profiles.get(fp)?.has_mlkem === true,
       nameStatus: groupNameStatus,
-      lookupName: groupNameLookup
+      lookupName: groupNameLookup,
+      // the first version of a new group (plan 6.8): two nodes of different owners say that nothing is at its address
+      // (engine.js continueStage), and read it back once it is stored; no node list means nothing to ask
+      first: async ({ gid, request }) => {
+        const nodes = secondNodes(gen);
+        await nodes.prepare();
+        const out = await nodes.beforeCreating(session => core.reader(session).groupGet({ purpose: request.purpose, gid, secret: request.secret, x: request.x, owner: ownFp }));
+        if (out.found) nodes.leave();
+        return out.create ? { create: true } : out.found ? { found: true } : { unchecked: true };
+      },
+      confirm: ({ gid, steps }) => confirmFirst(gen, 'group', async reader => {
+        // every staged step must be at its address with exactly the bytes that were stored
+        for (const step of steps) {
+          const got = await reader.groupGet({ purpose: step.purpose, gid, secret: step.secret, x: step.x, owner: ownFp });
+          if (got.outcome === 'unreadable') return { outcome: 'unreadable' };
+          if (got.outcome !== 'found' || got.data !== hexOf(step.value)) return { outcome: 'empty' };
+        }
+        return { outcome: 'found', whole: true };
+      }, answer => answer.whole === true).catch(error => { if (error instanceof Closed) return false; throw error; })
     });
     groups.load({ records: store.groupRecords || [], messages: store.groupMessages || [] });
     for (const m of messages) if (m.dir === 'in') received.add(receivedKey(m.fp, { seq: m.remoteSeq, senderTs: m.senderTs, text: m.text }));
@@ -479,6 +508,41 @@ function goOnline(gen) {
 const visibilityChanged = () => { if (!document.hidden) { if (ui) render(); if (!remote) void sync(); } };
 if (typeof document !== 'undefined') document.addEventListener('visibilitychange', visibilityChanged);
 
+// ── the second opinion (plan 6.8) ─────────────────────────────────────
+// Before a first profile, contact list or group record is created, and after it was stored, two nodes of different owners
+// are asked over the second session (src/connect/second-nodes.js). Reads only; what is stored goes through the main session.
+// What an opening remembers of its nodes and of records not confirmed yet: `secondMemory` (createSecondMemory).
+function secondNodes(gen) {
+  secondOpinion ??= createSecondNodes({ client: nodusClient, memory: secondMemory, log: (line, options) => logCheck(line, options?.error === true), live: () => gen === generation && isOpen() });
+  return secondOpinion;
+}
+// Whether the first record may be created: the list is learned first ("Preparing your account"), then both nodes say it does
+// not exist. Not two valid answers, or one has it: nothing is created, and the plain words are thrown (Closed). `read(reader)`
+// asks one node for the record. -> true, or false when the page closed meanwhile.
+async function mayCreateFirst(gen, read) {
+  feedback.sync = SECOND_TEXTS.preparing;
+  const nodes = secondNodes(gen);
+  await nodes.prepare();
+  if (gen !== generation) return false;
+  const out = await nodes.beforeCreating(session => read(core.reader(session)));
+  if (gen !== generation) return false;
+  if (out.create) return true;
+  if (out.found) { nodes.leave(); throw new Closed(SECOND_TEXTS.elsewhere); }
+  throw new Closed(SECOND_TEXTS.unchecked);
+}
+// After a first record was stored: both nodes must return it. Not confirmed: the main session leaves its node, and the
+// plain words are thrown; the record is not called saved, so the next round reads again and may store it again.
+// `kind`: 'profile' | 'list' (secondMemory.unconfirmed) | 'group' (src/connect/groups/engine.js keeps those itself).
+async function confirmFirst(gen, kind, read, has) {
+  const nodes = secondNodes(gen);
+  const out = await nodes.readBack({ read: session => read(core.reader(session)), has });
+  if (gen !== generation) return false;
+  if (out.saved) { secondMemory.unconfirmed.delete(kind); if (kind !== 'group') feedback.sync = SECOND_TEXTS.saved; return true; }
+  nodes.leave();
+  throw new Closed(SECOND_TEXTS.notConfirmed);
+}
+const hexOf = bytes => [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+
 // The own profile on the network (was the gate of opening Messages; now
 // the gate of sending). An account with no profile yet gets its first one
 // here — whatever tab made its words — unless this device has already
@@ -507,6 +571,9 @@ async function checkOwnAccount(gen) {
   let own = await core.profileGet(ownFp);
   if (gen !== generation) return false;
   const before = ownProfile;
+  // the first profile this opening stored and no second node has returned yet: this node's word alone does not make it saved
+  const ownIs = seq => answer => answer.outcome === 'found' && answer.profile?.fingerprint === ownFp && u64(answer.profile.seq) >= u64(seq);
+  if (own.outcome === 'found' && secondMemory.unconfirmed.has('profile') && !await confirmFirst(gen, 'profile', reader => reader.profileGet(ownFp), ownIs(own.profile.seq))) return false;
   if (own.outcome === 'found') {
     // The end time of the record read is the remembered one (L10), and its
     // number is given to the module before anything is built on this read: an
@@ -540,11 +607,17 @@ async function checkOwnAccount(gen) {
     // kept of it (plan 4.8 rule 5); a first profile starts empty.
     const again = ownRecordEnded(state, 'profile', nowSeconds());
     const patch = again ? profileAgainPatch(before) : {};
+    // The rule above comes first; then two nodes of different owners must say that no profile exists (plan 6.8). The
+    // connected node's "empty" alone creates nothing.
+    if (!await mayCreateFirst(gen, reader => reader.profileGet(ownFp))) return false;
+    secondMemory.unconfirmed.add('profile');        // before the store: an answer that never comes may have stored it
     const made = await core.profileUpdate(patch, { firstOk: true });
     if (gen !== generation) return false;
     if (made.status !== 'published') throw new Closed(profileStatusText(made.status, made.put));
     logCheck(again ? 'Own profile: it had reached its end; it was published again' : 'Own profile: none on the network yet; the first one was published');
     rememberOwnPut(made);
+    // "saved" only when both nodes return this version or a newer valid one; until then the profile is not marked as seen
+    if (!await confirmFirst(gen, 'profile', reader => reader.profileGet(ownFp), ownIs(made.put?.seq))) return false;
     markOwnRecordSeen(state, 'profile', nowSeconds());
     await persist();
     if (gen !== generation) return false;
@@ -755,6 +828,15 @@ async function mergeContactList(gen) {
       : 'The network contact list could not be read. Local contacts are kept; checking again automatically.';
     return;
   }
+  // The first list this opening stored and no second node has returned yet: this node's word alone does not make it saved.
+  if (secondMemory.unconfirmed.has('list')) {
+    try { if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(list.seq, list.contacts.map(c => c.fp)))) return; }
+    catch (error) {
+      if (!(error instanceof Closed)) throw error;
+      contactListReadable = false; contactListReadNote = error.message;
+      return;
+    }
+  }
   const seen = markOwnRecordSeen(state, 'list', nowSeconds());
   // The end time of the list read is the remembered one (renewal, L10).
   const ended = rememberOwnEnd(state, 'list', list.end);
@@ -765,6 +847,9 @@ async function mergeContactList(gen) {
   if (contactListNeedsSave) { await persist(); if (gen !== generation) return; contactListNeedsSave = false; }
   contactListReadNote = '';
 }
+
+// Whether an answer is the own list: this version or a newer valid one, with every one of these contacts.
+const listIs = (seq, fps) => answer => answer.outcome === 'found' && u64(answer.seq) >= u64(seq) && fps.every(fp => answer.contacts.some(c => c.fp === fp));
 
 // Contacts this device has that the network list may lack: merge-only add
 // (core.contactsAdd). 'wait' is retried on the next check. The FIRST list is
@@ -781,9 +866,22 @@ async function publishContacts(gen) {
   if (!missing.length && !ownRecordRenewalDue(state, 'list', nowSeconds())) return;
   const entries = [...state.contacts];
   syncOwn();
-  const result = await core.contactsAdd(entries.map(c => ({ fp: c.fp, salt: c.salt || undefined })),
-    { firstOk: firstRecordAllowed(state, ownFp, 'list', nowSeconds()) });
+  const listed = entries.map(c => ({ fp: c.fp, salt: c.salt || undefined }));
+  // The first call never creates. When it reads "empty" and the rule above allows a first list, two nodes of different owners
+  // are asked (plan 6.8); only if both say that no list exists is it created, by a second call that carries the permission.
+  let result = await core.contactsAdd(listed, { firstOk: false });
   if (gen !== generation) return;
+  if (result.status === 'wait' && result.outcome === 'empty' && firstRecordAllowed(state, ownFp, 'list', nowSeconds())) {
+    if (!await mayCreateFirst(gen, reader => reader.contactsGet())) return;
+    secondMemory.unconfirmed.add('list');           // before the store, as for the profile
+    result = await core.contactsAdd(listed, { firstOk: true });
+    if (gen !== generation) return;
+  }
+  // A list that was created is called saved only when both nodes return it with every contact given (this version or a
+  // newer valid one); until then it is not marked as seen and the contacts stay "not listed"
+  if ((result.status === 'published' && result.created === true) || (['published', 'unchanged'].includes(result.status) && secondMemory.unconfirmed.has('list'))) {
+    if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(result.put?.seq ?? '0', entries.map(c => c.fp)))) return;
+  }
   if (result.status === 'published' || result.status === 'unchanged') {
     for (const c of entries) c.listed = true;
     markOwnRecordSeen(state, 'list', nowSeconds());
@@ -875,7 +973,10 @@ async function forgetProfile(fp) {
 // node reports is shown marked "reported by one node", is not kept on the device and is asked again in the next session.
 function keptChainName(fp) {
   const name = keptNameOf(state.chainNames[fp]);
-  if (!chainNames.has(fp) && name) chainNames.set(fp, name);
+  if (chainNames.has(fp) || !name) return;
+  chainNames.set(fp, name);
+  // kept by an earlier version, never proven: one node's word until this session proves it (ensureChainName asks again)
+  if (!keptNameProven(state.chainNames[fp])) chainNameReported.add(fp);
 }
 // `keep`: this ID's or a contact's name (a stranger's request is not kept,
 // as ensureProfile). `opened`: the user just opened this contact's
@@ -892,7 +993,7 @@ async function ensureChainName(fp, keep = false, opened = false, heard = undefin
   // then). Contacts only: the own ID is asked once per session as before.
   const contact = !own && !!contactOf(fp);
   const noNameKept = contact && chainNoNameFresh(state.chainNoName[fp], nowSeconds());
-  if (!nodusClient?.nameable || !chainLookupNeeded({ asked: chainAsked.has(fp) || noNameKept, known: !!chainNameOf(fp), recheck: own, opened, lastTry: chainTried.get(fp), now: at })) return false;
+  if (!nodusClient?.nameable || !chainLookupNeeded({ asked: chainAsked.has(fp) || noNameKept, known: !!chainNameOf(fp) && !(keptNameOf(state.chainNames[fp]) && !keptNameProven(state.chainNames[fp])), recheck: own, opened, lastTry: chainTried.get(fp), now: at })) return false;
   chainTried.set(fp, at);
   let found, early = false;
   const onAnswer = answer => {
@@ -911,9 +1012,9 @@ async function ensureChainName(fp, keep = false, opened = false, heard = undefin
   chainAsked.add(fp);
   // A name only an entry node reports (no proof could be had): shown marked "reported by one node" this session, never written to
   // state.chainNames and never given the verified look; the ID counts as asked for this session, the next session asks again. A
-  // name kept on the device from before stays as it is. The raw name is usable for the logic (groups 'found', core.ownSet).
+  // PROVEN name kept on the device stays as it is. The raw name is usable for the logic (groups 'found', core.ownSet).
   if (found.found && found.reportedByOne) {
-    if (!keptNameOf(state.chainNames[fp])) { chainNames.set(fp, found.name); chainNameReported.add(fp); }
+    if (!keptNameProven(state.chainNames[fp])) { chainNames.set(fp, found.name); chainNameReported.add(fp); }
     if (own) { ownNameConfirmed = false; syncOwn(); }
     return false;
   }
@@ -1040,7 +1141,9 @@ async function sync() {
     if (gen !== generation) return;
     stageEnd('requests', requestsAt);
     const publishAt = stageBegin('publish');
-    await publishContacts(gen);
+    // a first list that could not be created or confirmed is tried again next round; it does not keep the messages from coming
+    try { await publishContacts(gen); }
+    catch (error) { if (!(error instanceof Closed)) throw error; if (gen === generation) feedback.addStatus = error.message; logCheck(`Contact list: ${error.message}`, true); }
     if (gen !== generation) return;
     stageEnd('publish', publishAt);
     // Chain names (HF-4) of this ID, the contacts and the request screens: asked in a names round that runs BESIDE this one
@@ -2675,7 +2778,11 @@ async function react(m, emoji) {
 // fixed list (red-team 2026-10-09 finding 4), anything else is "another network".
 const KNOWN_CHAINS = { cellframe: 'Cellframe', ethereum: 'Ethereum', eth: 'Ethereum', bsc: 'BNB Smart Chain', solana: 'Solana', sol: 'Solana', tron: 'TRON', trx: 'TRON' };
 const TRANSFER_TEXT = {
-  confirmed: (m, v) => (m.dir === 'in' ? `Received · block ${v.height}` : `Sent · block ${v.height}`),
+  // "Received" only for a coin of this wallet that was proven; the block and who paid stay what one node reported
+  confirmed: (m, v) => (m.dir === 'in' ? `Received · block ${v.height} and who paid: reported by one node` : `Sent · block ${v.height}`),
+  checking: () => 'One node reports this payment. It is being checked — not received until this says so',
+  // also when the wallet has already spent the coin: it cannot be proven any more
+  reported: () => 'Reported by one node. It could not be checked here (also when you have already spent it) — do not rely on this card',
   pending: m => (m.dir === 'in' ? 'Not on the chain yet — not received until this says so' : 'Waiting for the chain'),
   // Neutral words: a payment from a shared vault is honest but carries the
   // vault as its payer (finding 6) — it is still not confirmed here.
@@ -2701,14 +2808,41 @@ function transferCard(m) {
     el('span', { className: 'transfer-state', text: TRANSFER_TEXT[verdict.state](m, verdict) }));
   if (verdict.state !== 'confirmed') node.setAttribute('title', 'The card was written by the sender. Only "Received · block …" means it reached your address.');
   // Not settled yet: checked against this device's history at once.
-  if (nodus && (verdict.state === 'pending' || verdict.state === 'unchecked') && validNodusCard(card)) {
+  if (nodus && ['pending', 'unchecked', 'checking', 'reported'].includes(verdict.state) && validNodusCard(card)) {
     node.append(button('Check now', () => {
-      if (transferVerdicts.get(cardKey(m))?.state === 'unchecked') transferVerdicts.delete(cardKey(m));
+      if (['unchecked', 'reported'].includes(transferVerdicts.get(cardKey(m))?.state)) transferVerdicts.delete(cardKey(m));
       void checkTransfers(generation, { force: true });
     }, 'secondary small transfer-check'));
   }
   return node;
 }
+
+// The rows of this wallet's own address history that the wanted wires need, newest first, up to TRANSFER_HISTORY_PAGES pages.
+// `entry`: asked at a node the wallet came with (src/nodus/client.js atEntry). -> { entries, enabled, more }; a page that closed
+// meanwhile ends the reading (the caller looks at the generation).
+async function readTransferRows(gen, wires, { entry = false } = {}) {
+  const entries = [];
+  let enabled = true, more = false, before;
+  for (let page = 0; page < TRANSFER_HISTORY_PAGES; page++) {
+    const answer = await nodusClient.addrHistory(before ? { before, limit: 100 } : { limit: 100 }, entry ? { entry: true } : undefined);
+    if (gen !== generation) break;
+    entries.push(...answer.entries);
+    // A node with its index off still answers the rows it holds
+    // (history.js): those are judged; nothing more will come.
+    if (answer.enabled === false) { enabled = false; more = false; break; }
+    more = answer.entries.length === 100;
+    if (!more) break;
+    // Read on while a wanted wire is missing, or while one ends this page
+    // (its other coins may begin the next: finding 5).
+    const last = answer.entries[answer.entries.length - 1];
+    const missing = [...wires].some(w => !entries.some(e => e.wire === w));
+    if (!missing && !wires.has(last.wire)) { more = false; break; }
+    before = { h: String(last.h), i: String(last.i), q: String(last.q) };
+  }
+  return { entries, enabled, more };
+}
+// A wire whose rows may continue past what was read cannot be judged.
+const cutWire = ({ entries, more }) => (more && entries.length ? entries[entries.length - 1].wire : null);
 
 // The cards whose verdict is not final yet are checked against ONE page
 // set of this device's own address history (owner-gated, one node — the
@@ -2724,28 +2858,13 @@ async function checkTransfers(gen, { force = false } = {}) {
     .sort((a, b) => compareLocal(a.m, b.m));
   if (!open.length || (!force && Date.now() < transferCheckAt)) return;
   transferChecking = true; transferCheckAt = Date.now() + TRANSFER_CHECK_MS;
-  const entries = [];
-  let enabled = true, more = false, read = false;
+  let entries = [], enabled = true, more = false, read = false, atEntry = false;
   try {
-    let before;
-    const wireOf = new Set(open.map(o => o.card.wire));
-    for (let page = 0; page < TRANSFER_HISTORY_PAGES; page++) {
-      const answer = await nodusClient.addrHistory(before ? { before, limit: 100 } : { limit: 100 });
-      if (gen !== generation) break;          // closed meanwhile: nothing is judged (read stays false)
-      entries.push(...answer.entries);
-      // A node with its index off still answers the rows it holds
-      // (history.js): those are judged; nothing more will come.
-      if (answer.enabled === false) { enabled = false; more = false; break; }
-      more = answer.entries.length === 100;
-      if (!more) break;
-      // Read on while a wanted wire is missing, or while one ends this page
-      // (its other coins may begin the next: finding 5).
-      const last = answer.entries[answer.entries.length - 1];
-      const missing = [...wireOf].some(w => !entries.some(e => e.wire === w));
-      if (!missing && !wireOf.has(last.wire)) { more = false; break; }
-      before = { h: String(last.h), i: String(last.i), q: String(last.q) };
-    }
-    read = gen === generation;
+    // whether these rows are an entry node's: the session was at the same one before and after
+    const isEntry = nodusClient.verifier?.isEntry, at = () => nodusClient.serverFingerprint?.() ?? '', from = at();
+    ({ entries, enabled, more } = await readTransferRows(gen, new Set(open.map(o => o.card.wire))));
+    atEntry = typeof isEntry !== 'function' || (from !== '' && from === at() && isEntry(from) === true);
+    read = gen === generation;                // closed meanwhile: nothing is judged
   } catch (error) {
     if (gen === generation) {
       logCheck(`Payment cards: the account history could not be read (${errorText(error)})`, true);
@@ -2758,10 +2877,10 @@ async function checkTransfers(gen, { force = false } = {}) {
   }
   try {
     if (!read || gen !== generation) return;
-    // A wire whose rows may continue past what was read cannot be judged.
-    const cut = more && entries.length ? entries[entries.length - 1].wire : null;
+    const cut = cutWire({ entries, more });
     let moved = false;
     const waiting = [];
+    const received = [];      // received cards the history names: each still needs a coin of this wallet that was proven
     for (const { m, card } of open) {
       let v;
       if (card.wire === cut) v = { state: 'unchecked' };
@@ -2770,15 +2889,58 @@ async function checkTransfers(gen, { force = false } = {}) {
       // the chain an hour after the card arrived (the index starts later, or
       // it is past what is read): stop asking.
       if (v.state === 'pending' && (!enabled || Date.now() - Number(m.at || 0) > TRANSFER_PENDING_MAX_MS)) v = { state: 'unchecked' };
+      // One node's history says a payment to this wallet arrived: that is a report, not yet "Received" (plan section 9)
+      // (it is not stored as a verdict until a coin stands for it: nothing shows "Received" meanwhile)
+      if (v.state === 'confirmed' && m.dir === 'in') { received.push({ m, card, height: v.height }); continue; }
       if (v.state !== transferVerdicts.get(cardKey(m))?.state) { transferVerdicts.set(cardKey(m), v); moved = true; }
       if (v.state === 'pending') waiting.push(card.wire.slice(0, 8));
     }
+    // The coins this wallet proved; asked for only when a received card waits for one
+    const proved = received.length ? await provenCoins() : null;
+    if (gen !== generation) return;
     // One payment, one card (0.1.96, BUGS W-06): among the confirmed cards of
     // one direction naming one wire, the EARLIEST is the payment and every
     // other is a copy — whatever order they were confirmed in, kept or not.
+    // A received card the history names counts as confirmed here, before its coin is known.
     const cardsNow = messages.filter(m => m.kind === 'transfer' && (m.dir === 'in' || m.dir === 'out'))
-      .map(m => ({ key: cardKey(m), dir: m.dir, wire: parseTransfer(m.text)?.wire, order: BigInt(m.seq), state: cardVerdict(m)?.state }));
-    for (const key of copyCards(cardsNow)) { transferVerdicts.set(key, { state: 'duplicate' }); moved = true; }
+      .map(m => ({ key: cardKey(m), dir: m.dir, wire: parseTransfer(m.text)?.wire, order: BigInt(m.seq), state: received.some(r => r.m === m) ? 'confirmed' : cardVerdict(m)?.state }));
+    const copies = new Set(copyCards(cardsNow));
+    for (const key of copies) { transferVerdicts.set(key, { state: 'duplicate' }); moved = true; }
+    // One coin, one card: the received cards that are not copies, in the order they arrived, take the proven coins that no
+    // earlier card (this session's or a kept verdict) stands for
+    const standing = received.filter(r => !copies.has(cardKey(r.m))).sort((a, b) => compareLocal(a.m, b.m));
+    if (standing.length) {
+      const taken = new Set();
+      for (const m of messages) { const v = m.kind === 'transfer' && !standing.some(r => r.m === m) ? cardVerdict(m) : undefined; if (v?.state === 'confirmed' && v.coin) taken.add(v.coin); }
+      const coinsFor = list => matchProvenCoins(list.map(({ m, card, height }) => ({ key: cardKey(m), units: String(nodusUnits(card.amount)), height })), proved?.book, taken);
+      let coins = coinsFor(standing);
+      const matched = new Set(coins.keys());
+      // Nothing but the amount connects a card with a coin, and the block that keeps an OLDER coin of the same amount out is the
+      // history's word. So a learned node's history is not enough for "Received": an entry node must name the same payment, and
+      // its block counts (plan 6.8 use 2). It is asked only when a card has found a coin.
+      if (matched.size && !atEntry) {
+        const asked = standing.filter(r => matched.has(cardKey(r.m)));
+        let rows = { entries: [], more: false };
+        try { rows = await readTransferRows(gen, new Set(asked.map(r => r.card.wire)), { entry: true }); }
+        catch (error) { logCheck(`Payment cards: no entry node could be asked (${errorText(error)})`, true); }
+        if (gen !== generation) return;
+        const borne = asked.filter(r => {
+          const v = r.card.wire === cutWire(rows) ? null : transferVerdict(r.card, rows.entries, { incoming: true, counterparty: r.m.fp, ownFp });
+          if (v?.state === 'confirmed') r.height = v.height;
+          return v?.state === 'confirmed';
+        });
+        if (borne.length < asked.length) logCheck(`Payment cards: ${asked.length - borne.length} not borne out by an entry node`, true);
+        coins = coinsFor(borne);
+      }
+      for (const { m, height } of standing) {
+        const key = cardKey(m), coin = coins.get(key);
+        // no coin yet: being checked while proofs are still to come; "reported" when nothing is left to prove (the coin was
+        // spent again, or none is listed) or an hour has passed since the card arrived
+        const nothingLeft = (proved !== null && proved.waiting === 0 && !matched.has(key)) || Date.now() - Number(m.at || 0) > TRANSFER_PENDING_MAX_MS;
+        const verdict = coin ? { state: 'confirmed', height, coin } : { state: nothingLeft ? 'reported' : 'checking' };
+        if (JSON.stringify(verdict) !== JSON.stringify(transferVerdicts.get(key))) { transferVerdicts.set(key, verdict); moved = true; }
+      }
+    }
     // Every card whose verdict is now final and differs from what is stored.
     const toKeep = messages.filter(m => m.kind === 'transfer' && TRANSFER_KEPT.includes(transferVerdicts.get(cardKey(m))?.state) &&
       transferVerdicts.get(cardKey(m)).state !== keptVerdict(m)?.state);
@@ -2795,6 +2957,26 @@ async function checkTransfers(gen, { force = false } = {}) {
     if (transferAgain && gen === generation) { transferAgain = false; void checkTransfers(gen, { force: true }); }
   }
 }
+// The coins of this wallet, listed by the node and proven (plan section 9, row "New incoming coin"; src/nodus/coin-proofs.js
+// proveCoins), and the book of what was proven. A coin proven before by the wallet's own screens is in the book already.
+// -> { book, waiting }: `waiting` is how many listed coins are still not proven (1 when that could not be told: a listing or
+// a proof that failed); null when this surface has no proofs.
+async function provenCoins() {
+  const proofs = nodusClient?.verifier?.proofs;
+  if (!proofs?.book || typeof proofs.proveCoins !== 'function') return null;
+  if (!nodusClient.proofable) return { book: proofs.book, waiting: 1 };
+  try {
+    const before = nodusClient.serverFingerprint?.() ?? '';
+    const listing = await nodusClient.list();
+    // the node that gave the list: known only when the session was at the same node before and after the question
+    const lister = before === (nodusClient.serverFingerprint?.() ?? '') ? before : '';
+    const out = await proofs.proveCoins(parseCoins(listing), { complete: listing.truncated !== true, height: listing.tip ?? null, lister });
+    return { book: proofs.book, waiting: out.unavailable ? Math.max(1, out.checking.length) : out.checking.length };
+  } catch (error) {
+    logCheck(`Payment cards: the coins could not be proven (${errorText(error)})`, true);
+    return { book: proofs.book, waiting: 1 };
+  }
+}
 // The final verdicts onto the CURRENT stored records (never a copy taken
 // before a network wait), set in the page first so a copy made meanwhile
 // (markDelivered / markPublished) carries them, then saved (0.1.96, W-06).
@@ -2804,7 +2986,7 @@ async function saveVerdicts(list) {
     const i = messages.findIndex(x => x.seq === m.seq && x.fp === m.fp);
     const v = transferVerdicts.get(cardKey(m));
     if (i < 0 || !v || !TRANSFER_KEPT.includes(v.state)) continue;
-    messages[i] = { ...messages[i], verdict: v.state === 'confirmed' ? { state: 'confirmed', height: v.height } : { state: v.state } };
+    messages[i] = { ...messages[i], verdict: v.state === 'confirmed' ? { state: 'confirmed', height: v.height, ...(v.coin ? { coin: v.coin } : {}) } : { state: v.state } };
     updated.push(messages[i]);
   }
   if (updated.length) await persist(updated);
@@ -3538,7 +3720,7 @@ const walletExtension = {
   // The saved wallet (and with it this history, src/app.js vault-delete) is
   // being deleted: the open store must not hold the database.
   vaultDeleting() { if (store?.persistent) closeMessages('The saved wallet and its message history were deleted from this device. Lock and open your wallet again to use Messages.'); },
-  locked() { resetMessages(); },
+  locked() { resetMessages(); secondMemory.clear(); },
   // The wallet's send form asks for recipients it may offer (src/app.js,
   // wallet-extensions.js gather): a contact's ID IS its NODUS address (the
   // core refuses an identity whose fingerprint differs from the NODUS

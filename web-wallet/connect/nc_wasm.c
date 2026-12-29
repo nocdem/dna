@@ -538,7 +538,10 @@ int nc_unlock(int fresh) {
 
     g_ctx.client = NULL;                    /* bound by session_ok          */
     g_ctx.keys = &g_keys;
-    g_ctx.fresh = fresh ? true : false;
+    /* A first record is created only by a call that carries the permission
+     * (first_begin): the session's "words generated here" flag is only told
+     * to the page, so no call without two valid answers can create one. */
+    g_ctx.fresh = false;
     memset(&g_seqmem, 0, sizeof(g_seqmem));
     g_ctx.seqmem = &g_seqmem;
     g_ctx.cancel = nc_host_cancel();
@@ -546,7 +549,7 @@ int nc_unlock(int fresh) {
 
     json_object *o = json_object_new_object();
     obj_add(o, "fingerprint", json_object_new_string(g_keys.fp));
-    obj_add(o, "fresh", json_object_new_boolean(g_ctx.fresh));
+    obj_add(o, "fresh", json_object_new_boolean(fresh ? true : false));
     return nc_end(set_result(o));
 }
 
@@ -557,10 +560,11 @@ int nc_unlock(int fresh) {
  * because a node answered "could not look" as "empty"; since DHT package A
  * (0c814d70) an EMPTY strict answer means at least one replica answered
  * (nodus_dht_server.c nodus_dht_read_outcome) and "could not look" is
- * UNREADABLE. The page now decides per call: `first_ok` 1 = this device
- * never saw the record on the network (its own memory, src/connect/ui/
- * text.js firstRecordAllowed), so an EMPTY may create it. The session flag
- * is restored after the call. */
+ * UNREADABLE. The page decides per call: `first_ok` 1 = this device never
+ * saw the record on the network (its own memory, src/connect/ui/text.js
+ * firstRecordAllowed) and two nodes of different owners said it does not
+ * exist (src/connect/second-nodes.js), so an EMPTY may create it. The flag
+ * is never set between calls: g_ctx.fresh is false outside this bracket. */
 static bool first_begin(int first_ok) {
     bool was = g_ctx.fresh;
     if (first_ok) g_ctx.fresh = true;
@@ -2504,6 +2508,12 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
  *     exact staged bytes)
  *   empty, or an older HEAD                                -> store the own
  *     OWNED record, "no end" (decision item 10: permanent; plan 7.3).
+ * `first` says where the group is: 0 = a later version (its record and packet
+ * addresses are empty by nature, the group's head decides), 1 = the FIRST
+ * version of a new group and nobody has confirmed that nothing is there: an
+ * EMPTY read answers "empty" and writes nothing, 2 = the first version, and
+ * two nodes of different owners said "does not exist" (src/connect/
+ * second-nodes.js): an EMPTY read is stored as in 0.
  * The group's own checks of the head's version and digest above are kept
  * unchanged (plan 4.10, item 3). Result { status: published | unchanged |
  * wait | stale | conflict | no_name | failed, outcome, why, put }. "no_name":
@@ -2511,11 +2521,12 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
  * nothing was written. The old "taken" does not exist: the key is the
  * owner's own. */
 int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
-                 const char *x_dec) {
+                 const char *x_dec, int first) {
     size_t vl;
     uint8_t *val = in_take(&vl);
     if (nc_begin() != 0) { in_free(val, vl); return -1; }
     if (session_ok() != 0) { in_free(val, vl); return nc_end(-1); }
+    if (first < 0 || first > 2) { in_free(val, vl); return nc_end(fail("Invalid group write.")); }
     uint8_t gid[NC_GROUP_ID_LEN];
     uint64_t x;
     nc_addr_t addr;
@@ -2559,6 +2570,8 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
     bool put = false;
     if (raw.outcome == NC_UNREADABLE) {
         status = "wait";
+    } else if (raw.outcome == NC_EMPTY && first == 1) {
+        status = "empty";                        /* the first version: nothing is created yet */
     } else if (raw.outcome == NC_FOUND && raw.value) {
         const nc_row_t *f = raw.value;
         if (f->data_len == vl && memcmp(f->data, val, vl) == 0) {

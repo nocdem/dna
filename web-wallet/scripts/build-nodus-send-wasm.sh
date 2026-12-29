@@ -366,10 +366,10 @@ exports_common=(
   nsw_list_tok_tx nsw_list_tok_out_index nsw_list_tok_unlock
   nsw_set_expiry_base nsw_set_gas_price_expected
   nsw_kept_count nsw_kept_has nsw_kept_drop nsw_resend
-  nsw_second_open nsw_second_close nsw_second_fp
+  nsw_second_open nsw_second_close nsw_second_fp nsw_second_use
   nsw_proof_keys_alloc nsw_proof_lens nsw_proof_raw nsw_proof_raw_len
   nsw_proof_server_err nsw_proof_release nsw_state_proof
-  nsw_unlock nsw_identify nsw_connect
+  nsw_unlock nsw_identify nsw_connect nsw_disconnect
   nsw_site_message_alloc nsw_site_sign_message nsw_site_signature nsw_site_public_key
   # TOKENS (design docs/plans/2026-10-22-connect-native-tokens-design.md §6):
   # the pinned-token table (synchronous getters), the token send

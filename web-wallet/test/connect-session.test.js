@@ -6,7 +6,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMessagesSession } from '../src/connect/ui/messages.js';
-import { buildReaction, messageHash } from '../src/connect/ui/actions.js';
+import { buildReaction, buildTransfer, messageHash } from '../src/connect/ui/actions.js';
+import { createCoinBook } from '../src/nodus/coin-proofs.js';
 import { requestsNote } from '../src/connect/ui/text.js';
 import { REQUEST_STATUS_TEXT } from '../src/connect/core.js';
 
@@ -535,4 +536,40 @@ test('salt step: accepting a request of a contact without a salt says that the s
   await session.action('contactAccept', { fp: PEER, timestamp: '1793400001' });
   assert.match(session.snapshot().feedback.requestsStatus, /established messaging salt could not be read/);
   assert.equal(count(calls, 'nc_request_approve'), 0);
+});
+
+// A received payment card and the node that says it was paid (plan 2026-12-29-wallet-node-list section 9, 6.8 use 2). The wallet holds
+// an OLD coin of the card's amount. Proves on the real session: a learned node that names a payment with an early block does not get the
+// card "Received"; an entry node that does not know it leaves it "checking"; one that names it makes it "Received" with ITS block; one
+// that cannot be reached decides nothing; at an entry node nothing is asked twice. Fails on the code before the change (the learned
+// node's row was enough). Stand-ins: the coin book is filled by the test, the client's `entry` option is the fixture's (the real one:
+// test/nodus-entry-questions.test.js). Can falsely pass if no card were read: the first assertion of each case names its state.
+test('a received card needs the entry node\'s history besides a proven coin', async t => {
+  const WIRE = '5e'.repeat(64), COIN = '6f'.repeat(64), ZERO = '0'.repeat(128), MAIN = 'e1'.repeat(64);
+  const row = h => ({ kind: 'spend_in', wire: WIRE, peer: PEER, token: ZERO, amount: '150000000', h: String(h), i: '0', q: '0' });
+  const card = buildTransfer({ amount: '1.5', wire: WIRE, to: OWN });
+  const run = async ({ atEntry = false, entry }) => {
+    const book = createCoinBook(), asked = [];
+    book.prove(COIN, { amount: '150000000', tokenId: ZERO, txHash: '70'.repeat(64), outputIndex: 0, unlockBlock: '0' }, 50);
+    const today = String(Math.floor(Date.now() / 86400000));
+    const f = fakeClient({ over: { nc_contact_reads: a => ({ contacts: JSON.parse(a[0]).map(c => ({ ack: { outcome: 'empty' }, days: c.days.map(d => ({ outcome: d.day === today ? 'found' : 'empty', why: 'none', day: d.day,
+      blob: d.day === today ? 'a1'.repeat(32) : undefined, unchanged: false, dropped: '0', other: '0', messages: d.day === today ? [{ seq: '7', sender_ts: '1793400000', text_hex: hex(card), kind: 'transfer' }] : [] })) })) }) } });
+    Object.assign(f.client, { historyReadable: true, proofable: true, serverFingerprint: () => MAIN,
+      list: async () => ({ coins: [], truncated: false, tip: '100' }),
+      addrHistory: async (page, options) => { asked.push(options?.entry === true ? 'entry' : 'main'); return { enabled: true, entries: options?.entry === true ? entry() : [row(atEntry ? 40 : 10)] }; },
+      verifier: { proofs: { book, proveNames: async items => items.map(() => ({ unavailable: 'no-header' })), proveCoins: async () => ({ checking: [] }) }, isEntry: () => atEntry, entryNode: () => atEntry } });
+    const session = createMessagesSession(); t.after(() => session.close());
+    await session.open({ client: f.client, phrase: PHRASE }); f.client.state = 'ready'; session.ready({ client: f.client });
+    const verdict = () => { const s = session.snapshot(); return s.messages.find(m => m.kind === 'transfer')?.verdict ?? s.transferVerdicts?.[0]?.[1]; };
+    await until(() => verdict() !== undefined, () => JSON.stringify([asked, session.snapshot().messages, session.snapshot().transferVerdicts]));
+    const out = { verdict: verdict(), asked }; session.close(); return out;
+  };
+  const refused = await run({ entry: () => [] });
+  assert.equal(refused.verdict.state, 'checking', 'the learned node\'s word alone'); assert.deepEqual(refused.asked, ['main', 'entry']);
+  assert.equal((await run({ entry: () => [row(51)] })).verdict.state, 'checking', 'the payment is real but later than this coin: another coin must be proven');
+  assert.equal((await run({ entry: () => { throw new Error('no entry node'); } })).verdict.state, 'checking', 'nobody could be asked');
+  const named = await run({ entry: () => [row(45)] });
+  assert.equal(named.verdict.state, 'confirmed'); assert.equal(named.verdict.height, '45', 'the entry node\'s block');
+  const direct = await run({ atEntry: true, entry: () => assert.fail('asked twice') });
+  assert.equal(direct.verdict.state, 'confirmed'); assert.deepEqual(direct.asked, ['main']);
 });

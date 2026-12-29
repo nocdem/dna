@@ -34,7 +34,7 @@ import {
 } from '../src/connect/ui/text.js';
 import { scrubLogText } from '../src/session-log.js';
 import {
-  keptChainName, chainLookupNeeded, chainLookupSpaced, CHAIN_LOOKUP_SPACING_MS, chainNameAfterLookup, shownOwnName, profileEntryText, PROFILE_ENTRY_TEXT,
+  keptChainName, keptNameProven, chainLookupNeeded, chainLookupSpaced, CHAIN_LOOKUP_SPACING_MS, chainNameAfterLookup, shownOwnName, profileEntryText, PROFILE_ENTRY_TEXT,
   CHAIN_NO_NAME_RECHECK_SECONDS, chainNoNameFresh, chainNoNameAfterLookup,
   resolveContactName, NAME_NOT_READY_TEXT, NAME_UNREGISTERED_TEXT, NAME_LOOKUP_FAILED_TEXT, NAME_CHECK_TEXT, createNamesRounds
 } from '../src/connect/ui/chain-names.js';
@@ -730,15 +730,19 @@ test('chain names: a failed lookup is not "asked" — the sync round tries again
 });
 
 test('chain names: a confirmed answer replaces, keeps or removes the kept entry', () => {
-  const now = '1790000000', before = { name: 'jarvis', at: '1700000000' };
+  const now = '1790000000', before = { name: 'jarvis', at: '1700000000', proven: true }, old = { name: 'jarvis', at: '1700000000' };
+  // an entry of an earlier version has no proof: it is one node's word until the same name is proven, and gives way to "no name"
+  assert.equal(keptNameProven(before), true); assert.equal(keptNameProven(old), false); assert.equal(keptNameProven({ name: 'BAD NAME', at: '1', proven: true }), false);
+  assert.deepEqual(chainNameAfterLookup(old, { found: true, name: 'jarvis' }, { keep: true, now }), { name: 'jarvis', entry: { name: 'jarvis', at: now, proven: true }, changed: true });
+  assert.deepEqual(chainNameAfterLookup(old, { found: false }, { keep: true, now }), { name: '', entry: null, changed: true });
   // same name: the entry is kept as it is (no write on every open)
   assert.deepEqual(chainNameAfterLookup(before, { found: true, name: 'jarvis' }, { keep: true, now }), { name: 'jarvis', entry: before, changed: false });
   // another name: replaced
-  assert.deepEqual(chainNameAfterLookup(before, { found: true, name: 'other' }, { keep: true, now }), { name: 'other', entry: { name: 'other', at: now }, changed: true });
+  assert.deepEqual(chainNameAfterLookup(before, { found: true, name: 'other' }, { keep: true, now }), { name: 'other', entry: { name: 'other', at: now, proven: true }, changed: true });
   // first found: kept
-  assert.deepEqual(chainNameAfterLookup(undefined, { found: true, name: 'jarvis' }, { keep: true, now }), { name: 'jarvis', entry: { name: 'jarvis', at: now }, changed: true });
-  // confirmed no name: removed
-  assert.deepEqual(chainNameAfterLookup(before, { found: false }, { keep: true, now }), { name: '', entry: null, changed: true });
+  assert.deepEqual(chainNameAfterLookup(undefined, { found: true, name: 'jarvis' }, { keep: true, now }), { name: 'jarvis', entry: { name: 'jarvis', at: now, proven: true }, changed: true });
+  // "no name" is a node's word and cannot be proven, and a name is permanent: a proven name stays
+  assert.deepEqual(chainNameAfterLookup(before, { found: false }, { keep: true, now }), { name: 'jarvis', entry: before, changed: false });
   assert.deepEqual(chainNameAfterLookup(undefined, { found: false }, { keep: true, now }), { name: '', entry: null, changed: false });
   // a stranger (keep false): shown this session, nothing kept
   assert.deepEqual(chainNameAfterLookup(undefined, { found: true, name: 'jarvis' }, { keep: false, now }), { name: 'jarvis', entry: null, changed: false });

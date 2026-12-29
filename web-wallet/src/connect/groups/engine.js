@@ -57,6 +57,12 @@
 //                    found this session; names are permanent), 'none' (a
 //                    lookup ANSWERED "no name"), 'unknown' (not answered:
 //                    never asked, or every lookup failed)
+//   first({ gid, request })   optional: asks two nodes of different owners whether the first version's address of a NEW group
+//                    (the staged step `request`: purpose, secret, x) is empty. -> { create: true } | { found: true } |
+//                    { unchecked: true }. Without it the first version is written as before.
+//   confirm({ gid, steps })   optional: reads the stored first version (the three staged steps) back at two nodes of
+//                    different owners. -> true when both returned it
+//   leave()          optional: the main session leaves the node it is at (a new connection)
 //   lookupName(fp)   asks the node when no name is known (the page spaces
 //                    lookups of one ID, src/connect/ui/messages.js
 //                    ensureChainName); nameStatus(fp) holds the outcome
@@ -103,6 +109,7 @@ import {
   splitPieces, checkGroup, checkKey, checkPiece, newGroup, storedGroup, GroupError
 } from './model.js';
 import { createOpenScans } from '../open-scan.js';
+import { SECOND_TEXTS } from '../second-nodes.js';
 
 const HEX128 = /^[0-9a-f]{128}$/;
 const BUCKET_ITEMS_MAX = 100;              // bytes item 5: <= 100 items per sender per day
@@ -126,6 +133,8 @@ export const needsProfile = error => /profile first/i.test(String(error?.message
 
 export function createGroupsEngine(deps) {
   const { core, ownFp, now = () => Date.now(), state, takeSeq, saveAll, prepareDirect, isContact, ensureProfile, reloadProfile, hasKemKey, nameStatus, lookupName } = deps;
+  const opened = new Set();                // gids whose first version two nodes confirmed empty (memory only)
+  const unconfirmed = new Map();           // gid -> the three steps of a first version that was stored, not yet read back
   const groups = new Map();                // gid -> group (with `keys`: Map v -> key record)
   const recIds = new Map();                // gid -> its 'g' record id
   const stagePackets = new Map();          // gid -> staged key packet (hex), from its pieces
@@ -415,12 +424,24 @@ export function createGroupsEngine(deps) {
     const s = g.stage, K = stageKeys.get(gid), packet = stagePackets.get(gid);
     if (!K || !packet) { note(gid, 'The prepared group change could not be read on this device.'); return false; }
     const salt = saltOf(gid, K.key, s.v);
+    // The FIRST version of a new group (no head yet): its record is created only after two nodes of different owners said
+    // that nothing is there (deps.first). Later versions are written at new addresses, which are empty by nature; there the
+    // group's head, which exists by then, decides as before.
+    const firstVersion = s.v === 1 && !g.hw && typeof deps.first === 'function';
+    const steps = [];
     for (const step of ['record', 'packet', 'head']) {
-      if (g.stage.done[step]) continue;
       const req = step === 'record' ? { purpose: 'record', secret: salt, x: String(s.v), value: hexToBytes(s.record) }
         : step === 'packet' ? { purpose: 'packet', secret: g.addr, x: String(s.v), value: hexToBytes(packet) }
           : { purpose: 'head', secret: g.addr, x: '0', value: hexToBytes(s.head) };
-      const r = await core.groupPut({ gid, ...req });
+      steps.push(req);
+      if (g.stage.done[step]) continue;
+      let r = await core.groupPut({ gid, ...req, first: firstVersion ? (opened.has(gid) ? 'allowed' : 'ask') : 'later' });
+      if (r.status === 'empty') {
+        const checked = await deps.first({ gid, request: req });
+        if (checked.create) { opened.add(gid); r = await core.groupPut({ gid, ...req, first: 'allowed' }); }
+        else if (checked.found) r = { status: 'conflict' };
+        else { note(gid, SECOND_TEXTS.groupUnchecked); return false; }
+      }
       if (r.status === 'published' || r.status === 'unchanged') {
         const next = clone(g);
         next.stage.done[step] = true;
@@ -447,7 +468,31 @@ export function createGroupsEngine(deps) {
     await commit(gid, next);
     stagePackets.delete(gid); stageKeys.delete(gid);
     note(gid, null);
+    // the first version: read back at two nodes of different owners; until then it is not called saved
+    if (firstVersion && opened.has(gid)) { unconfirmed.set(gid, steps); await confirmFirst(gid); }
     return true;
+  }
+  // Reads the first version of a new group back at two nodes (deps.confirm). Not confirmed: the group is kept as it is, the
+  // node the main session is at is left (deps.leave), and the next check stores it again through another main session (the
+  // same bytes: "unchanged" where it is there, written where it is not) and reads it back.
+  async function confirmFirst(gid) {
+    const steps = unconfirmed.get(gid);
+    if (!steps || typeof deps.confirm !== 'function') { unconfirmed.delete(gid); return true; }
+    const saved = await deps.confirm({ gid, steps });
+    if (saved) { unconfirmed.delete(gid); note(gid, null); return true; }
+    note(gid, SECOND_TEXTS.notConfirmed);
+    try { deps.leave?.(); } catch { /* the surface's reaction never stops the group */ }
+    return false;
+  }
+  // The steps of a first version that was stored and not confirmed are stored again (core.groupPut, 'allowed': two nodes said
+  // there was nothing before the first store) and read back.
+  async function storeAgain(gid) {
+    const steps = unconfirmed.get(gid);
+    for (const req of steps) {
+      const r = await core.groupPut({ gid, ...req, first: 'allowed' });
+      if (r.status !== 'published' && r.status !== 'unchanged') { note(gid, SECOND_TEXTS.notConfirmed); return false; }
+    }
+    return confirmFirst(gid);
   }
   // The owner's check: finish a staged change; stage a new one when people
   // accepted, asked to leave or were removed, or the key is 30 days old
@@ -458,6 +503,7 @@ export function createGroupsEngine(deps) {
     // member (removeMember clears it) instead of re-reading every profile each
     // check. 'no_name' is not terminal: the stage is tried again below.
     if (g.problem === 'damaged' || g.problem === 'member_key') return;
+    if (unconfirmed.has(gid) && !await storeAgain(gid)) return;
     if (g.stage && !await continueStage(gid)) return;
     g = groups.get(gid);
     const K = g.hw && keyOf(g, g.hw.v);

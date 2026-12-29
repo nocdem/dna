@@ -577,7 +577,10 @@ test('a kept proven name is the confirmed name at the next unlock, without a loo
   const asked = [];
   const f = await setup(t, { names: { nameOf: async args => { asked.push(args); return named('alice'); } } }), remote = f.site();
   await f.connect(remote, 'alice');
-  await settle();   // proven and kept
+  // proven and kept: the record is encrypted and saved in real time, so the test waits for it and not for a number of turns
+  const saved = performance.now() + 2000;
+  while (f.background.nodus.getState().keptOwnName !== 'alice') { assert.ok(performance.now() < saved, 'the proven name was not kept'); await new Promise(resolve => setImmediate(resolve)); }
+  await f.background.nodus.keepBalances({});   // joins the end of the chain of saves
   await f.background.lock();
   const before = asked.length;
   await f.background.unlock(password, options);

@@ -1099,7 +1099,7 @@ test('a NODUS page saved with an unknown kind or for another address is not show
 // and an open review stayed open and could be confirmed.
 test('case 5 of the node list: an open review is closed, and every confirm that spends NODUS refuses with the text of the case', async t => {
   let network = 'ok', changed;
-  const list = { start() { return Promise.resolve(); }, stop() { return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); }, status: () => ({ network }),
+  const list = { start() { return Promise.resolve(); }, stop() { return Promise.resolve(); }, afterReady() {}, watch() {}, leaveDevice() { return Promise.resolve(); }, status: () => ({ network }),
     // the session is at an entry node (the wallet asks, before a build, whether the node it is connected to is one)
     isEntry: () => true, markBadNode() {} };
   const { background } = await setup(t, {}, undefined, { createList: options => { changed = options.onChange; return list; } });

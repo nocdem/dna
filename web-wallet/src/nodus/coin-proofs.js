@@ -165,12 +165,13 @@ export function createCoinBook(saved) {
     // how often a coin came in or went out (a proof of a known coin at a new height does not count): a screen reads again when it moved
     get moves() { return moves; },
     entries: () => coins.entries(),
-    // Whether the listed coin has exactly the leaf that was proven: another amount, transaction, output number or unlock height
-    // means the coin must be proven again before it counts (plan 9, row "New incoming coin").
+    // Whether the listed coin has exactly the leaf that was proven: another amount, token, transaction, output number or unlock
+    // height, or a listing without one of them, means the coin must be proven again before it counts (plan 9, row "New incoming
+    // coin"). A listing names no token for a NODUS coin.
     matches(id, listed) {
       const c = coins.get(id);
-      return !!c && (listed.amount === undefined || String(listed.amount) === c.amount) && (listed.txHash === undefined || listed.txHash === c.txHash) &&
-        (listed.outputIndex === undefined || listed.outputIndex === c.outputIndex) && (listed.unlockBlock === undefined || String(listed.unlockBlock) === c.unlockBlock);
+      return !!c && String(listed.amount) === c.amount && (listed.tokenId ?? ZERO128) === c.tokenId && listed.txHash === c.txHash &&
+        listed.outputIndex === c.outputIndex && String(listed.unlockBlock) === c.unlockBlock;
     },
     // changed since it was last kept (saved): the history record is written only then
     get dirty() { return version !== savedVersion; },
@@ -199,7 +200,7 @@ export function fromSavedCoins(saved, into = createCoinBook()) {
     const [id, amount, tokenId, txHash, outputIndex, unlockBlock, height, first, own] = e;
     if (typeof id !== 'string' || !HEX128.test(id) || seen.has(id) || typeof amount !== 'string' || !DEC.test(amount) || BigInt(amount) >= 2n ** 64n ||
         (tokenId !== '' && !HEX128.test(tokenId)) || typeof txHash !== 'string' || !HEX128.test(txHash) || !Number.isSafeInteger(outputIndex) || outputIndex < 0 || outputIndex > 0xffffffff ||
-        typeof unlockBlock !== 'string' || !DEC.test(unlockBlock) || !Number.isSafeInteger(height) || height < 0 ||
+        typeof unlockBlock !== 'string' || !DEC.test(unlockBlock) || BigInt(unlockBlock) >= 2n ** 64n || !Number.isSafeInteger(height) || height < 0 ||
         !Number.isSafeInteger(first) || first < 0 || first > height || (own !== 0 && own !== 1)) throw new Error('Invalid saved coins.');
     seen.add(id);
     into.prove(id, { amount, tokenId: tokenId || ZERO128, txHash, outputIndex, unlockBlock }, first, { own: own === 1 });
@@ -292,6 +293,44 @@ export function createPaymentProofs(ctx) {
   // client has about three blocks later (plan 6.5). The answer is therefore KEPT (raw, the keys, the height read before the
   // question) under the keys it answers, and the SAME answer is checked again at the next round; an answer older than 30 blocks is
   // dropped. Nothing waits for it (a name being prepared does, below, by blocks).
+  // THE NODE'S GENERATION. A proof that fails is a lie only when the node runs the rules this wallet knows; under newer rules the
+  // same bytes can be right and unreadable here (plan 5.2). The proof does not carry the generation, so the node that gave it is
+  // asked: only when its proof failed, at the main session if that is still at the same node, and together with the question at
+  // another node. A lie marks the node for 7 days (never one the wallet came with, src/nodus/node-book.js markBadNode).
+  async function generationFrom(ask) {
+    try { const value = Number((await ask())?.generation); return Number.isSafeInteger(value) && value > 0 ? value : 0; } catch { return 0; }
+  }
+  const at = over => over.serverFingerprint?.() ?? '';
+  // One proof over the main session (`over`: the caller's view of the client) -> { raw, by, generation: null, over }.
+  async function askMain(leg, keys, over) {
+    const before = at(over), { raw } = await over.stateProof({ session: 0, leg, keys });
+    return { raw, by: before === at(over) ? before : '', generation: null, over };
+  }
+  // The same question at ANOTHER node over the second session, when the main one gives no proof that can be used (plan 9.2: "The
+  // wallet asks other nodes, learned ones too: a proof is good from any node"). null = there is none to ask.
+  async function askElsewhere(leg, keys, nodes) {
+    if (typeof client.withSecond !== 'function' || nodes.length === 0) return null;
+    const pick = nodes[(ctx.randomInt ?? (n => Math.floor(Math.random() * n)))(nodes.length)];
+    return client.withSecond(pick, async session => {
+      const { raw } = await session.stateProof({ leg, keys });
+      return { raw, by: pick.pin, generation: await generationFrom(() => session.call('rulesetCompat')), over: null };
+    });
+  }
+  const otherNodes = (...not) => (ctx.webNodes?.() ?? ctx.alternates?.() ?? []).filter(n => !not.includes(n.pin));
+  // The light client reads a kept answer: `read(light, nodeGeneration)`. An answer whose question lies more than 30 verified blocks
+  // back is too old. -> withLight's { ok, value }.
+  async function readAnswer(kept, read) {
+    const run = nodeGeneration => viaLight(light => (light.newestVerified() - kept.newest > PROOF_WINDOW_BLOCKS ? { class: 'TOO_OLD' } : read(light, nodeGeneration)), { check: 'never' });
+    let out = await run(kept.generation ?? 0);
+    if (out.ok && out.value?.class === 'NOT_READABLE' && kept.generation === null && kept.by !== '' && at(kept.over) === kept.by) {
+      const generation = await generationFrom(() => kept.over.rulesetCompat());
+      kept.generation = at(kept.over) === kept.by ? generation : 0;
+      if (kept.generation > 0) out = await run(kept.generation);
+    }
+    if (out.ok && out.value?.class === 'BAD_NODE' && kept.by !== '') { log('a node gave a false proof'); ctx.markBad?.(kept.by); }
+    return out;
+  }
+
   const keptAnswers = new Map();
   const signature = keys => keys.map(bytesToHex).join(',');
   const keptFresh = kept => now() - kept.at <= FRESH_SECONDS * 1000;
@@ -338,7 +377,7 @@ export function createPaymentProofs(ctx) {
       refundAt = keys.length;
       add(row.refund, leafOf({ id: row.refund, owner: address, amount: refundCoin.amount, txHash: row.hash, outputIndex: FEEREF_INDEX }));
     }
-    const result = await askCoins(keys, expect, client, row.hash);
+    const result = await askCoins(keys, expect, { owner: row.hash });
     if (result.unavailable) return result;
     const states = result.states;
     const judged = judgePayment({
@@ -371,29 +410,37 @@ export function createPaymentProofs(ctx) {
   // client is moved forward again and the module reads the answer with the height read BEFORE the question.
   // The first step needs a check forward only when the newest verified block is older than 30 s; the second needs none (the module
   // fetches the header h + 1 itself). A first answer is kept when the header is not there yet (NO_HEADER without a reason).
-  // -> { states, height } | { unavailable, bad? } — `bad`: the node's answer is provably false (BAD_NODE), which is not "no proof".
-  async function askCoins(keys, expect, over = client, owner = null) {
+  // When the main session's node gives no proof that can be used, one other node is asked in the same call. `nodes`: the question is
+  // asked only at one of these instead (a coin the main session's node may have left out).
+  // -> { states, height } | { unavailable, bad? } — `bad`: a node's answer is provably false (BAD_NODE), which is not "no proof".
+  async function askCoins(keys, expect, { owner = null, nodes = null } = {}) {
     const sig = signature(keys);
     dropKept(owner, sig);
-    let kept = keptAnswers.get(sig);
-    if (!kept) {
-      const first = await viaLight(light => light.newestVerified(), { check: 'if-stale' });
-      if (!first.ok) return { unavailable: first.reason };
-      let answer;
-      try { answer = await over.stateProof({ session: 0, leg: 1, keys }); }
-      catch (error) { return { unavailable: error?.busy === true ? 'busy' : 'no-answer' }; }
-      kept = { raw: answer.raw, newest: first.value, at: now(), owner };
-    }
-    const second = await viaLight(light => light.checkCoinsProof({ raw: kept.raw, keys, nodeGeneration: 0, newestVerified: kept.newest, coins: expect }), { check: 'never' });
-    // the light client could not be used just now: the answer stays for the next round
-    if (!second.ok || !second.value) { keptAnswers.set(sig, kept); return { unavailable: second.reason ?? 'unreadable' }; }
-    const out = second.value;
-    if (out.class === 'NO_HEADER' && !out.reason) { keptAnswers.set(sig, kept); return { unavailable: 'no-header' }; }
+    let kept = keptAnswers.get(sig), failed = { unavailable: 'no-answer' };
     keptAnswers.delete(sig);
-    if (out.class === 'BAD_NODE') return { unavailable: 'bad_node', bad: true };
-    // UNKNOWN_GENERATION, TOO_OLD (the answer is dropped), NOT_READABLE, NO_HEADER with a reason, CALLER: nothing of it is used
-    if (out.class !== 'RIGHT' || !Array.isArray(out.states) || out.states.length !== keys.length) return { unavailable: String(out.class ?? 'unreadable').toLowerCase() + (out.reason ? ` ${out.reason}` : '') };
-    return { states: out.states, height: out.height };
+    for (const turn of nodes ? ['named'] : ['main', 'other']) {
+      if (!kept) {
+        const first = await viaLight(light => light.newestVerified(), { check: 'if-stale' });
+        if (!first.ok) return { unavailable: first.reason };
+        try {
+          const answer = turn === 'main' ? await askMain(1, keys, client) : await askElsewhere(1, keys, nodes ?? otherNodes(at(client), failed.by ?? ''));
+          if (!answer) return failed;
+          kept = { ...answer, newest: first.value, at: now(), owner };
+        } catch (error) { if (turn !== 'other') failed = { unavailable: error?.busy === true ? 'busy' : 'no-answer' }; continue; }
+      }
+      const mine = kept; kept = null;
+      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkCoinsProof({ raw: mine.raw, keys, nodeGeneration, newestVerified: mine.newest, coins: expect }));
+      // the light client could not be used just now: the answer stays for the next round
+      if (!second.ok || !second.value) { keptAnswers.set(sig, mine); return { unavailable: second.reason ?? 'unreadable' }; }
+      const out = second.value;
+      if (out.class === 'NO_HEADER' && !out.reason) { keptAnswers.set(sig, mine); return { unavailable: 'no-header' }; }
+      if (out.class === 'RIGHT' && Array.isArray(out.states) && out.states.length === keys.length) return { states: out.states, height: out.height };
+      // a header that could not be had (a lock, two nodes that differ) is not the answering node's fault: nobody else is asked
+      if (out.class === 'NO_HEADER') return { unavailable: `no_header ${out.reason}` };
+      // BAD_NODE, UNKNOWN_GENERATION, TOO_OLD (the answer is dropped), NOT_READABLE, CALLER: nothing of it is used
+      failed = { unavailable: String(out.class ?? 'unreadable').toLowerCase(), by: mine.by, ...(out.class === 'BAD_NODE' || failed.bad ? { bad: true } : {}) };
+    }
+    return failed;
   }
 
   // Remembers what the proof showed (9.3): each input and each created coin that is PRESENT is in the book with the
@@ -440,30 +487,47 @@ export function createPaymentProofs(ctx) {
     return results;
   }
   async function proveNameGroup(items, over, waitMs) {
-    const until = now() + waitMs, all = result => items.map(() => result);
+    const until = now() + waitMs;
+    // a false proof stays one: only a right proof of another node clears it, not a node that then gives none
+    const all = result => items.map(() => (failed.bad && !result.bad ? { ...result, bad: true } : result));
+    // the wallet these names were asked for is still open: a lock ends the wait, and nothing of it reaches the next wallet
+    const closed = () => over.state !== undefined && over.state !== 'ready';
     const keys = [...new Set(items.map(item => item.name))].map(name => new TextEncoder().encode(name));
-    let kept = null;
+    let kept = null, elsewhere = false, failed = { unavailable: 'no-answer' };
     for (;;) {
-      if (kept && now() - kept.at > FRESH_SECONDS * 1000) kept = null;
+      if (closed()) return all({ unavailable: 'closed' });
+      if (kept && !keptFresh(kept)) kept = null;
       if (!kept) {
         const first = await viaLight(light => light.newestVerified(), { check: 'if-stale' });
         if (!first.ok) return all({ unavailable: first.reason });
-        let answer;
-        try { answer = await over.stateProof({ session: 0, leg: 4, keys }); }
-        catch (error) { return all({ unavailable: error?.busy === true ? 'busy' : 'no-answer' }); }
-        kept = { raw: answer.raw, newest: first.value, at: now() };
+        try {
+          const answer = elsewhere ? await askElsewhere(4, keys, otherNodes(at(over), failed.by ?? '')) : await askMain(4, keys, over);
+          if (!answer) return all(failed);
+          kept = { ...answer, newest: first.value, at: now() };
+        } catch (error) {
+          if (elsewhere) return all(failed);
+          failed = { unavailable: error?.busy === true ? 'busy' : 'no-answer' }; elsewhere = true;
+          continue;
+        }
       }
+      if (closed()) return all({ unavailable: 'closed' });
+      const mine = kept;
       const request = items.map(({ name, owner, registeredHeight }) => ({ name, ownerHex: owner, registeredHeight: Number(registeredHeight) }));
-      const second = await viaLight(light => light.checkNamesProof({ raw: kept.raw, items: request, nodeGeneration: 0, newestVerified: kept.newest }), { check: 'never' });
-      const r = second.ok ? second.value : null;
+      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkNamesProof({ raw: mine.raw, items: request, nodeGeneration, newestVerified: mine.newest }));
+      if (!second.ok) return all({ unavailable: second.reason });
+      const r = second.value;
       if (r?.class === 'RIGHT' && Array.isArray(r.states) && r.states.length === items.length) {
         return r.states.map(state => (state ? { state, height: r.height } : { unavailable: 'unreadable' }));
       }
-      if (r?.class === 'BAD_NODE') return all({ unavailable: 'bad_node', bad: true });
-      const waiting = r?.class === 'NO_HEADER' && !r.reason;
-      if (r?.class === 'TOO_OLD') kept = null;
-      if ((waiting || r?.class === 'TOO_OLD') && now() < until) { await sleep(5000); continue; }
-      return all({ unavailable: second.ok ? (waiting ? 'no-header' : String(r?.class ?? 'unreadable').toLowerCase()) : second.reason });
+      if (r?.class === 'NO_HEADER') {
+        if (r.reason || now() >= until) return all({ unavailable: r.reason ? `no_header ${r.reason}` : 'no-header' });
+        await sleep(5000); continue;
+      }
+      // a false proof, one that is too old, cannot be read or belongs to newer rules: one other node is asked (plan 9.2)
+      kept = null;
+      failed = { unavailable: String(r?.class ?? 'unreadable').toLowerCase(), by: mine.by, ...(r?.class === 'BAD_NODE' || failed.bad ? { bad: true } : {}) };
+      if (elsewhere) return all(failed);
+      elsewhere = true;
     }
   }
   const proveName = ({ name, owner, registeredHeight, client: over = client, waitMs = 60_000 }) =>
@@ -508,7 +572,8 @@ export function createPaymentProofs(ctx) {
   // asked again at the next listing. The coins of a payment that is not final are left to that payment's own check.
   function missingFrom(listedIds) {
     const pending = ctx.pendingInputs?.() ?? new Set();
-    return [...book.entries()].filter(([id]) => !listedIds.has(id) && !pending.has(id)).slice(0, 128);
+    // the list that is compared is the NODUS coin list: a token's coin is not in it and nobody left it out
+    return [...book.entries()].filter(([id, coin]) => coin.tokenId === ZERO128 && !listedIds.has(id) && !pending.has(id)).slice(0, 128);
   }
   // Whether this complete listing leaves out a coin the wallet proved: the caller then starts a round even when nothing in the
   // list waits for a proof (otherwise a node that keeps a coin back is never asked about).
@@ -518,15 +583,12 @@ export function createPaymentProofs(ctx) {
     const missing = missingFrom(listedIds);
     if (missing.length === 0 || !client?.proofable || typeof address !== 'string' || !HEX128.test(address)) return false;
     const mine = client.serverFingerprint?.() ?? '';
-    const options = (ctx.alternates?.() ?? []).filter(n => n.pin !== mine && n.pin !== lister);
-    if (options.length === 0) return true;
-    const pick = options[(ctx.randomInt ?? (n => Math.floor(Math.random() * n)))(options.length)];
+    const nodes = (ctx.alternates?.() ?? []).filter(n => n.pin !== mine && n.pin !== lister);
+    if (nodes.length === 0) return true;
     const keys = missing.map(([id]) => hexToBytes(id));
     const expect = missing.map(([id]) => book.leaf(id, address));
-    const second = { stateProof: args => client.stateProof({ ...args, session: 1 }) };
     try {
-      await client.secondOpen({ host: pick.host, port: pick.port, pin: pick.pin });
-      const result = await askCoins(keys, expect, second);
+      const result = await askCoins(keys, expect, { nodes });
       if (result.unavailable) return true;
       missing.forEach(([id], i) => {
         if (result.states[i] === 'GONE') book.forget(id);
@@ -537,7 +599,6 @@ export function createPaymentProofs(ctx) {
       }
       return result.states.some(state => state !== 'GONE');
     } catch (error) { log(`missing coin: ${error?.message ?? error}`); return true; }
-    finally { try { await client.secondClose(); } catch { /* the session ends with the module */ } }
   }
 
   // The coins of a listing that are not proven yet, without asking anyone (what the balance shows at once), and the one
@@ -613,11 +674,9 @@ export function createPaymentProofs(ctx) {
     used.add(pick.pin); sentTo.set(row.hash, used);
     let outcome = 'failed';
     try {
-      await client.secondOpen({ host: pick.host, port: pick.port, pin: pick.pin });
-      await client.resend({ intentId: row.hash, session: 1 });
-      outcome = 'sent';
+      // the turn at the second session may have come late: the lock is read again right before the bytes go
+      outcome = await client.withSecond(pick, async session => { if (resting()) return 'none'; await session.resend({ intentId: row.hash }); return 'sent'; });
     } catch (error) { log(`send again: ${error?.message ?? error}`); }
-    finally { try { await client.secondClose(); } catch { /* the session ends with the module */ } }
     row.resendDue = false;
     // the next send again is 6 verified blocks after the proof that asked for this one
     if (outcome === 'sent') { row.lastResend = Number(row.proofHeight) || row.lastResend; log(PROOF_TEXTS.sentAgain); }
