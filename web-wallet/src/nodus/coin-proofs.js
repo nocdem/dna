@@ -25,6 +25,8 @@
 export const BLOCK_SECONDS = 5;                      // the longest usual gap of one block; the plan's 4.7 s, rounded up
 export const PROOF_WINDOW_BLOCKS = 30;               // 9.3: a proof counts at most 30 blocks below the newest verified
 export const FRESH_SECONDS = PROOF_WINDOW_BLOCKS * BLOCK_SECONDS;
+export const COIN_WAIT_MS = 75_000;                 // a new coin: the longest gap of two blocks is 60 s on a chain with no payments
+export const PRICE_WAIT_MS = 4 * BLOCK_SECONDS * 1000;   // a payment that is being built waits this long for the block after the answer
 export const RESEND_EVERY_BLOCKS = 6;                // 9.1 step 6, and the pace of one proof for one payment (6.5)
 export const MAX_RECORDS_NOT_FINAL = 100;            // activity-storage.js ACTIVITY_MAX_ROWS: a saved record that is not final
 export const BOOK_MAX_COINS = 1000;                  // 9.3: at most 1000 coins in the history record
@@ -269,6 +271,8 @@ export function validCreated(created) {
 //   pendingInputs() the coins of this wallet's payments that are not final (a Set of ids): what became of them is judged
 //                   with the payment, not by a listing
 //   ownIntents()    the intent ids of this wallet's payments (a Set): a coin one of them made is the wallet's own
+//   onProven()      a background round of the listed coins ended and the book changed (a coin was proven, or left it): the
+//                   surface reads the balance again, so that "being checked" goes when the proof is there
 //   randomInt(n)    the draw among them
 //   now()           a monotonic clock in ms (pacing only: one proof for one payment in 6 blocks)
 //   log(line)       the session log
@@ -319,7 +323,10 @@ export function createPaymentProofs(ctx) {
   const otherNodes = (...not) => (ctx.webNodes?.() ?? ctx.alternates?.() ?? []).filter(n => !not.includes(n.pin));
   // The light client reads a kept answer: `read(light, nodeGeneration)`. An answer whose question lies more than 30 verified blocks
   // back is too old. -> withLight's { ok, value }.
-  async function readAnswer(kept, read) {
+  // `bad`: the nodes whose answer was a proven lie in this call. They are marked when the call has ended (markAll): the surface leaves
+  // a marked node at once, and with it goes the connection the other node is asked over.
+  const markAll = bad => { for (const pin of bad) ctx.markBad?.(pin); };
+  async function readAnswer(kept, read, bad) {
     const run = nodeGeneration => viaLight(light => (light.newestVerified() - kept.newest > PROOF_WINDOW_BLOCKS ? { class: 'TOO_OLD' } : read(light, nodeGeneration)), { check: 'never' });
     let out = await run(kept.generation ?? 0);
     if (out.ok && out.value?.class === 'NOT_READABLE' && kept.generation === null && kept.by !== '' && at(kept.over) === kept.by) {
@@ -327,7 +334,7 @@ export function createPaymentProofs(ctx) {
       kept.generation = at(kept.over) === kept.by ? generation : 0;
       if (kept.generation > 0) out = await run(kept.generation);
     }
-    if (out.ok && out.value?.class === 'BAD_NODE' && kept.by !== '') { log('a node gave a false proof'); ctx.markBad?.(kept.by); }
+    if (out.ok && out.value?.class === 'BAD_NODE' && kept.by !== '') { log('a node gave a false proof'); bad.add(kept.by); }
     return out;
   }
 
@@ -342,6 +349,9 @@ export function createPaymentProofs(ctx) {
   // answers `paced` (the caller leaves the record as it is, its note too); a kept answer is checked again at once, paced or not.
   // `reportedBlock` / `reportedBy`: the block in which one node's page showed the payment as carried out, and that node's key.
   async function checkPayment(row, { reportedBlock = null, reportedBy = '', force = false } = {}) {
+    // The caller may have stopped listening while the last round ran (the screen's tracker starts anew when a network is chosen):
+    // what a proof ended stays ended and is said again, instead of being lost and asked for anew after the pace.
+    if (!force && ended.has(row.hash)) return ended.get(row.hash);
     if (!client?.proofable) return { unavailable: 'no-module' };
     dropKept(null);
     const last = pace.get(row.hash);
@@ -351,7 +361,19 @@ export function createPaymentProofs(ctx) {
     // the pace starts when an answer was JUDGED; an answer waiting for its header is checked again at the next round
     if (outcome.unavailable !== 'no-header') pace.set(row.hash, now());
     if (outcome.unavailable) log(`proof: not available (${outcome.unavailable})`);
+    else if (outcome.final) { ended.set(row.hash, outcome); undecided.delete(row.hash); }
+    else noteUndecided(row, outcome);
     return outcome;
+  }
+  const ended = new Map();                       // intent id -> the outcome of the proof that ended the payment (memory only)
+  // What a right proof said that did not end the payment, once for each change: without it the log shows nothing between "sent"
+  // and the end, and a payment that stays open cannot be explained from a user's log.
+  const undecided = new Map();                   // intent id -> the last line's states
+  function noteUndecided(row, outcome) {
+    const said = `coins used ${outcome.states.slice(0, row.inputs.length).join(', ') || 'none'}; coins made ${outcome.states.slice(row.inputs.length).join(', ') || 'none known'}`;
+    if (undecided.get(row.hash) === said) return;
+    undecided.set(row.hash, said);
+    log(`proof of block ${outcome.height}: the payment is not decided yet (${said})`);
   }
 
   async function proveOnce(row, reportedBlock, reportedBy) {
@@ -413,7 +435,11 @@ export function createPaymentProofs(ctx) {
   // When the main session's node gives no proof that can be used, one other node is asked in the same call. `nodes`: the question is
   // asked only at one of these instead (a coin the main session's node may have left out).
   // -> { states, height } | { unavailable, bad? } — `bad`: a node's answer is provably false (BAD_NODE), which is not "no proof".
-  async function askCoins(keys, expect, { owner = null, nodes = null } = {}) {
+  async function askCoins(keys, expect, options) {
+    const bad = new Set();
+    try { return await askCoinsOnce(keys, expect, options, bad); } finally { markAll(bad); }
+  }
+  async function askCoinsOnce(keys, expect, { owner = null, nodes = null } = {}, bad) {
     const sig = signature(keys);
     dropKept(owner, sig);
     let kept = keptAnswers.get(sig), failed = { unavailable: 'no-answer' };
@@ -429,7 +455,7 @@ export function createPaymentProofs(ctx) {
         } catch (error) { if (turn !== 'other') failed = { unavailable: error?.busy === true ? 'busy' : 'no-answer' }; continue; }
       }
       const mine = kept; kept = null;
-      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkCoinsProof({ raw: mine.raw, keys, nodeGeneration, newestVerified: mine.newest, coins: expect }));
+      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkCoinsProof({ raw: mine.raw, keys, nodeGeneration, newestVerified: mine.newest, coins: expect }), bad);
       // the light client could not be used just now: the answer stays for the next round
       if (!second.ok || !second.value) { keptAnswers.set(sig, mine); return { unavailable: second.reason ?? 'unreadable' }; }
       const out = second.value;
@@ -487,6 +513,10 @@ export function createPaymentProofs(ctx) {
     return results;
   }
   async function proveNameGroup(items, over, waitMs) {
+    const bad = new Set();
+    try { return await proveNameGroupOnce(items, over, waitMs, bad); } finally { markAll(bad); }
+  }
+  async function proveNameGroupOnce(items, over, waitMs, bad) {
     const until = now() + waitMs;
     // a false proof stays one: only a right proof of another node clears it, not a node that then gives none
     const all = result => items.map(() => (failed.bad && !result.bad ? { ...result, bad: true } : result));
@@ -513,7 +543,7 @@ export function createPaymentProofs(ctx) {
       if (closed()) return all({ unavailable: 'closed' });
       const mine = kept;
       const request = items.map(({ name, owner, registeredHeight }) => ({ name, ownerHex: owner, registeredHeight: Number(registeredHeight) }));
-      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkNamesProof({ raw: mine.raw, items: request, nodeGeneration, newestVerified: mine.newest }));
+      const second = await readAnswer(mine, (light, nodeGeneration) => light.checkNamesProof({ raw: mine.raw, items: request, nodeGeneration, newestVerified: mine.newest }), bad);
       if (!second.ok) return all({ unavailable: second.reason });
       const r = second.value;
       if (r?.class === 'RIGHT' && Array.isArray(r.states) && r.states.length === items.length) {
@@ -612,10 +642,21 @@ export function createPaymentProofs(ctx) {
     if (proving) return proving;
     if (tries > 0 && now() - lastTry < (tries <= 5 ? RETRY_MS : SLOW_RETRY_MS)) return Promise.resolve({ checking: checkingOf(coins) });
     lastTry = now();
-    proving = proveCoins(coins, options)
+    const before = book.moves;
+    proving = proveRound(coins, options)
       .then(out => { tries = out.unavailable || out.missingOpen ? tries + 1 : 0; return out; }, () => { tries++; return { checking: checkingOf(coins) }; })
-      .finally(() => { proving = null; });
+      .finally(() => { proving = null; if (book.moves !== before) { try { ctx.onProven?.(); } catch { /* the surface's reaction changes nothing here */ } } });
     return proving;
+  }
+  // A proof is of the node's newest block and can be checked once the next one is made: seconds later, up to a minute on a
+  // quiet chain. The round waits for it (the kept answer is read again, no node is asked anew) and ends with the wallet.
+  // Without the wait every new coin stayed "being checked" until the balance was read the next time, minutes later.
+  async function proveRound(coins, options) {
+    for (let waited = 0; ; waited += 5000) {
+      const out = await proveCoins(coins, options);
+      if (out.unavailable !== 'no-header' || waited >= COIN_WAIT_MS || (client?.state !== undefined && client.state !== 'ready')) return out;
+      await sleep(5000);
+    }
   }
   const idle = () => proving ?? Promise.resolve();
 
@@ -636,7 +677,7 @@ export function createPaymentProofs(ctx) {
     }
     const out = await nodeList.withLight(async light => {
       const newest = light.newestVerified();
-      const refreshed = await light.refreshList();
+      const refreshed = await light.refreshList({ waitMs: PRICE_WAIT_MS });
       if (!refreshed?.ok) return null;
       const value = await light.settingsAt(GAS_PRICE_PARAM, newest + 1);
       return { price: value === null || value === undefined ? 0n : BigInt(value), height: newest + 1 };

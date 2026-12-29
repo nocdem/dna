@@ -92,6 +92,104 @@
 
 #define LOG_TAG "WITNESS-DNAC"
 
+#ifdef QGP_FAULT_INJECT
+/* ══════════════════════════════════════════════════════════════════════
+ * TEST ONLY (-DQGP_FAULT_INJECT=ON, never a Release build): NODUS_FAULT_LIE
+ * - "a node that lies to a wallet" (wallet node list plan 12.1, rows W2 and
+ * H1; stagef test_wallet_node_list.sh part g). The variable holds the names
+ * of the lies that are on, separated by commas; a name may carry one number
+ * after a colon (falseheight:100). The process reads it at every answer, so
+ * the stagef scenario sets it for the whole run of ONE node, the eighth,
+ * which is registered under a key of its own. Every false answer writes one
+ * WARN line "QGP_FAULT_INJECT lie=<name>: ..." - the scenario counts these
+ * lines, which is the proof that the liar WAS ASKED. Nothing else in this
+ * file changes when the flag is off: every line below sits inside this
+ * conditional or inside a conditional of its own.
+ *
+ *   swallow      dnac_spend: the transaction is answered "approved" without
+ *                CheckTx and without a mempool; its wire id and intent id are
+ *                kept for falseblock
+ *   falseblock   dnac_v3_block: the block that follows the swallowed payment
+ *                shows it as an applied envelope (the lie of plan 9.1)
+ *   falsename    dnac_name_lookup: a false owner (a free name is "found")
+ *   falseprice   dnac_fee_info: gas_price * 1000 + 1
+ *   falseheight  dnac_supply "tip" and dnac_utxo "block_height" are
+ *                <n> blocks ahead (default 100)
+ *   fakecoin     dnac_utxo: one coin that does not exist, owned by the
+ *                asking session, is added to the list
+ * A false and an old state proof (falseproof, oldproof): the same variable,
+ * read in nodus_witness_state_proof.c. A record that is there is "not there"
+ * (norecord): read in kad/kad_node_client.c.
+ * ══════════════════════════════════════════════════════════════════════ */
+static bool lie_on_arg(const char *name, long *arg)
+{
+    const char *e = getenv("NODUS_FAULT_LIE");
+    const size_t n = strlen(name);
+
+    while (e && *e) {
+        const char *end = strchr(e, ',');
+        const size_t tl = end ? (size_t)(end - e) : strlen(e);
+
+        if (tl >= n && memcmp(e, name, n) == 0 && (tl == n || e[n] == ':')) {
+            if (arg && tl > n + 1)
+                *arg = strtol(e + n + 1, NULL, 10);
+            return true;
+        }
+        e = end ? end + 1 : NULL;
+    }
+    return false;
+}
+static bool lie_on(const char *name) { return lie_on_arg(name, NULL); }
+
+#define LIE_SAY(name, ...) do { \
+        char lie_msg_[160]; \
+        snprintf(lie_msg_, sizeof(lie_msg_), __VA_ARGS__); \
+        QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT lie=%s: %s", name, lie_msg_); \
+    } while (0)
+
+/* the payments this node swallowed (witness loop only: dnac_spend and
+ * dnac_v3_block both run on it) */
+#define LIE_SWALLOWED_MAX 16
+static struct {
+    uint8_t  wire[64];
+    uint8_t  intent[64];
+    uint64_t fake_height;       /* the block that "carries" it: tip + 1 at the swallow */
+} g_lie_swallowed[LIE_SWALLOWED_MAX];
+static unsigned g_lie_swallowed_n;
+
+/* The wire id and the intent id the chain gives these envelope bytes: the
+ * derivation the application's own CheckTx entry uses
+ * (nodus_cmt_app_entry_identity). */
+static bool lie_envelope_ids(nodus_witness_t *w, const uint8_t *bytes,
+                             size_t len, uint8_t wire[64], uint8_t intent[64],
+                             uint64_t *tip_out)
+{
+    nodus_witness_v2_block_ctx_t *bctx = calloc(1, sizeof(*bctx));
+    dna_env_preflight_t          *pf   = calloc(1, sizeof(*pf));
+    nodus_v2_envelope_t           env;
+    uint64_t                      tip = 0;
+    bool                          ok = false;
+
+    if (!bctx || !pf) goto done;
+    if (nodus_witness_v2_tip_height(w, &tip) != 0) goto done;
+    if (nodus_witness_v2_block_ctx_build(w, tip + 1u, bctx) != 0) goto done;
+    env.env_bytes = bytes;
+    env.env_len   = len;
+    if (nodus_witness_v2_env_preflight_batch(w, tip + 1u, bctx->rulesets,
+                                             bctx->n_rulesets, &env, 1, pf,
+                                             NULL, NULL) != NODUS_V2_ENV_OK)
+        goto done;
+    memcpy(wire, pf->wire_id, 64);
+    memcpy(intent, pf->intent_id, 64);
+    *tip_out = tip;
+    ok = true;
+done:
+    free(pf);
+    free(bctx);
+    return ok;
+}
+#endif /* QGP_FAULT_INJECT */
+
 /* Max UTXOs per query response (dnac_utxo and dnac_msig_utxo). 100 until
  * 2026-11-26; raised to 1000 by the operator ("3 icin her ikisi de"). An
  * answer of 1000 coins is about 460 KB on the wire (dnac_utxo_answer_send
@@ -281,6 +379,17 @@ static void handle_dnac_supply(nodus_witness_t *w,
         cbor_encode_bstr(&enc, w->chain_id, 32);
     }
     if (w->v2_successor) {
+#ifdef QGP_FAULT_INJECT
+        {
+            long ahead = 100;
+            if (lie_on_arg("falseheight", &ahead) && ahead > 0) {
+                LIE_SAY("falseheight", "dnac_supply tip %llu named as %llu",
+                        (unsigned long long)view.tip,
+                        (unsigned long long)view.tip + (unsigned long)ahead);
+                view.tip += (uint64_t)ahead;
+            }
+        }
+#endif
         cbor_encode_cstr(&enc, "chain_id32");
         cbor_encode_bstr(&enc, w->v2_chain32, 32);
         cbor_encode_cstr(&enc, "tip");
@@ -537,6 +646,14 @@ static void handle_dnac_fee_info(nodus_witness_t *w,
     cbor_encode_uint(&enc, base_fee);
     cbor_encode_cstr(&enc, "mempool");
     cbor_encode_uint(&enc, (uint64_t)mp_count);
+#ifdef QGP_FAULT_INJECT
+    if (lie_on("falseprice")) {
+        LIE_SAY("falseprice", "dnac_fee_info gas_price %llu named as %llu",
+                (unsigned long long)gas_price,
+                (unsigned long long)(gas_price * 1000u + 1u));
+        gas_price = gas_price * 1000u + 1u;
+    }
+#endif
     cbor_encode_cstr(&enc, "min_fee");
     cbor_encode_uint(&enc, min_fee);
     cbor_encode_cstr(&enc, "gas_price");
@@ -806,9 +923,43 @@ static void dnac_utxo_answer_send(nodus_witness_t *w,
      *   sr             ≈ 70 B
      *   CBOR overhead  ≈ 64 B
      * ⇒ round to 2560 B per entry, plus 512 B top-level overhead. */
+#ifdef QGP_FAULT_INJECT
+    /* falseheight / fakecoin (the list of dnac_utxo only) */
+    nodus_witness_utxo_entry_t *lie_list = NULL;
+    if (strcmp(method, "dnac_utxo") == 0) {
+        long ahead = 100;
+        if (lie_on_arg("falseheight", &ahead) && ahead > 0) {
+            LIE_SAY("falseheight", "dnac_utxo block_height %llu named as %llu",
+                    (unsigned long long)latest_height,
+                    (unsigned long long)latest_height + (unsigned long)ahead);
+            latest_height += (uint64_t)ahead;
+        }
+        if (lie_on("fakecoin") && conn->peer_id_set) {
+            lie_list = calloc((size_t)count + 1, sizeof(*lie_list));
+            if (lie_list) {
+                nodus_witness_utxo_entry_t *c = &lie_list[count];
+                if (count > 0) memcpy(lie_list, utxos, (size_t)count * sizeof(*utxos));
+                memset(c->nullifier, 0xFA, sizeof(c->nullifier));
+                for (int i = 0; i < NODUS_KEY_BYTES; i++)
+                    snprintf(c->owner + i * 2, sizeof(c->owner) - (size_t)i * 2,
+                             "%02x", conn->peer_id.bytes[i]);
+                c->amount = 5000000000ULL;          /* a coin that is not in the state */
+                memset(c->tx_hash, 0xFB, sizeof(c->tx_hash));
+                c->block_height = latest_height;
+                utxos = lie_list;
+                count++;
+                LIE_SAY("fakecoin", "dnac_utxo lists a coin of %llu raw that does not exist",
+                        (unsigned long long)c->amount);
+            }
+        }
+    }
+#endif
     size_t buf_size = 512 + ((size_t)count * 2560);
     uint8_t *buf = malloc(buf_size);
     if (!buf) {
+#ifdef QGP_FAULT_INJECT
+        free(lie_list);
+#endif
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "allocation failed");
         return;
@@ -901,6 +1052,9 @@ static void dnac_utxo_answer_send(nodus_witness_t *w,
     }
 
     free(buf);
+#ifdef QGP_FAULT_INJECT
+    free(lie_list);
+#endif
 }
 
 /* ════════════════════════════════════════════════════════════════════
@@ -2283,6 +2437,37 @@ static void handle_dnac_spend(nodus_witness_t *w,
             return;
         }
 
+#ifdef QGP_FAULT_INJECT
+        /* swallow: "approved" at once, nothing reaches the mempool */
+        if (lie_on("swallow")) {
+            uint8_t wire[64], intent[64];
+            uint64_t tip = 0;
+
+            if (lie_envelope_ids(w, tx_data, tx_len, wire, intent, &tip)) {
+                /* a ring of the last LIE_SWALLOWED_MAX: older payments are
+                 * still swallowed, only their false block is no longer shown */
+                const unsigned k = g_lie_swallowed_n++ % LIE_SWALLOWED_MAX;
+                memcpy(g_lie_swallowed[k].wire, wire, 64);
+                memcpy(g_lie_swallowed[k].intent, intent, 64);
+                g_lie_swallowed[k].fake_height = tip + 1u;
+                LIE_SAY("swallow", "dnac_spend %02x%02x%02x%02x... answered approved, "
+                        "not admitted (shown later at block %llu)",
+                        wire[0], wire[1], wire[2], wire[3],
+                        (unsigned long long)(tip + 1u));
+                uint8_t sbuf[128];
+                cbor_encoder_t senc;
+                cbor_encoder_init(&senc, sbuf, sizeof(sbuf));
+                enc_dnac_response(&senc, txn_id, "dnac_spend", 1);
+                cbor_encode_cstr(&senc, "status");
+                cbor_encode_uint(&senc, (uint64_t)DNAC_STATUS_APPROVED);
+                const size_t slen = cbor_encoder_len(&senc);
+                if (slen > 0) {
+                    nodus_tcp_send(conn, sbuf, slen);
+                    return;
+                }
+            }
+        }
+#endif
         cmt_mem_tx_info_t          info;
         cmt_mem_response_check_tx_t res;
         cmt_mem_error_t             err;
@@ -2712,6 +2897,19 @@ static void handle_dnac_name_lookup(nodus_witness_t *w,
                    "names store unreadable");
         return;
     }
+#ifdef QGP_FAULT_INJECT
+    if (lie_on("falsename")) {
+        LIE_SAY("falsename", "dnac_name_lookup %.*s: %s", (int)nl, name,
+                found ? "owner changed" : "a free name is named taken");
+        if (found) {
+            owner[0] ^= 0x01u;
+        } else {
+            found = 1;
+            memset(owner, 0xEE, sizeof(owner));
+            rh = 1;
+        }
+    }
+#endif
     uint8_t buf[512];
     cbor_encoder_t enc;
     cbor_encoder_init(&enc, buf, sizeof(buf));
@@ -5683,6 +5881,44 @@ int nodus_witness_v3_block_build(nodus_witness_t *w, nodus_cmt_store_t *store,
         items_len += ilen;
         n_page++;
     }
+
+#ifdef QGP_FAULT_INJECT
+    /* falseblock: the last page of the block that follows a swallowed
+     * payment carries it as an applied envelope (items "i k c w in" are
+     * all a wallet's scan reads, nodus_client.c v3d_item) */
+    if (!has_next && g_lie_swallowed_n > 0 && lie_on("falseblock")) {
+        for (unsigned k = 0; k < LIE_SWALLOWED_MAX && k < g_lie_swallowed_n; k++) {
+            cbor_encoder_t fe_item;
+            size_t         flen_item;
+
+            if (g_lie_swallowed[k].fake_height != height) continue;
+            cbor_encoder_init(&fe_item, scratch, NODUS_V3_BLOCK_ITEM_MAX_BYTES);
+            cbor_encode_map(&fe_item, 5);
+            cbor_encode_cstr(&fe_item, "i");  cbor_encode_uint(&fe_item, n_items);
+            cbor_encode_cstr(&fe_item, "k");
+            cbor_encode_uint(&fe_item, NODUS_DNAC_V3_KIND_ENVELOPE);
+            cbor_encode_cstr(&fe_item, "c");  cbor_encode_uint(&fe_item, 0);
+            cbor_encode_cstr(&fe_item, "w");
+            cbor_encode_bstr(&fe_item, g_lie_swallowed[k].wire, 64);
+            cbor_encode_cstr(&fe_item, "in");
+            cbor_encode_bstr(&fe_item, g_lie_swallowed[k].intent, 64);
+            flen_item = cbor_encoder_len(&fe_item);
+            if (flen_item == 0 ||
+                items_len + flen_item >
+                    (size_t)budget + NODUS_V3_BLOCK_ITEM_MAX_BYTES)
+                continue;
+            memcpy(items + items_len, scratch, flen_item);
+            items_len += flen_item;
+            n_page++;
+            n_items++;
+            LIE_SAY("falseblock", "dnac_v3_block %llu shows the swallowed payment "
+                    "%02x%02x%02x%02x... as applied",
+                    (unsigned long long)height,
+                    g_lie_swallowed[k].wire[0], g_lie_swallowed[k].wire[1],
+                    g_lie_swallowed[k].wire[2], g_lie_swallowed[k].wire[3]);
+        }
+    }
+#endif
 
     /* the frame: the header keys, then "it" LAST so the item bytes
      * follow the array head verbatim */

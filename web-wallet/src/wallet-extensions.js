@@ -28,7 +28,14 @@
 //                               from the wallet's coins never offers them.
 //                               Raised on the same client that
 //                               nodusIdentified (below) named, once its
-//                               connection succeeds.
+//                               connection succeeds; again for the same
+//                               client after nodusLeaving.
+//   nodusLeaving({ reason })    the client lost its connection, or leaves
+//                               the node it is at, and the SAME client
+//                               connects again by itself (app.js
+//                               connectAgain): the identity and what was
+//                               opened on it stay; nodusReady follows.
+//                               reason: plain words for a status line.
 //   nodusConnectFailed({ reason })
 //                               a connection attempt of the identified
 //                               client failed; app.js tries again by itself

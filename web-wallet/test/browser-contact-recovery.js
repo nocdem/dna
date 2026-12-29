@@ -107,6 +107,7 @@ try {
   const firstList = await page.evaluate(() => r.net.writes.filter(w => w.owner === r.actors.a.fp && w.name === 'nc_contacts_add'));
   assert.equal(firstList.length, 1, 'reopened wallet can create its first list under the existing never-seen gate');
   assert.equal(firstList[0].args[1], 1, 'first publication retains the existing first_ok contract');
+  assert.ok(await page.evaluate(() => r.net.secondReads.filter(x => x.owner === r.actors.a.fp).length) >= 4, 'two nodes were asked before it was created and read it back afterwards');
   assert.equal((await approvals()).length, 1, 'acceptance completion never echoes another acceptance');
   await page.evaluate(value => r.put(r.actors.b.fp, value), ordinary);
   for (let n = 0; n < 3; n++) await sync('b');

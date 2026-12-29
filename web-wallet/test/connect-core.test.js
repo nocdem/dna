@@ -272,12 +272,13 @@ test('core: ownSet passes named, floor and renewList to the module; update and a
   core.ownSet({ named: true, floor: '1794000000', renewList: true });
   core.ownSet({});
   core.ownSet({ named: 'yes', floor: '', renewList: 1 });
+  core.ownSet({ storeAgain: true });
   const own = sent.filter(c => c.name === 'nc_own_set');
-  assert.deepEqual(own.map(c => c.types), [['number', 'string', 'number'], ['number', 'string', 'number'], ['number', 'string', 'number']]);
-  assert.deepEqual(own.map(c => c.args), [[1, '1794000000', 1], [0, '', 0], [0, '', 0]], 'only a literal true counts');
+  assert.deepEqual(own.map(c => c.types), Array.from({ length: 4 }, () => ['number', 'string', 'number']));
+  assert.deepEqual(own.map(c => c.args), [[1, '1794000000', 1], [0, '', 0], [0, '', 0], [0, '', 2]], 'only a literal true counts');
   assert.throws(() => core.ownSet({ floor: '-1' }), /Invalid sequence number/);
   assert.throws(() => core.ownSet({ floor: 'later' }), /Invalid sequence number/);
-  assert.equal(sent.filter(c => c.name === 'nc_own_set').length, 3, 'a refused value never reached the module');
+  assert.equal(sent.filter(c => c.name === 'nc_own_set').length, 4, 'a refused value never reached the module');
   const p = await core.profileUpdate({ bio: 'x' });
   assert.equal(p.status, 'failed');
   assert.equal(p.readSeq, '1794000000');

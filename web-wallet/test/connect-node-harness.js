@@ -24,6 +24,11 @@
 //   NODUS_TEST_WS_PORT   the node's ws_port (the plain WebSocket entry, 127.0.0.1)
 //   NODUS_TEST_NODE_FP   the node's identity/nodus.fp (128 hex), or NODUS_TEST_NODE_FP_FILE
 //   NODUS_TEST_CHAIN_ID  the chain id (64 hex), or NODUS_TEST_CHAIN_ID_FILE
+// Required by the two page tests (moreNodes below), not by browser-connect-node.js:
+//   NODUS_TEST_MORE      two or more further nodes of the same cluster, "<ws_port>=<nodus.fp file>" separated by commas.
+//                        Messages asks two nodes beside the connected one before it creates a first record
+//                        (src/connect/second-nodes.js): with one node alone no account is ever made.
+//                        Their entries behind Caddy take the ports after CADDY_TEST_PORT.
 // Optional: CADDY_TEST_PORT (default 4443; a port in use fails). `caddy` must be
 // on PATH, else NOT RUN.
 // Optional, for the raw-record and old-format steps: NODUS_TEST_CLI,
@@ -48,7 +53,7 @@ const NETWORK_OBJECT = new RegExp(
 
 // The built-in nodes as the node book reads them (src/nodus/send-module.js NODUS_BUILT_IN, generated from
 // shared/networks/nodus-testnet.json): every attempt of the shipped page takes its addresses from THIS object, so
-// it is replaced as well, by the one local node.
+// it is replaced as well, by the local node and the further ones (NODUS_TEST_MORE).
 const BUILT_IN_OBJECT = new RegExp(
   `chainId\\s*:\\s*(["'\`])${PRODUCTION_CHAIN_ID}\\1\\s*,\\s*clearNumber\\s*:\\s*\\d+\\s*,\\s*examinedHeight\\s*:\\s*\\d+\\s*,\\s*ownerAddresses\\s*:\\s*Object\\.freeze\\(\\[[^\\]]*\\]\\)\\s*,\\s*entries\\s*:\\s*Object\\.freeze\\(\\[[^\\]]*\\]\\)`, 'g');
 
@@ -60,14 +65,30 @@ export function nodeEnvOrExit() {
     process.exit(2);
   }
   if (spawnSync('caddy', ['version']).status !== 0) { console.log('NOT RUN: caddy is not on PATH.'); process.exit(2); }
-  return { wsPort, nodeFp, chainId, caddyPort: Number(process.env.CADDY_TEST_PORT || 4443) };
+  const caddyPort = Number(process.env.CADDY_TEST_PORT || 4443);
+  const more = (process.env.NODUS_TEST_MORE || '').split(',').filter(Boolean).map((text, i) => {
+    const [port, file] = text.split('='), pin = readFileSync(file, 'utf8').trim();
+    if (!/^\d+$/.test(port) || !/^[0-9a-f]{128}$/.test(pin) || pin === nodeFp) throw new Error(`NODUS_TEST_MORE: "${text}" is no "<ws_port>=<nodus.fp file>" of another node.`);
+    return { wsPort: Number(port), nodeFp: pin, caddyPort: caddyPort + 1 + i };
+  });
+  return { wsPort, nodeFp, chainId, caddyPort, more };
+}
+
+// For the tests that open Messages on a built page: exit 2 without two further nodes (see NODUS_TEST_MORE).
+export function moreNodesOrExit(env) {
+  if (env.more.length >= 2) return;
+  console.log('NOT RUN: set NODUS_TEST_MORE to two further nodes of the cluster ("<ws_port>=<nodus.fp file>,..."): Messages asks two other nodes before it creates an account.');
+  process.exit(2);
 }
 
 // The node's WebSocket entry behind Caddy (its own certificate): resolves to
 // { stop } once Caddy stays up; throws when it does not (a port in use).
 export async function startCaddy(env) {
   const work = mkdtempSync(join(tmpdir(), 'connect-caddy-'));
-  const caddy = spawn('caddy', ['run', '--config', new URL('nodus-caddy.Caddyfile', import.meta.url).pathname, '--adapter', 'caddyfile'], {
+  const site = node => `\nhttps://127.0.0.1:${node.caddyPort} {\n\ttls internal\n\treverse_proxy 127.0.0.1:${node.wsPort}\n}\n`;
+  const config = join(work, 'Caddyfile');
+  writeFileSync(config, readFileSync(new URL('nodus-caddy.Caddyfile', import.meta.url), 'utf8') + (env.more ?? []).map(site).join(''));
+  const caddy = spawn('caddy', ['run', '--config', config, '--adapter', 'caddyfile'], {
     env: { ...process.env, CADDY_TEST_PORT: String(env.caddyPort), CADDY_TEST_WS_PORT: String(env.wsPort),
       XDG_DATA_HOME: join(work, 'data'), XDG_CONFIG_HOME: join(work, 'config') }, stdio: 'pipe' });
   let said = '';
@@ -91,7 +112,7 @@ function walk(directory) {
 // Returns the list of patched files.
 export function patchNetwork(directory, env) {
   const replacement = `chainId:${JSON.stringify(env.chainId)},scheme:"wss",endpoints:[{host:"127.0.0.1",port:${env.caddyPort}}],pins:[${JSON.stringify(env.nodeFp)}]`;
-  const builtIn = `chainId:${JSON.stringify(env.chainId)},clearNumber:0,examinedHeight:0,ownerAddresses:Object.freeze([]),entries:Object.freeze([Object.freeze({label:"LOCAL",host:"127.0.0.1",port:${env.caddyPort},pin:${JSON.stringify(env.nodeFp)},web:!0})])`;
+  const builtIn = `chainId:${JSON.stringify(env.chainId)},clearNumber:0,examinedHeight:0,ownerAddresses:Object.freeze([]),entries:Object.freeze([${[env, ...(env.more ?? [])].map((node, i) => `Object.freeze({label:"LOCAL-${i + 1}",host:"127.0.0.1",port:${node.caddyPort},pin:${JSON.stringify(node.nodeFp)},web:!0})`).join(',')}])`;
   const patched = [];
   for (const path of walk(directory).filter(file => /\.m?js$/.test(file))) {
     const text = readFileSync(path, 'utf8');

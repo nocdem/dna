@@ -535,6 +535,93 @@ done:
     return rc;
 }
 
+#ifdef QGP_FAULT_INJECT
+/* TEST ONLY (-DQGP_FAULT_INJECT=ON, never a Release build): two more names of
+ * NODUS_FAULT_LIE (the list and its rules: nodus_witness_handlers.c), for the
+ * proofs of one lying node in the stagef test_wallet_node_list.sh:
+ *   falseproof  one byte of the leg root "lr" is changed: a well-formed proof
+ *               that proves nothing
+ *   oldproof    a request asked before is answered with the TRUE proof of that
+ *               time (same leg, same keys), from the second time on
+ * Each such answer writes "QGP_FAULT_INJECT lie=<name>: ...". */
+static bool lie_named(const char *name)
+{
+    const char *e = getenv("NODUS_FAULT_LIE");
+    const size_t n = strlen(name);
+
+    for (; e && *e; e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL)
+        if (strncmp(e, name, n) == 0 && (e[n] == '\0' || e[n] == ','))
+            return true;
+    return false;
+}
+
+/* the frame starts with map(4), "t", <txn>: its length for this txn */
+static size_t lie_head(uint8_t out[16], uint32_t txn)
+{
+    cbor_encoder_t e;
+    cbor_encoder_init(&e, out, 16);
+    cbor_encode_map(&e, 4);
+    cbor_encode_cstr(&e, "t");
+    cbor_encode_uint(&e, txn);
+    return cbor_encoder_len(&e);
+}
+
+#define LIE_OLD_MAX 64
+static struct { nodus_state_proof_req_t req; uint8_t *tail; size_t len; uint64_t h; } g_lie_old[LIE_OLD_MAX];
+static unsigned g_lie_old_n;
+static pthread_mutex_t g_lie_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool lie_same_request(const nodus_state_proof_req_t *a, const nodus_state_proof_req_t *b)
+{
+    if (a->leg != b->leg || a->n_keys != b->n_keys) return false;
+    for (size_t k = 0; k < a->n_keys; k++)
+        if (a->key_len[k] != b->key_len[k] || memcmp(a->keys[k], b->keys[k], a->key_len[k]) != 0) return false;
+    return true;
+}
+
+static void lie_about_proof(const nodus_state_proof_req_t *req, uint32_t txn, uint8_t **frame, size_t *len, uint64_t h)
+{
+    if (lie_named("falseproof")) {
+        static const uint8_t lr[] = { 0x62, 'l', 'r', 0x58, 0x40 };
+        for (size_t i = 0; i + sizeof(lr) + 64 <= *len; i++) {
+            if (memcmp(*frame + i, lr, sizeof(lr)) != 0) continue;
+            (*frame)[i + sizeof(lr) + 20] ^= 0x01u;
+            QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT lie=falseproof: leg %d, %zu key(s), height %llu",
+                         (int)req->leg, (size_t)req->n_keys, (unsigned long long)h);
+            break;
+        }
+    }
+    if (!lie_named("oldproof")) return;
+    uint8_t head[16];
+    const size_t hl = lie_head(head, txn);
+    pthread_mutex_lock(&g_lie_mu);
+    unsigned i = 0;
+    while (i < g_lie_old_n && !lie_same_request(&g_lie_old[i].req, req)) i++;
+    if (i < g_lie_old_n) {
+        uint8_t *old = malloc(hl + g_lie_old[i].len);
+        if (old) {
+            memcpy(old, head, hl);
+            memcpy(old + hl, g_lie_old[i].tail, g_lie_old[i].len);
+            free(*frame);
+            *frame = old;
+            *len = hl + g_lie_old[i].len;
+            QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT lie=oldproof: leg %d, %zu key(s), height %llu instead of %llu",
+                         (int)req->leg, (size_t)req->n_keys, (unsigned long long)g_lie_old[i].h, (unsigned long long)h);
+        }
+    } else if (g_lie_old_n < LIE_OLD_MAX && *len > hl) {
+        uint8_t *tail = malloc(*len - hl);
+        if (tail) {
+            memcpy(tail, *frame + hl, *len - hl);
+            g_lie_old[g_lie_old_n].req = *req;
+            g_lie_old[g_lie_old_n].tail = tail;
+            g_lie_old[g_lie_old_n].len = *len - hl;
+            g_lie_old[g_lie_old_n++].h = h;
+        }
+    }
+    pthread_mutex_unlock(&g_lie_mu);
+}
+#endif /* QGP_FAULT_INJECT */
+
 int nodus_state_proof_build(nodus_witness_t *ctx,
                             const nodus_state_proof_req_t *req,
                             uint32_t txn_id, uint8_t **frame,
@@ -557,6 +644,9 @@ int nodus_state_proof_build(nodus_witness_t *ctx,
     int rc = build_snapshot(ctx, req, txn_id, frame, frame_len, stats, ec, em,
                             cap);
     sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
+#ifdef QGP_FAULT_INJECT
+    if (rc == 0) lie_about_proof(req, txn_id, frame, frame_len, stats ? stats->height : 0);
+#endif
     return rc;
 }
 

@@ -43,6 +43,7 @@
 // local cluster; one owner of the cluster at a time):
 //   scripts/build-extension.sh                       # dist-extension/unpacked, with send.js / send.wasm of this tree
 //   NODUS_TEST_WS_PORT=<ws_port> NODUS_TEST_NODE_FP_FILE=<nodus.fp> NODUS_TEST_CHAIN_ID_FILE=<chain id file> \
+//   NODUS_TEST_MORE=<ws_port of node 2>=<its nodus.fp>,<ws_port of node 3>=<its nodus.fp> \
 //   [NODUS_TEST_CLI=<nodus-cli> NODUS_TEST_CLI_SERVER=<ip> NODUS_TEST_CLI_PORT=<port> NODUS_TEST_CLI_IDENTITY=<dir>] \
 //   [CHROMIUM_PATH=/usr/bin/chromium] node test/browser-extension-requests-node.js
 // Expected duration: 4 to 8 minutes (two wallets restored, two connections, about
@@ -53,7 +54,7 @@
 // request-box entries, one withdrawn request, contact lists, salt agreement
 // records; each ends within 7 to 30 days), the old-format entry of step 8 (one
 // hour), and nothing on disk: the temporary copy and both profiles are removed.
-// How it can lie: one node answers both windows; random phrases are not funded or
+// How it can lie: three nodes of one cluster, all of one owner, answer both windows; random phrases are not funded or
 // named identities; the waits end at their round limit with a failure, never with
 // a pass.
 import assert from 'node:assert/strict';
@@ -68,10 +69,11 @@ import { Mnemonic } from 'ethers';
 import { chromium } from 'playwright';
 import { normalizePhrase } from '../src/recovery.js';
 import { OLD_FORMAT_REQUESTS_TEXT } from '../src/connect/ui/text.js';
-import { cliConfig, cliPutOpen, nodeEnvOrExit, patchNetwork, startCaddy } from './connect-node-harness.js';
+import { cliConfig, cliPutOpen, moreNodesOrExit, nodeEnvOrExit, patchNetwork, startCaddy } from './connect-node-harness.js';
 import { pastePhrase } from './browser-phrase.js';
 
 const env = nodeEnvOrExit();
+moreNodesOrExit(env);
 const cli = cliConfig();
 const root = fileURLToPath(new URL('..', import.meta.url));
 const packageRoot = join(root, 'dist-extension/unpacked');

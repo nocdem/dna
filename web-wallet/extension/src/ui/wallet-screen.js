@@ -297,7 +297,9 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
       const option = element('option', token.available === false ? `${token.symbol} — Unavailable right now` : token.symbol);
       option.value = token.tokenId || token.symbol; option.dataset.symbol = token.symbol; option.disabled = token.available === false; return option;
     }));
-    if ([...$('asset').options].some(option => option.value === value)) $('asset').value = value;
+    // An amount belongs to the asset it was typed for: when that one is not offered (the list of tokens is empty without a
+    // connection) it goes, instead of becoming an amount of the asset that is chosen now.
+    if ([...$('asset').options].some(option => option.value === value)) $('asset').value = value; else $('amount').value = '';
     const address = publicAddresses()[selected];
     $('receive-address').textContent = address || '';
     updateAddressStatus();
@@ -563,10 +565,11 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     for (const [chain] of networkChoices) $(`network-${chain}`).value = selectedNetwork(chain).id;
     if (evmSelect) evmSelect.value = state.evm.selectedChain;
     updateContractAvailability();
-    // A proof round of the listed coins ended with a change (src/background/nodus.js proofsEnded): the Activity page reads the
-    // account history again, so that a received line that was "being checked" shows what is proven now.
+    // A proof round of the listed coins ended with a change (src/background/nodus.js proofsEnded): the balance is read again, as the
+    // web wallet does (src/app.js onProven), and so is the account history on the Activity page, so that what was "being checked"
+    // shows what is proven now.
     const proofRound = state.nodusProofRound ?? 0;
-    if (proofRound !== lastProofRound) { const first = lastProofRound === undefined; lastProofRound = proofRound; if (!first && shownPage === 'wallet-activity' && selected === 'nodus') void loadHistory(); }
+    if (proofRound !== lastProofRound) { const first = lastProofRound === undefined; lastProofRound = proofRound; if (!first) { portfolio.reread('nodus'); if (shownPage === 'wallet-activity' && selected === 'nodus') void loadHistory(); } }
     book.update(); earn.update(); names.update(); claim.update(); contracts.update(); vaults.update();
     if (shownPage && root.querySelector(`.wallet-page[data-page="${shownPage}"] .dashboard-panel`)?.hidden) navigate(null);
     renderSites(document, connections, state, origin => run(() => ui.revoke(origin)));

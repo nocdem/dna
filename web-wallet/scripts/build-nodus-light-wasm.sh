@@ -203,7 +203,7 @@ exports_common=(
   nl_client_open nl_client_free nl_set_readonly nl_trusted nl_stored_block_time nl_valset_pins
   nl_try_clear nl_step
   nl_proof_read nl_proof_free nl_proof_verify nl_proof_coins nl_proof_name
-  nl_refresh_list nl_list_count nl_list_ptr nl_list_info nl_settings_count
+  nl_refresh_list nl_refresh_drop nl_list_count nl_list_ptr nl_list_info nl_settings_count
   nl_settings_ptr nl_settings_at nl_node_addrs nl_addrs_ptr
   nl_stat nl_reset
   malloc free

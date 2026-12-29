@@ -502,6 +502,34 @@ test('a coin that one of our own payments made is our own in the book: it never 
   assert.equal(markProvenIncoming([{ dir: 'in', units: '500', height: '1' }], proofs.book)[0].proven, false);
 });
 
+// The screen's tracker starts anew when a network is chosen and drops the answer of the round that is under way. Fails on the
+// code before the change: the next rounds were "paced" and the payment stayed open until a round was not interrupted.
+test('a payment that a proof ended is said to be ended again, without another question', async () => {
+  let t = 0;
+  const client = stubClient({}), lines = [];
+  const proofs = makeProofs(client, stubNodeList({ read: async args => ({ class: 'RIGHT', height: 98, states: args.keys.map((_, i) => (i === args.keys.length - 1 ? 'PRESENT' : 'ABSENT_NEVER_SEEN')) }) }), { now: () => t, log: line => lines.push(line) });
+  const r = row();
+  const first = await proofs.checkPayment(r);
+  assert.equal(first.final, 'confirmed');
+  t = 1000;
+  assert.deepEqual(await proofs.checkPayment(r), first);
+  assert.equal(client.calls.asked.length, 1);
+  assert.deepEqual(lines.filter(l => /not decided/.test(l)), []);
+});
+
+test('a right proof that does not end the payment is said once in the log, and again only when it says something else', async () => {
+  let t = 0, input = 'PRESENT';
+  const client = stubClient({}), lines = [];
+  const proofs = makeProofs(client, stubNodeList({ read: async args => ({ class: 'RIGHT', height: 98, states: args.keys.map((_, i) => (i === 0 ? input : 'ABSENT_NEVER_SEEN')) }) }), { now: () => t, log: line => lines.push(line) });
+  const r = row(), said = () => lines.filter(l => /not decided yet/.test(l));
+  assert.equal((await proofs.checkPayment(r)).final, null);
+  assert.equal(said().length, 1); assert.match(said()[0], /proof of block 98: the payment is not decided yet \(coins used PRESENT/);
+  t = 60_000; await proofs.checkPayment(r);
+  assert.equal(said().length, 1);
+  t = 120_000; input = 'ABSENT_NOT_AFTER'; await proofs.checkPayment(r);
+  assert.equal(said().length, 2);
+});
+
 // Fails on the code before the change: an answer kept for other keys was never dropped, and the payment was asked at every tick.
 test('a kept answer that became too old, or that is for other keys, does not keep a payment from being paced', async () => {
   let t = 0, list = [];

@@ -40,7 +40,9 @@ await new Promise(done=>server.listen(0,'127.0.0.1',done));
 const origin=`http://127.0.0.1:${server.address().port}`, temporary=await mkdtemp(join(tmpdir(),'algorand-ui-'));
 let context, mode='success', pending=[], delay=false;
 const tx={id:'A'.repeat(52),'tx-type':'pay',sender:'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ','confirmed-round':5,'round-time':1700000000,'payment-transaction':{receiver:account,amount:2500000}};
-const home=async page=>{await page.locator('.wallet-navigation a[href="#"]').click();};
+// The page changes after the click (hashchange), and opening the home checks "Hide zero balances" again in that same step: wait for the
+// home first, or uncheck() finds the box still unchecked from the step before and does nothing.
+const home=async page=>{await page.locator('.wallet-navigation a[href="#"]').click();await page.locator('#wallet-home').waitFor({state:'visible'});};
 // Home, then show every holding (the box is re-checked on each home opening), then the Receive page.
 const receivePage=async page=>{await home(page);await page.locator('#show-zero-balances').uncheck();await page.locator('.wallet-navigation a[href="#receive"]').click();};
 // The network is chosen in Device & settings only (the wallet screen has no chooser); afterwards the script is back on the Receive page,

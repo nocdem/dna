@@ -528,11 +528,14 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     entry.run().finally(() => { running = false; pump(); });
   }
   // `second`: the call asks the second session (module.secondUse around this one call; nothing else runs meanwhile).
-  function enqueue(op, args, { signal, assertCurrent, second = false } = {}, flow) {
+  // `onlyAt`: a node's key hash: the call runs only while the main session is at that node (the module may have redialled while the
+  // call waited in the queue); otherwise it is not made and rejects with `moved: true`.
+  // `local`: the call needs no session (connectLocal): disconnect() leaves it in the queue.
+  function enqueue(op, args, { signal, assertCurrent, second = false, onlyAt = '', local = false } = {}, flow) {
     if (stopped || !module) return Promise.reject(lockedError());
     if (signal?.aborted) return Promise.reject(new Error('Request cancelled.'));
     const user = flow !== undefined, queue = user ? userWaiting : otherWaiting, queued = stopwatch();
-    const entry = { user };
+    const entry = { user, local, op };
     const result = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
     waiting.add(entry);
     // A caller that stops waiting leaves the queue only if its call has not
@@ -557,6 +560,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
         // Site approval may have waited behind a network operation. Recheck
         // its captured origin/account permission immediately before key use.
         assertCurrent?.();
+        if (onlyAt !== '' && serverAt() !== onlyAt) throw Object.assign(new Error('The Nodus connection moved to another node.'), { moved: true });
         let value;
         if (second) module.secondUse(true);
         try { value = await module[op](args); }
@@ -647,8 +651,10 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     if (!known) return enqueue(op, args, options, flow);
     const mine = serverAt();
     if (mine !== '' && v.isEntry(mine)) {
-      const value = await enqueue(op, args, options, flow);
-      if (ENTRY_ONCE.has(op) || serverAt() === mine) return value;
+      try {
+        const value = await enqueue(op, args, { ...options, onlyAt: mine }, flow);
+        if (ENTRY_ONCE.has(op) || serverAt() === mine) return value;
+      } catch (error) { if (error?.moved !== true) throw error; }     // not made: asked at an entry node below
     }
     const nodes = v.entryNodes().map(node => ({ node, order: secondAt.startsWith(`${node.pin}|`) ? -1 : Math.random() }))
       .sort((a, b) => a.order - b.order).slice(0, ENTRY_TRIES).map(({ node }) => node);
@@ -671,7 +677,8 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     // One queued keepalive at most, from either path: a slow call must not pile ticks up behind it.
     if (tickQueued || state !== 'ready') return;
     const first = firstTick; firstTick = false;
-    queueTick(first).catch(error => { if (!stopped) setState('error', state === 'ready' ? { reason: 'keepalive', error } : undefined); });
+    // only a client that is still ready has lost its session: a keepalive that disconnect() took out of the queue says nothing
+    queueTick(first).catch(error => failReady('keepalive', error));
   }
   // RESUME CHECK (web 0.1.72; the caller runs it when the page is shown
   // again or the browser is back online — src/app.js). While a phone's
@@ -907,16 +914,27 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
   }
   // Leaves the node the session is at: the connection closes, the identity and what was derived from it stay, and the client is
   // 'identified' again, as after a failed attempt; connectNetwork() makes the next one, to addresses the dial source gives then.
-  // For a page that keeps no recovery words and so cannot make a new client. The state moves first: nothing new is queued.
+  // Also from 'error', when a ready client lost its connection: the signed payments the module keeps for sending again (plan 6.4
+  // point 5) live in it, and a new client would not have them. `reusable` says whether this way is open. The state moves first:
+  // nothing new is queued. Under the CONNECT WATCHDOG: a call that never returns holds the queue, and the client then locks itself.
   async function disconnect() {
     if (stopped) throw lockedError();
-    if (state !== 'ready') return;
+    if (state !== 'ready' && state !== 'error') return;
     if (typeof module.disconnect !== 'function') throw new Error('This wallet version cannot leave a node.');
     if (timer !== undefined) { stopEvery(timer); timer = undefined; }
     setState('identified');
-    secondTail = secondTail.then(closeSecond);
-    await secondTail;
-    await enqueue('disconnect', undefined, undefined, SYSTEM_FLOW);
+    // what still waits for a session goes: it was meant for this one, not for the node that comes next
+    for (const queue of [userWaiting, otherWaiting]) {
+      for (const entry of queue.filter(e => !e.local && e.op !== 'secondClose')) {
+        queue.splice(queue.indexOf(entry), 1); waiting.delete(entry);
+        entry.reject(new Error('Nodus connection is not ready.'));
+      }
+    }
+    await bounded(async () => {
+      secondTail = secondTail.then(closeSecond);
+      await secondTail;
+      await enqueue('disconnect', undefined, undefined, SYSTEM_FLOW);
+    });
   }
   const identified = () => !stopped && !!module && fingerprint !== undefined && (state === 'identified' || state === 'connecting' || state === 'ready');
   // The client's operation surface. `flow` is the class of every queued call made through it: undefined for the
@@ -964,6 +982,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
     // The identity is known (identify or unlock finished) and the client is
     // not failed or locked: 'identified', 'connecting' after it, or 'ready'.
     get identified() { return identified(); },
+    get reusable() { return !stopped && !!module && fingerprint !== undefined && typeof module.disconnect === 'function'; },
     balance: (options) => call('balance')(undefined, options),
     list: (options) => call('list')(undefined, options),
     buildAndSign: call('buildAndSign'),
@@ -1108,7 +1127,7 @@ export function createNodusClient({ factory, onState, onBeforeLock, steps, setIn
       if (!connectable) return Promise.reject(noMessages());
       if (typeof run !== 'function') return Promise.reject(new Error('Invalid Messages operation.'));
       if (!identified()) return Promise.reject(new Error('Nodus connection is not ready.'));
-      return enqueue('connect', run, options, flow);
+      return enqueue('connect', run, { ...options, local: true }, flow);
     },
     connectSync(run) {
       if (stopped || !module) throw lockedError();

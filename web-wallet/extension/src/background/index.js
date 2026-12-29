@@ -112,7 +112,7 @@ export async function createBackground({ storage = chrome.storage.local, alarms 
     onActivityChanged: (rows, options) => { void transactionNotifications?.observe(rows, options).catch(() => {}); },
     onLock: () => { connect.locked(); void incomingNotifications?.stop().catch(() => {}); evm?.lock(); connectedSites?.clear(); },
     getWords: () => walletKeys.getRecoveryPhrase(), onClient: client => { walletKeys?.replaceNodusClient(client); connect.ready(client); },
-    onIdentified: detail => connect.open(detail), onClientClosing: client => connect.close(client), onSent: detail => connect.sent(detail),
+    onIdentified: detail => connect.open(detail), onClientClosing: client => connect.close(client), onClientLeaving: (client, reason) => connect.leaving(client, reason), onSent: detail => connect.sent(detail),
     onStateChanged() {
       // Only trusted UI ports receive this invalidation. They fetch public
       // state themselves; client objects and keys never enter the event.

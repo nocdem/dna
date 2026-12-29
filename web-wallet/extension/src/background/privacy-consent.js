@@ -5,7 +5,8 @@
 // within the product's own interface). The stored value is the text version of
 // the notice the user agreed to; a new version asks again.
 export const CONSENT_KEY = 'nodus.privacyConsent.v1';
-export const CONSENT_VERSION = '1';
+// 2: the Nodus nodes the extension connects to belong to many people (it learns them from the chain), and what they see.
+export const CONSENT_VERSION = '2';
 
 export function createPrivacyConsent({ storage }) {
   // Only a positive answer is remembered: the version is a build constant and

@@ -70,6 +70,10 @@ export function createConnect({ storage, sessionFactory = createMessagesSession,
   function ready(readyClient) {
     if (client === readyClient && session) session.ready({ client: readyClient });
   }
+  // The same client connects again (background/nodus.js connectAgain): the open Messages stays and says why it waits.
+  function leaving(leavingClient, reason) {
+    if (client === leavingClient && session) { session.walletExtension?.nodusLeaving({ reason }); onChange?.(); }
+  }
   function getState() {
     return { epoch, ...(session ? session.snapshot() : {
       phase: 'waiting', title: 'Messages', text: closingText, retry: false,
@@ -88,7 +92,7 @@ export function createConnect({ storage, sessionFactory = createMessagesSession,
     assertCurrent(); onChange?.(); return result;
   }
   const unread = () => session?.unread?.() ?? { count: 0, caughtUp: false };
-  return { open, ready, close, getState, action, unread,
+  return { open, ready, leaving, close, getState, action, unread,
     locked() { close(); secondMemory.clear(); memoryOf = undefined; },
     sent: detail => session?.walletExtension.nodusSent(detail),
     async deleteHistory(vaultId) { close(); await deleteHistory(vaultId, undefined, counterStorage); }

@@ -150,19 +150,44 @@ test('proven coins are taken first (22)', async () => {
 
 test('a coin that cannot be proven is asked again after 6 blocks, five times, then every 10 minutes (6)', async () => {
   const c = client();
-  let now = 0, reads = 0;
-  const proofs = make(c, light({ script: async () => { reads++; return noHeader; } }), { now: () => now });
+  let now = 0, reads = 0, rounds = 0;
+  // a proof that is too old: nothing to wait for, the round ends at once
+  const proofs = make(c, light({ script: async () => { reads++; return { class: 'TOO_OLD', height: 98 }; } }), { now: () => now });
   const coins = [{ nullifier: hex(0x71), amount: '5', txHash: hex(0x61), outputIndex: 0, unlockBlock: '0' }];
-  await proofs.proveInBackground(coins);
-  assert.equal(reads, 1);
-  now += 12_000; await proofs.proveInBackground(coins);
-  assert.equal(reads, 1, 'nothing within 6 blocks');
-  for (let step = 0; step < 8; step++) { now += 31_000; await proofs.proveInBackground(coins); }
-  assert.equal(reads, 6, 'the first round and five more, each after 6 blocks or more');
-  now += 31_000; await proofs.proveInBackground(coins);
-  assert.equal(reads, 6, 'then the next one is 10 minutes away');
-  now += 600_000; await proofs.proveInBackground(coins);
-  assert.equal(reads, 7);
+  const round = async () => { const before = reads; await proofs.proveInBackground(coins); if (reads > before) rounds++; };
+  await round();
+  assert.equal(rounds, 1);
+  now += 12_000; await round();
+  assert.equal(rounds, 1, 'nothing within 6 blocks');
+  for (let step = 0; step < 8; step++) { now += 31_000; await round(); }
+  assert.equal(rounds, 6, 'the first round and five more, each after 6 blocks or more');
+  now += 31_000; await round();
+  assert.equal(rounds, 6, 'then the next one is 10 minutes away');
+  now += 600_000; await round();
+  assert.equal(rounds, 7);
+});
+
+// Seen on a network of seven nodes (2026-12-29): the proof of a new coin is of the newest block, the next one is not made yet; the
+// round ended there, and the coin stayed "being checked" until the balance was read again, minutes later.
+test('a new coin: the round waits for the next block with the answer it has, and the surface is told when it ends (6)', async () => {
+  const coins = [{ nullifier: hex(0x72), amount: '5', txHash: hex(0x62), outputIndex: 0, unlockBlock: '0' }];
+  const run = async ({ script, stop = () => {} }) => {
+    const c = client(), slept = [], told = [];
+    let now = 0;
+    const proofs = make(c, light({ script }), { now: () => now, sleep: async ms => { slept.push(ms); now += ms; stop(c, slept.length); }, onProven: () => told.push(now) });
+    const out = await proofs.proveInBackground(coins);
+    return { out, slept, told, asked: c.calls.asked.length };
+  };
+  let reads = 0;
+  const good = await run({ script: async () => (++reads < 4 ? noHeader : right(['PRESENT'])) });
+  assert.deepEqual(good.out.checking, [], 'proven in the same round');
+  assert.deepEqual(good.slept, [5000, 5000, 5000]); assert.equal(good.asked, 1, 'one question, the same answer read again');
+  assert.equal(good.told.length, 1, 'the surface is told once');
+  const never = await run({ script: async () => noHeader });
+  assert.equal(never.out.unavailable, 'no-header'); assert.equal(never.slept.length, 15, '75 s, longer than the 60 s between two blocks of a quiet chain');
+  assert.equal(never.told.length, 0, 'nothing was proven, nothing is told');
+  const closed = await run({ script: async () => noHeader, stop: (c, n) => { if (n === 2) c.state = 'locked'; } });
+  assert.equal(closed.slept.length, 2, 'the wait ends with the wallet');
 });
 
 // ── the book ────────────────────────────────────────────────────────────────────────────────────────────────────────

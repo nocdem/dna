@@ -81,18 +81,21 @@ function defaultRandomInt(n) {
 
 const group16 = host => host.split('.').slice(0, 2).join('.');
 
-// The addresses a wallet must never dial (the rule of the reference, plan 5.1): private, loopback, link-local,
-// carrier-grade, multicast and reserved ranges. The module drops them too; the wallet checks again.
+// The addresses a wallet must never dial (plan 5.1): private, loopback, link-local, carrier-grade, documentation, benchmark,
+// multicast and reserved ranges. The same list as the light module's public_ipv4 (crypto/nodus-light-wasm.c), which drops them
+// too; test/node-book.test.js reads that function's source and compares. The reference's own rule (cmt_p2p_netaddr_routable) lets
+// more through; a node hands out what that rule allows, the wallet dials less.
 export function isPublicIPv4(host) {
   if (typeof host !== 'string' || !IPV4.test(host)) return false;
-  const [a, b] = host.split('.').map(Number);
+  const [a, b, c] = host.split('.').map(Number);
   if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
   if (a === 100 && b >= 64 && b <= 127) return false;
   if (a === 169 && b === 254) return false;
   if (a === 172 && b >= 16 && b <= 31) return false;
   if (a === 192 && b === 168) return false;
-  if (a === 192 && b === 0) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
   return true;
 }
 
@@ -557,6 +560,17 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
   let retryTimer, retryStep = 0, settled = false, recordSaved = false, onlineHandler = null;
   const state = { checks: 0 };
 
+  // The surface leaves the node the session is at. In a turn of its own: the caller is in the middle of a proof, whose result it
+  // still has to hand on, and leaving ends the client it works with.
+  const leftEntries = new Set();
+  function leaveSoon(pin) {
+    if (serverFingerprint?.() !== pin) return;
+    after(() => {
+      if (stopped || serverFingerprint?.() !== pin) return;
+      try { onLeave?.({ pin }); } catch { /* the surface's reaction never stops the list */ }
+    }, 0);
+  }
+
   const emit = () => { try { onChange?.(controller.status()); } catch { /* a surface's view never stops the list */ } };
   const note = (line, error = false) => { try { log(line, { error }); } catch { /* the log only records */ } };
 
@@ -784,6 +798,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
             if (!locked && book.needsTests()) await testSome(mine);
           }
           settled = listRead && mine.status().state === NETWORK_STATE.OK;
+          if (r.state !== 'ok') note(`node list: the check ended "${r.reason ?? r.state}" (code ${r.code ?? 'none'}); it is tried again`, r.state !== 'waiting');
           emit();
         };
         try {
@@ -863,7 +878,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
             checkNamesProof: args => mine.checkNamesProof(args),
             validators: () => mine.validators(),
             // the chain's settings, proven with the list refresh; the value in force at a height (a decimal text, null = no row)
-            refreshList: () => mine.refreshList(),
+            refreshList: options => mine.refreshList(options),
             settingsAt: (param, height) => (mine.module ? mine.module.settingsAt(param, height) : Promise.resolve(null)),
             status: () => mine.status()
           };
@@ -871,6 +886,8 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
         } catch (error) {
           return { ok: false, reason: `${error?.code ?? error?.message ?? 'error'}` };
         } finally {
+          // the question may have moved the light client forward: the box shows its newest block
+          if (mine && !stopped) { trustedNow(); emit(); }
           try { await mine?.release?.(); } catch { /* the object is gone or busy */ }
         }
       });
@@ -925,24 +942,30 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     },
 
     // A node whose answer a PROOF showed to be false (plan 9, rows "A coin the wallet knew is missing" and 9.1): left out for 7
-    // days. A node the wallet came with is never marked. -> whether a mark was made.
+    // days. A node the wallet came with is never marked; the session leaves it once in an opening, no more: with nothing that keeps it
+    // from being drawn again, a fault of our own nodes would send the wallet round and round. -> whether a mark was made.
     markBadNode(pin) {
-      if (typeof pin !== 'string' || pin === '' || book.isEntry(pin)) return false;
+      if (typeof pin !== 'string' || pin === '') return false;
+      if (book.isEntry(pin)) {
+        if (!leftEntries.has(pin)) { leftEntries.add(pin); leaveSoon(pin); }
+        return false;
+      }
       book.markBad([pin]);
       void persist();
       emit();
       // the session is at that node now: the surface leaves it, and the next attempt does not take it
-      if (serverFingerprint?.() === pin) { try { onLeave?.({ pin }); } catch { /* the surface's reaction never stops the list */ } }
+      leaveSoon(pin);
       return true;
     },
 
-    // The node the session is at reports a height that does not fit the verified one (plan section 9, the row on the expiry height):
+    // The node the session is at reports a height or a fee price that does not fit the proven one (plan section 9, those two rows):
     // the surface leaves it. No mark, it may only be behind; a learned one is not taken again in this opening.
     leaveNode(pin) {
       if (typeof pin !== 'string' || pin === '' || serverFingerprint?.() !== pin) return false;
       if (!book.isEntry(pin)) book.skip(pin);
-      note('node list: the connected node reports a height that does not fit the chain; another one is taken', true);
-      try { onLeave?.({ pin }); } catch { /* the surface's reaction never stops the list */ }
+      note('node list: the connected node reports something that does not fit the chain; another one is taken', true);
+      // in a turn of its own: the sentence of the refused payment is shown before the surface closes the connection
+      leaveSoon(pin);
       return true;
     },
 
@@ -1098,6 +1121,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     // node that was just read in again is marked too
     if (out.bad?.length) { book.markBad(out.bad); note(`node list: ${out.bad.length} node(s) answered wrongly and are left out for 7 days`); }
     if (out.ok) await rememberPrice(light);
+    else note(`node list: the list could not be read (code ${out.last ?? 'none'}); it is tried again`, true);
     return out.ok === true && out.validators?.length > 0;
   }
 
@@ -1119,6 +1143,7 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
     if (nodes.length === 0) return;
     const results = await light.testNodes(nodes, { max: ATTEMPT_ADDRESSES });
     book.applyTests(results, nodes);
+    if (results.length) note(`node list: ${results.filter(x => x.status === 'good').length} of ${results.length} new node(s) tested good`);
     for (const r of results) if (r.status === 'newer-generation') note('node list: a learned node names newer rules; it is not asked again in this opening');
   }
 

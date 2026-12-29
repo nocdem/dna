@@ -106,6 +106,24 @@ const OPEN_ATTEMPTS = 6;                       // sessions tried to find a worki
 const MAX_SESSIONS = 12;                       // nodus-light-wasm.c NL_MAX_SESS (test/nodus-light-codes.test.js pins it)
 export const MODULE_MAX_SESSIONS = MAX_SESSIONS;
 const MAX_LEARNED = 2;                         // learned nodes of one opening (5.1)
+const LIST_WAIT_MS = 75_000;                   // the longest gap of two blocks is 60 s on a chain with no payments
+const LIST_POLL_MS = 5_000;
+
+// A node proves its newest height h, and that state stands in the header of block h + 1, which is not made yet: on a quiet
+// chain it comes up to a minute later. Waits for it by the heights the OTHER nodes name.
+//   tips()  -> the newest heights named by them, [] when none answers
+// -> { state, waited }: 'made'; 'ahead' (h is more than one block above what the others name: not a height to wait for);
+//    'not-yet' (waitMs is used up)
+export async function nextBlockMade({ height, tips, sleep, waitMs, pollMs = LIST_POLL_MS }) {
+  for (let waited = 0; ; waited += pollMs) {
+    const named = await tips();
+    const top = Math.max(0, ...named);
+    if (top > height) return { state: 'made', waited };
+    if (named.length > 0 && height > top + 1) return { state: 'ahead', waited };
+    if (waited + pollMs > waitMs) return { state: 'not-yet', waited };
+    await sleep(pollMs);
+  }
+}
 
 function hexToBytes(hex) {
   const out = new Uint8Array(hex.length / 2);
@@ -359,7 +377,7 @@ export class LightInstance {
   refreshList(i, newestVerified, now) {
     return this.slot(async x => {
       const code = await x.a('nl_refresh_list', ['number', 'number', 'number', 'number'], [i, newestVerified, now.seconds, now.nanos]);
-      if (code !== R.OK) return { code, why: x.res(RES.WHY), cls: x.res(RES.CODE), pair: [x.res(RES.PRIMARY), x.res(RES.WITNESS)] };
+      if (code !== R.OK) return { code, why: x.res(RES.WHY), cls: x.res(RES.CODE), height: x.res(RES.PROOF_H), pair: [x.res(RES.PRIMARY), x.res(RES.WITNESS)] };
       const nMembers = x.c('nl_list_count', [], []);
       const lp = x.c('nl_list_ptr', [], []);
       const members = [];
@@ -387,6 +405,8 @@ export class LightInstance {
       return { code, members, settings, height: x.c('nl_list_info', ['number'], [0]), epoch: x.c('nl_list_info', ['number'], [1]) };
     });
   }
+  // forgets an answer that waits for its next block (NO_HEADER keeps it in the module)
+  refreshDrop() { return this.slot(x => x.c('nl_refresh_drop', [], [])); }
   settingsAt(param, height) {
     return this.slot(x => {
       if (!x.c('nl_settings_at', ['number', 'number'], [param, height])) return null;
@@ -1529,7 +1549,9 @@ export class Light {
   // returned unless the class of its check is RIGHT. A node whose answer is
   // provably wrong is named in `bad` (the page marks it for 7 days); a node that
   // is merely busy, silent or newer is not.
-  refreshList() {
+  // The answer is of the node's newest height and can be checked when the next block is made: it stays in the module and
+  // is waited for up to `waitMs`, in all. Asking again, or asking another node, would only give the next unfinished height.
+  refreshList({ waitMs = LIST_WAIT_MS } = {}) {
     return this.#once('refresh', async () => {
       this.#need('holder');
       if (!this.#order.length) throw new LightError('The light client has no providers yet.', 'not-ready');
@@ -1542,8 +1564,29 @@ export class Light {
       }
       const candidates = [...open.filter(n => n.entry), ...open.filter(n => !n.entry)];
       const newest = this.newestVerified();
+      let waited = 0;
       for (const node of candidates) {
-        const r = await this.#main.refreshList(node.index, newest, this.#now());
+        let r = await this.#main.refreshList(node.index, newest, this.#now()), ahead = false;
+        while (r.code === R.NO_HEADER) {
+          const next = await nextBlockMade({ height: r.height, tips: () => this.#tipsBeside(node, open), sleep: ms => this.#sleep(ms), waitMs: waitMs - waited });
+          waited += next.waited;
+          this.#need('holder');
+          if (next.state !== 'made') { ahead = next.state === 'ahead'; break; }
+          await this.#reopenOrder();
+          r = await this.#main.refreshList(node.index, newest, this.#now());
+          if (r.code !== R.NO_HEADER) break;
+          if (waited + LIST_POLL_MS > waitMs) break;
+          await this.#sleep(LIST_POLL_MS);           // another node names the block, the light client does not get it yet
+          waited += LIST_POLL_MS;
+          this.#need('holder');
+        }
+        if (r.code === R.NO_HEADER) {
+          await this.#main.refreshDrop();
+          out.last = r.code;
+          this.#log(ahead ? 'list-ahead' : 'list-waits', { height: r.height, waited });
+          if (ahead) continue;                       // a height nobody else knows: the next node is asked
+          break;                                     // the block is missing for every node
+        }
         if (r.code === R.OK) {
           out.ok = true; out.height = r.height; out.epoch = r.epoch; out.members = r.members; out.settings = r.settings;
           break;
@@ -1565,6 +1608,16 @@ export class Light {
       this.#lastList = out;
       return out;
     });
+  }
+
+  // The newest heights the open nodes beside `node` name; with no other one its own word is all there is.
+  async #tipsBeside(node, open) {
+    const others = open.filter(n => n !== node), tips = [];
+    for (const n of others.length ? others : [node]) {
+      const t = await this.#main.probeTip(n.index);
+      if (t.code === R.OK && t.tip > 0) tips.push(t.tip);
+    }
+    return tips;
   }
 
   // The addresses, asked at two different nodes, one of them an entry node;

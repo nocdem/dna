@@ -146,6 +146,10 @@ typedef struct {
      * the list it read has less than 10 days left; nc_contactlist_add then
      * stores the union again even when it holds nothing new. */
     bool                renew_list;
+    /* The own list is stored again whatever it holds and whenever it ends: a
+     * first list that two other nodes did not find is stored once more through
+     * the next main session before it is read back (wallet node list plan 6.8). */
+    bool                store_again;
     /* Optional, see nc_seqmem_t; NULL = the clock and the base record only. */
     nc_seqmem_t        *seqmem;
     /* Checked before every network call; set by the caller's cancel/lock
@@ -1007,6 +1011,7 @@ typedef struct {
  * above the refused one is not built on: FAILED. Every `add` fingerprint must
  * be 128 lowercase hex, no duplicates within `add`; n_add >= 1, or 0 with
  * ctx->renew_list (a device without contacts renews the list as it is).
+ * ctx->store_again: stored also when nothing is new.
  */
 int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
                        size_t n_add, nc_list_result_t *res);

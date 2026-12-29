@@ -9,6 +9,8 @@ import { openHistoryStore, databaseNameForVault, STORE_MESSAGES } from '../src/c
 
 export async function recoveryFixture(root, remoteMode = false) {
   const vectors = (await (await fetch('/test/fixtures/pq-receive.json')).json()).vectors;
+  const LIST_SEQ = '1793000001';
+  const SECOND_NODES = [1, 2].map(n => ({ host: `198.51.100.${n}`, port: 443, pin: `f${n}`.repeat(64), owner: `e${n}`.repeat(64) }));
   const OLD = '5a'.repeat(32), OFFER = '6b'.repeat(32), OTHER = '7c'.repeat(64), REMOVED = '8d'.repeat(64);
   // `statuses[export]`: { status, stage, arrived } makes the next call of that
   // request write end with that status instead of 'sent' (once; cleared when
@@ -19,7 +21,7 @@ export async function recoveryFixture(root, remoteMode = false) {
   // of that owner's box. `offered[from + '>' + to]`: the salt the last request
   // from `from` to `to` was written with. `actions`: what the extension window
   // (remote mode only) sent to the worker session, as { name, fields }.
-  const net = { inbox: {}, lists: {}, reads: [], writes: [], outcomes: {}, failAck: false, failSeal: 0, failAfterAck: false, heldAck: null,
+  const net = { inbox: {}, lists: {}, reads: [], writes: [], outcomes: {}, secondReads: [], failAck: false, failSeal: 0, failAfterAck: false, heldAck: null,
     statuses: {}, ownFormat: {}, oldFormat: {}, nextOf: {}, offered: {}, ownReads: [], actions: [] };
   const actors = {};
   const time = () => String(Math.floor(Date.now() / 1000));
@@ -56,7 +58,8 @@ export async function recoveryFixture(root, remoteMode = false) {
     let queue = Promise.resolve();
     const profile = who => ({ outcome: 'found', why: 'none', record: '{}',
       profile: { fingerprint: who, name: '', claimed_name: '', has_mlkem: true } });
-    const wrap = api => {
+    // `second`: the call goes to another node over the second session (plan 6.8): an account that never made a list has none there
+    const wrap = (api, second = false) => {
       let fake;
       return {
         ...api,
@@ -73,10 +76,10 @@ export async function recoveryFixture(root, remoteMode = false) {
               if (net.heldProfile && args[0] === net.holdProfileFp) { net.profileHeld = true; await net.heldProfile; }
               fake = args[0] === net.unavailableProfile ? { outcome: 'unreadable', why: 'timeout' } : profile(args[0]); break;
             case 'nc_contacts_get': {
-              net.reads.push({ owner: fp, name });
-              const outcome = net.outcomes[fp] || 'found';
+              if (!second) net.reads.push({ owner: fp, name }); else net.secondReads.push({ owner: fp, name });
+              const outcome = second ? (net.lists[fp]?.length ? 'found' : 'empty') : net.outcomes[fp] || 'found';
               if (outcome === 'throw') throw new Error('Synthetic contact list unavailable');
-              fake = { outcome, why: outcome === 'unreadable' ? 'timeout' : 'none', contacts: outcome === 'found' ? structuredClone(net.lists[fp] || []) : [] };
+              fake = { outcome, ...(outcome === 'found' ? { seq: LIST_SEQ } : {}), why: outcome === 'unreadable' ? 'timeout' : 'none', contacts: outcome === 'found' ? structuredClone(net.lists[fp] || []) : [] };
               break;
             }
             // `nextOf[fp]`: the box is read only up to that writer (a step of a longer box).
@@ -108,10 +111,12 @@ export async function recoveryFixture(root, remoteMode = false) {
               net.ownReads.push({ owner: fp, to: args[0] });
               fake = { outcome: 'found', why: 'none', format: net.ownFormat[args[0]] || 'new' }; break;
             case 'nc_contacts_add': {
+              // the module creates a FIRST list only with the permission (args[1] = 1, connect/nc_contactlist.c): without it nothing is stored
+              const contacts = net.lists[fp] ||= [], created = contacts.length === 0;
+              if (created && args[1] !== 1) { fake = { status: 'wait', outcome: 'empty', created: false }; break; }
               net.writes.push({ owner: fp, name, args });
-              const contacts = net.lists[fp] ||= [];
               for (const c of JSON.parse(args[0])) if (!contacts.some(x => x.fp === c.fp)) contacts.push(c);
-              fake = { status: 'published', outcome: 'found' }; break;
+              fake = { status: 'published', outcome: created ? 'empty' : 'found', created, put: { outcome: 'stored', seq: LIST_SEQ, end: '0' } }; break;
             }
             case 'nc_salt_reconcile':
               net.reads.push({ owner: fp, name, args });
@@ -130,7 +135,12 @@ export async function recoveryFixture(root, remoteMode = false) {
     };
     const serial = run => { const p = queue.then(() => mod.connect(api => run(wrap(api)))); queue = p.catch(() => {}); return p; };
     const client = { state: 'ready', fingerprint: fp, localConnectable: true, nameable: false,
-      connect: serial, connectLocal: serial, connectSync: run => mod.connectSync(api => run(wrap(api))) };
+      connect: serial, connectLocal: serial, connectSync: run => mod.connectSync(api => run(wrap(api))),
+      // two nodes of different owners say whether a first record exists, and read it back (src/connect/second-nodes.js)
+      serverFingerprint: () => 'f0'.repeat(64),
+      withSecond: async (target, use) => use({ pin: target.pin, connect: run => { const p = queue.then(() => mod.connect(api => run(wrap(api, true)))); queue = p.catch(() => {}); return p; } }),
+      verifier: { listed: async () => ({ learned: true, locked: false }), entryNodes: () => [], ourNodes: () => [], leave() {},
+        draw: async ({ skip, chosen }) => SECOND_NODES.find(n => !skip.includes(n.pin) && !chosen.some(c => c.owner === n.owner)) ?? null } };
     actors[label] = { phrase, fp, mod, client, vaultId, session: null,
       async restart() {
         // nc_lock is terminal for a module instance, just like the production

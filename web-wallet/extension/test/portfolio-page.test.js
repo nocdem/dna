@@ -248,3 +248,38 @@ test('a test-network Ixios balance is not shown or saved as the mainnet balance'
     for (const record of await saved(0)) assert.ok(record['ixios:IXIOS'] === undefined || (record['ixios:IXIOS'].network === 'main' && record['ixios:IXIOS'].units === '8000000000000000000'), 'every saved Ixios value is the mainnet one');
   });
 });
+
+// The send form and the balance of NODUS through the real mounted screen (wallet-screen.js selectChain, update).
+// Proves: (1) an amount typed for a token goes when the connection goes and the token is no longer offered, and does not become an
+// amount of NODUS; an amount of NODUS stays; (2) a proof round that ended with a change (state.nodusProofRound, the background's
+// proofsEnded) reads the NODUS balance again, the first state of the screen does not. Fails on the code before the change: the
+// amount stayed beside NODUS, and no balance was read. How it can falsely pass: the background is a fake; that it raises the number
+// when a round ends is test/nodus-background.test.js.
+test('a token amount never becomes a NODUS amount when the connection goes; an ended proof round reads the balance again', { timeout: 90_000 }, async () => {
+  const { withPortfolioPage } = await import('./fixtures/portfolio-page-checks.js');
+  await withPortfolioPage(async (page, origin) => {
+    await page.goto(`${origin}/test/fixtures/functions.html`);
+    await page.waitForFunction(() => window.fixture?.ready);
+    const form = (state, tokens) => page.evaluate(([state, tokens]) => { Object.assign(window.fixture.state.nodus, { state, tokens }); window.fixture.screen.update(); }, [state, tokens]);
+    const token = { tokenId: '7c'.repeat(64), name: 'Test Dollar', symbol: 'TUSD', decimals: 6, available: true };
+    const read = () => page.evaluate(() => { const asset = document.querySelector('#asset'), amount = document.querySelector('#amount'); return [asset.selectedOptions[0]?.dataset.symbol, amount.value]; });
+    const type = (symbol, amount) => page.evaluate(([symbol, amount]) => {
+      const asset = document.querySelector('#asset'); asset.value = [...asset.options].find(o => o.dataset.symbol === symbol).value;
+      document.querySelector('#amount').value = amount; document.querySelector('#recipient').value = 'somebody';
+    }, [symbol, amount]);
+    await page.evaluate(() => { const chain = document.querySelector('#chain'); chain.value = 'nodus'; chain.dispatchEvent(new Event('change')); });
+    await form('ready', [token]);
+    await type('TUSD', '25'); assert.deepEqual(await read(), ['TUSD', '25']);
+    await form('connecting', []); assert.deepEqual(await read(), ['NODUS', '']);
+    assert.equal(await page.evaluate(() => document.querySelector('#recipient').value), 'somebody', 'the recipient stays');
+    await form('ready', [token]); await type('NODUS', '3');
+    await form('connecting', []); assert.deepEqual(await read(), ['NODUS', '3']); await form('ready', [token]); assert.deepEqual(await read(), ['NODUS', '3']);
+
+    const reads = () => page.evaluate(() => window.fixture.calls.filter(call => call[0] === 'getNodusBalances').length);
+    const round = n => page.evaluate(n => { window.fixture.state.nodusProofRound = n; window.fixture.screen.update(); }, n);
+    await page.waitForFunction(() => window.fixture.calls.some(call => call[0] === 'getNodusBalances'));
+    const before = await reads(); await round(1);
+    await page.waitForFunction(n => window.fixture.calls.filter(call => call[0] === 'getNodusBalances').length > n, before);
+    const after = await reads(); await round(1); assert.equal(await reads(), after, 'the same round is not read twice');
+  });
+});

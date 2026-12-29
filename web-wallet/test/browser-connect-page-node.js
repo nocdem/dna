@@ -39,6 +39,7 @@
 // Run (from web-wallet/, on deus-linux; a whole seven-node local cluster):
 //   npm run build:connect                            # dist-connect/, with send.js / send.wasm of this tree
 //   NODUS_TEST_WS_PORT=<ws_port> NODUS_TEST_NODE_FP_FILE=<nodus.fp> NODUS_TEST_CHAIN_ID_FILE=<chain id file> \
+//   NODUS_TEST_MORE=<ws_port of node 2>=<its nodus.fp>,<ws_port of node 3>=<its nodus.fp> \
 //   [CHROMIUM_PATH=/usr/bin/chromium] node test/browser-connect-page-node.js
 // No nodus-cli is needed. Expected duration: 4 to 7 minutes (each side waits for
 // the other's 30-second check at three points; every wait below is bounded at 75
@@ -48,7 +49,7 @@
 // request-box entries, contact lists, salt agreement records, one day of messages
 // each way; 7 to 30 days), nothing on disk (the copy, the browser and the server
 // are removed in finally).
-// How it can lie: one node answers both pages; "a message was read" is text on the
+// How it can lie: three nodes of one cluster, all of one owner, answer both pages; "a message was read" is text on the
 // page; the page's own timer is real time, nothing is faked or fast-forwarded.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -60,10 +61,11 @@ import { fileURLToPath } from 'node:url';
 import { Mnemonic } from 'ethers';
 import { chromium } from 'playwright';
 import { normalizePhrase } from '../src/recovery.js';
-import { nodeEnvOrExit, patchNetwork, serveDirectory, startCaddy } from './connect-node-harness.js';
+import { moreNodesOrExit, nodeEnvOrExit, patchNetwork, serveDirectory, startCaddy } from './connect-node-harness.js';
 import { pastePhrase } from './browser-phrase.js';
 
 const env = nodeEnvOrExit();
+moreNodesOrExit(env);
 const root = fileURLToPath(new URL('..', import.meta.url));
 const built = join(root, 'dist-connect');
 if (!existsSync(join(built, 'index.html'))) {

@@ -1,5 +1,5 @@
 // The data notice shown before anything else (docs/plans/2026-11-03-chrome-web-store-plan.md section 2.7, text
-// version 1; operator 2026-11-03 "veri izin ekranı orada da olsun"). Every sentence restates a fact of the privacy
+// version 2; operator 2026-11-03 "veri izin ekranı orada da olsun"). Every sentence restates a fact of the privacy
 // policy page (connect-site/privacy.html). Changing a word means a new text version in background/privacy-consent.js.
 export const PRIVACY_POLICY_URL = 'https://connect.nodusnetwork.io/privacy.html';
 export const PRIVACY_NOTICE = {
@@ -10,7 +10,7 @@ export const PRIVACY_NOTICE = {
     ['What the networks receive',
       'To show balances and send transactions, the extension sends your public addresses and the transactions you sign to each network\'s public server, and a list of asset names to the price server. While the wallet is unlocked it checks for incoming funds once a minute. Every server also sees your IP address.'],
     ['Nodus network and Nodus Connect',
-      'Your Nodus public key and address, your Nodus transactions, and your Nodus Connect messages, contact requests, groups and the profile name and picture you publish go through the Nodus network\'s nodes.'],
+      'Your Nodus public key and address, your Nodus transactions, and your Nodus Connect messages, contact requests, groups and the profile name and picture you publish go through the Nodus network\'s nodes. These nodes belong to many people. Every node the extension connects to sees your IP address, and the node it works with also sees your Nodus address.'],
     ['Websites',
       'Websites can see that the wallet is installed and which network it uses, and can ask it to read public blockchain data. A website gets your address or a signature only after you approve it in this extension\'s own window. The list of websites you connected is stored encrypted on this device.'],
   ],

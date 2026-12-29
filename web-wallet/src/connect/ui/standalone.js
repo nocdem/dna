@@ -11,7 +11,7 @@
 // carries the Messages exports), identifies it with the signing seed and
 // the locally derived address as src/app.js startNodusSend does, hands it to
 // Messages (messages.js openMessages: what this device keeps is shown
-// first), then connects it (connectLoop: a failed attempt is retried on the
+// first), then connects it (connection.js: a failed attempt is retried on the
 // same client).
 //
 // Lifecycle (§1.8): the page opens only while this tab holds the wallet's
@@ -29,7 +29,8 @@ import { createNodusClient, NODUS_CONNECT_BOUND_MS } from '../../nodus/client.js
 import { sessionLog, stepLog } from '../../session-log.js';
 import { createNodeList, networkNotice } from '../../nodus/node-book.js';
 import { createCoinBook, createPaymentProofs } from '../../nodus/coin-proofs.js';
-import { createNetworkNotice, NODE_TEXTS } from '../../nodus/update-notice.js';
+import { createConnection } from './connection.js';
+import { createNetworkNotice } from '../../nodus/update-notice.js';
 import { deriveNodusAddress, nodusSigningSeed } from '../../nodus/derive.js';
 import { mountMessages, openMessages, resetMessages, walletExtension } from './messages.js';
 import { el } from './dom.js';
@@ -41,7 +42,7 @@ const SCREENS = ['nc-start', 'nc-unlock-form', 'nc-words-form', 'nc-create-form'
 let client, opening = 0, sessionRelease, idleTimer, idleDeadline = 0, newPhraseText;
 // The node list of the open page (src/nodus/node-book.js): made when the page opens, ended with the lock. Its states
 // (two signed histories, no starting block, ...) show in one banner at the top of the page.
-let nodeList, networkBanner, endedByHistories = false;
+let nodeList, networkBanner;
 function renderNodeList() {
   networkBanner ??= createNetworkNotice();
   const status = nodeList?.status();
@@ -53,7 +54,7 @@ function endNodeList() {
   void list?.stop();
   networkBanner?.clear();
 }
-// The connection attempt the session log's step lines carry (connectLoop).
+// The connection attempt the session log's step lines carry (connection.js).
 let connectAttempt = 1;
 
 function status(text) { $('nc-status').textContent = text; }
@@ -122,9 +123,8 @@ async function open(getPhrase, { persistent, isFresh }) {
   walletExtension.locked();
   try { leftClient?.lock(); } catch { /* nothing left to do */ }
   const run = ++opening;
-  endedByHistories = false;
   status('Opening Messages…');
-  let seed, built;
+  let seed, built, connection;
   const superseded = () => {
     if (run === opening) return false;
     if (built && built !== client) { try { built.lock(); } catch { /* nothing left to do */ } }
@@ -148,10 +148,11 @@ async function open(getPhrase, { persistent, isFresh }) {
       saved: persistent,
       log: (line, options) => sessionLog.log('net', line, options),
       onChange: () => { if (nodeList === list) renderNodeList(); },
-      // two signed histories: a connection that is, or may be redialled, at a learned node ends the page's client
+      // two signed histories: a connection that is, or may be redialled, at a learned node is closed and made again; the dial source
+      // gives entry nodes only from now on, and Messages goes on (plan 4.1 case 7)
       serverFingerprint: () => client?.serverFingerprint() ?? '',
-      onLocked: ({ recycle }) => { if (nodeList === list && recycle) { endedByHistories = true; built?.lock(); } },
-      onLeave: () => { if (nodeList === list && built) void leaveNode(run, built); },
+      onLocked: ({ recycle }) => { if (nodeList === list && recycle) void connection?.leave(); },
+      onLeave: () => { if (nodeList === list) void connection?.leave(); },
     });
     void list.start();
     built = createNodusClient({
@@ -161,22 +162,20 @@ async function open(getPhrase, { persistent, isFresh }) {
       // Once open, a client that fails ('error': its keepalive failed, or a
       // node of another chain) or locks from inside ends the page. A failed
       // connection attempt returns to 'identified' and is tried again
-      // (connectLoop); before the page opened, the catch below reports.
+      // (connection.js); before the page opened, the catch below reports.
       // An attempt past the CONNECT WATCHDOG bound (src/nodus/client.js
       // NODUS_CONNECT_BOUND_MS) locks the client too, so it ends the page as
       // well: this page keeps no recovery words to make a new client from.
       onState: next => {
         if (built === client && (next === 'error' || next === 'locked')) {
-          // two signed histories ended the connection: say that, not "lost"
-          const why = endedByHistories ? `${NODE_TEXTS.locked} Unlock again to continue.` : 'The connection to the network was lost. Unlock again to continue.';
-          lock(why);
+          lock('The connection to the network was lost. Unlock again to continue.');
         }
       }
     });
     // The verifier the wallet gives its client (src/app.js connectNodus): the names Messages shows and the coins its payment
     // cards stand for are proven against the light client's blocks (src/nodus/proven-names.js, coin-proofs.js; `address` is the
     // wallet's own NODUS address). Connect's two nodes (src/connect/second-nodes.js) come from the node list. `leave`: this page
-    // keeps no recovery words to make a new client, so the same client closes its connection and connects again (leaveNode).
+    // keeps no recovery words to make a new client, so the same client closes its connection and connects again (connection.js).
     built.setVerifier({
       proofs: createPaymentProofs({ client: built, get address() { return address; }, get nodeList() { return list; }, book: createCoinBook(), markBad: pin => list.markBadNode(pin),
         webNodes: () => list.webNodes(), alternates: entryNodes, log: line => sessionLog.log('net', line) }),
@@ -193,13 +192,14 @@ async function open(getPhrase, { persistent, isFresh }) {
     await built.identify({ seed, fingerprint: address });
     if (superseded()) return;
     client = built;
+    connection = connectionOf(run, built);
     $('nc-lock').hidden = false;
     show('nc-open'); status('');
     activity();
     // Only words generated in this tab, this session, are "fresh" (Q1).
     await openMessages({ client, phrase, vaultId: persistent ? id : null, fresh: isFresh });
     if (superseded()) return;
-    void connectLoop(run, built);
+    void connection.loop();
   } catch (error) {
     if (superseded()) return;
     // The identity never opened: back to the start, nothing kept.
@@ -210,41 +210,22 @@ async function open(getPhrase, { persistent, isFresh }) {
 // The nodes this page came with that a browser can reach.
 const entryNodes = () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin }));
 
-// The node the session is at gave a false answer, or none where others had one (src/nodus/node-book.js onLeave): the connection is
-// closed and made again to other addresses, with the same identity; Messages keeps what it shows meanwhile.
-async function leaveNode(run, built) {
-  if (run !== opening || built !== client || built.state !== 'ready') return;
-  try { await built.disconnect(); } catch { return; /* a client that ended says so itself (onState) */ }
-  if (run === opening && built === client) await connectLoop(run, built);
-}
-
-// The connection of an identified client, tried again on the SAME client
-// after a fixed, growing wait (src/app.js RECONNECT) while this open is the
-// current one; Messages keeps what it shows meanwhile. Success: Messages'
-// network phase starts (messages.js walletExtension.nodusReady). A final
-// refusal locks the client, and onState above locks the page.
-const RETRY_MS = [5000, 10000, 20000, 40000, 60000];
-async function connectLoop(run, built) {
-  for (let attempt = 0; run === opening && built === client; attempt++) {
-    connectAttempt = attempt + 1;
-    try {
-      await built.connectNetwork();
-      if (run === opening && built === client) {
-        walletExtension.nodusReady({ client: built });
-        // the page is usable: now the light client may open and the list is learned
-        void nodeList?.afterReady({ fingerprint: built.serverFingerprint() });
-        nodeList?.watch();
-      }
-      return;
-    } catch {
-      if (run !== opening || built !== client || !built.identified) return;
-      const wait = RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)];
-      sessionLog.log('net', `retry ${attempt + 1} in ${wait / 1000} s (same connection)`);
-      walletExtension.nodusConnectFailed({ reason: `Not connected to the network right now; trying again in ${wait / 1000} seconds. Your messages on this device are shown.` });
-      await new Promise(resolve => { setTimeout(resolve, wait); });
-    }
+// The connection of an identified client (connection.js): tried again on the SAME client after a fixed, growing wait while this open
+// is the current one. Success: Messages' network phase starts (messages.js walletExtension.nodusReady), and only then may the light
+// client open and the list be learned.
+const connectionOf = (run, built) => createConnection({
+  client: built, alive: () => run === opening && built === client, list: () => nodeList,
+  onAttempt: n => { connectAttempt = n; },
+  onReady: () => {
+    walletExtension.nodusReady({ client: built });
+    void nodeList?.afterReady({ fingerprint: built.serverFingerprint() });
+    nodeList?.watch();
+  },
+  onFailed: (seconds, attempt) => {
+    sessionLog.log('net', `retry ${attempt} in ${seconds} s (same connection)`);
+    walletExtension.nodusConnectFailed({ reason: `Not connected to the network right now; trying again in ${seconds} seconds. Your messages on this device are shown.` });
   }
-}
+});
 
 // ── wiring ─────────────────────────────────────────────────────────────
 export function startStandalone() {

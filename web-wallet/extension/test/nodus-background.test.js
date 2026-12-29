@@ -294,6 +294,29 @@ test('lost ready connection replaces the client while preserving rows and wipes 
   assert.deepEqual(background.nodus.getSessionLog().running, []); assert.equal(calls.length, count);
 });
 
+// Real background composition. A connection that is lost (the keepalive fails) is made again with the SAME client and module: the
+// signed payments kept for sending again live in that module (plan 6.4 point 5, 9.1 step 6), and the identity is not opened again.
+// Fails on the code before the change (a second module was made). Fake module: it says nothing about the C side.
+// That Messages stays open meanwhile is not seen here (this setup opens none): test/connect-background.test.js, "leaving".
+test('a lost connection is made again with the same client and the same module', async t => {
+  let lost = false; const modules = [], ops = [];
+  const { background, calls } = await setup(t, {
+    async tick() { if (lost) throw new Error('fixture connection lost'); },
+    async disconnect() { ops.push('disconnect'); lost = false; }, async connectNetwork() { ops.push('connect'); },
+  }, module => { modules.push(module); return module; });
+  await unlockConnected(background);
+  const wallet = background.walletKeys.getEvmWallet(), client = wallet.nodusClient, unlocks = calls.filter(([op]) => op === 'unlock').length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  lost = true; assert.equal(await client.checkLiveness(), 'failed'); assert.notEqual(background.nodus.getState().state, 'ready');
+  t.mock.timers.tick(5000);
+  for (let turn = 0; turn < 1000 && background.nodus.getState().state !== 'ready'; turn++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(background.nodus.getState().state, 'ready');
+  assert.equal(wallet.nodusClient, client, 'the same client'); assert.equal(modules.length, 1, 'the same module');
+  assert.deepEqual(ops, ['connect', 'disconnect', 'connect']);
+  assert.equal(calls.filter(([op]) => op === 'unlock').length, unlocks, 'the identity was not opened again');
+  assert.equal(calls.filter(([op]) => op === 'lock').length, 0);
+});
+
 // B2: pause identification and network connection separately. Publishing on
 // construction or after identify would both fail; an instant-ready mock would
 // miss either early publication. No flags/network/artifacts.
@@ -895,6 +918,8 @@ test('a confirmed row the page does not list stays saved and stays final after u
   assert.equal(served, 1);
   assert.equal(background.nodus.getState().activityError, '');
   assert.equal(background.nodus.getLocalHistory()[0].status, 'confirmed');
+  // the saved copy is written after the row on the screen: a lock before that would rightly have it checked again
+  await until(async () => (await parseActivity(values[ACTIVITY_KEY], id, addresses, key)).some(row => row.status === 'confirmed'), 'the confirmed state was saved');
   assert.deepEqual(await savedHashes(values, id, key, addresses), [savedRow().hash]);
   await background.lock();
   const scans = calls.filter(([op]) => op === 'scanConfirm').length;

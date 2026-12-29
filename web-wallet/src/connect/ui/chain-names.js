@@ -39,9 +39,13 @@ const U64 = /^(0|[1-9]\d{0,19})$/;
 export function keptChainName(entry) {
   return entry && typeof entry === 'object' && chainNameOk(entry.name) ? entry.name : '';
 }
-// Whether the kept name was PROVEN against a block (`proven: true`, chainNameAfterLookup). An entry an earlier version kept has no such
-// mark: it is one node's word, shown as "reported by one node" and asked again until it is proven.
-export const keptNameProven = entry => keptChainName(entry) !== '' && entry.proven === true;
+// Whether the kept name was PROVEN against a block (chainNameAfterLookup). The stored state has two fields for a name, `name` and `at`,
+// and refuses to load with a third (connect/nc_state.h, "not canonical"; an older release would call the history damaged), so the mark
+// is in `at`: a proven name is kept with the time in MILLISECONDS, an earlier version kept every name with the time in seconds (which
+// reaches PROVEN_AT_MIN in the year 5138). An entry without it is one node's word, shown as "reported by one node" and asked again
+// until it is proven. Nothing else reads `at` of a name: a name does not expire.
+const PROVEN_AT_MIN = 100_000_000_000n;
+export const keptNameProven = entry => keptChainName(entry) !== '' && U64.test(String(entry.at)) && BigInt(String(entry.at)) >= PROVEN_AT_MIN;
 
 // The least time between two lookups of the same ID (milliseconds), whatever
 // asks (the sync round or opening a conversation) and whatever the outcome:
@@ -143,11 +147,11 @@ export function chainNameAfterLookup(before, found, { keep, now }) {
   if (!found || (found.found !== true && found.found !== false) || (found.found === true && !chainNameOk(found.name))) return { name: kept ? kept.name : '', entry: kept, changed: false };
   if (found.found === true) {
     if (!keep) return { name: found.name, entry: kept, changed: false };
-    if (kept && kept.name === found.name && kept.proven === true) return { name: found.name, entry: kept, changed: false };
-    return { name: found.name, entry: { name: found.name, at: now, proven: true }, changed: true };
+    if (kept && kept.name === found.name && keptNameProven(kept)) return { name: found.name, entry: kept, changed: false };
+    return { name: found.name, entry: { name: found.name, at: `${now}000` }, changed: true };
   }
   // nobody can prove "no name", and a name is permanent: it does not take a proven one away
-  if (kept?.proven === true) return { name: kept.name, entry: kept, changed: false };
+  if (keptNameProven(kept)) return { name: kept.name, entry: kept, changed: false };
   return { name: '', entry: null, changed: before !== undefined };
 }
 
@@ -195,5 +199,6 @@ export async function resolveContactName(client, name) {
     if (/^No one has registered the chain name /.test(error?.message || '')) throw new Error(NAME_UNREGISTERED_TEXT);
     throw new Error(NAME_LOOKUP_FAILED_TEXT);
   }
-  return { name, owner: found.owner, committedHeight: found.committedHeight };
+  // `reportedByOne`: no proof could be had, an entry node says so (src/adapters/nodus.js resolveChainName); the dialog shows it
+  return { name, owner: found.owner, committedHeight: found.committedHeight, ...(found.reportedByOne ? { reportedByOne: true } : {}) };
 }

@@ -110,13 +110,14 @@
 //     into the list read in the same call: status 'published' | 'unchanged'
 //     | 'wait' (unreadable, or empty without firstOk) | 'failed' | 'refused'
 //     (put: as profileUpdate). firstOk: as profileUpdate, for the own list.
-//   core.ownSet({ named, floor, renewList })   synchronous: what the page
+//   core.ownSet({ named, floor, renewList, storeAgain })   synchronous: what the page
 //     knows about the own account before the writes of the profile, list and
 //     group records (nc_wasm.c nc_own_set): `named` true only when the own
 //     chain name was read and is not empty (then "no end" may be signed),
 //     `floor` the highest own profile sequence number this device has seen or
 //     signed, `renewList` true when the own list has less than 10 days left
-//     (the next contactsAdd stores the union again).
+//     (the next contactsAdd stores the union again); `storeAgain` true: it
+//     stores it again whatever it holds and whenever it ends.
 //   core.dayToday() -> '<unix day>'             synchronous
 //   core.outboxPublish(fp, saltHex, [{ seq, ts, text }]) -> { day, alg, count }
 //     one 1:1 message send: the WHOLE pending set for that contact for today
@@ -195,10 +196,10 @@
 //     core.groupPut({ purpose, gid, secret, x, value: Uint8Array, first? }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'stale' |
 //         'conflict' | 'no_name' (the owner has no chain name: a group
-//         record has no end, plan 7.3) | 'empty' (first: 'ask' only: the
-//         first version of a new group, nothing was written) | 'failed',
+//         record has no end, plan 7.3) | 'empty' (the first version of a
+//         new group without first: 'allowed', nothing was written) | 'failed',
 //         outcome, why, putRc, put }
-//       first: 'later' (default) | 'ask' | 'allowed' (GROUP_FIRST below)
+//       first: 'later' (default) | 'ask' | 'allowed' | 'again' (GROUP_FIRST below)
 //     core.groupBucketSend({ gid, salt, v, day, items: [itemHex] }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'refused' | 'full' |
 //         'failed', ids: [message_id] }   items: EVERY own item this device
@@ -372,8 +373,9 @@ function putHistory(b, value, what) {
 // ── groups (G2 + G3) ───────────────────────────────────────────────────
 const GROUP_PURPOSE = { head: 1, packet: 2, record: 3 };
 // Where a group write stands (connect/nc_wasm.c nc_group_put `first`): 'later' a later version, 'ask' the first version of a new
-// group (an EMPTY read answers 'empty' and writes nothing), 'allowed' the first version once two nodes said it does not exist.
-const GROUP_FIRST = { later: 0, ask: 1, allowed: 2 };
+// group (an EMPTY read answers 'empty' and writes nothing; so does a version 1 given as 'later'), 'allowed' the first version once two nodes said
+// it does not exist, 'again' the same once more, stored also where the same bytes are already: two other nodes did not find it.
+const GROUP_FIRST = { later: 0, ask: 1, allowed: 2, again: 3 };
 const GROUP_IN_MAX = 1048576;              // connect/nc_wasm.c nc_group_in_alloc (NC_GROUP_BUCKET_MAX)
 const GROUP_JSON_MAX = 2048;               // connect/nc_group.h NC_GROUP_JSON_MAX
 const HEX = /^[0-9a-f]*$/;
@@ -636,9 +638,9 @@ export function createNodusConnectCore({ nodus } = {}) {
     // (a record may then be signed with "no end", plan 7.3 L8); `floor` the
     // highest sequence number of the own profile this device has seen or
     // signed (decimal string, '' for none; plan 4.10 item 2).
-    ownSet({ named = false, floor = '', renewList = false } = {}) {
+    ownSet({ named = false, floor = '', renewList = false, storeAgain = false } = {}) {
       if (floor !== '' && !U64.test(String(floor))) throw new Error('Invalid sequence number.');
-      return sync(b => { b.check(b.num('nc_own_set', ['number', 'string', 'number'], [named === true ? 1 : 0, String(floor), renewList === true ? 1 : 0])); return {}; });
+      return sync(b => { b.check(b.num('nc_own_set', ['number', 'string', 'number'], [named === true ? 1 : 0, String(floor), storeAgain === true ? 2 : renewList === true ? 1 : 0])); return {}; });
     },
     outboxPublish: op(async (b, who, saltHex, messages) => {
       if (!Array.isArray(messages) || messages.length === 0 || messages.length > 1000) throw new Error('Invalid message list.');

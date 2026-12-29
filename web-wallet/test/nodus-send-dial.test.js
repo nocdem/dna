@@ -119,6 +119,17 @@ test('the keepalive redials: with a learned address in the list it asks the lock
   }
 });
 
+// The first addresses are chosen before the module is loaded, which takes a moment. Fails on the code before the change: the lock was
+// not read again, and the first connection went to a learned node.
+test('the first connection asks the lock again when a learned node is among its addresses, and takes new ones when it holds', async () => {
+  for (const [list, allowed, expectNew] of [[[addr(1, true), addr(2, false)], false, true], [[addr(1, true), addr(2, false)], true, false], [[addr(1, true)], false, false]]) {
+    const glue = stubGlue(); let given = 0;
+    const source = { gate: async () => allowed, attempt: async () => { given++; return [addr(3, true)]; }, noted() {} };
+    const mod = await createNodusSendModule(NODUS_SEND_NETWORK, { loadGlue: glue.loadGlue, dial: { addresses: list, source } });
+    await mod.connectNetwork(); assert.equal(given, expectNew ? 1 : 0, JSON.stringify([list.length, allowed]));
+  }
+});
+
 test('the key hash of the connected node is asked of the module', async () => {
   const glue = stubGlue({ nsw_server_fp: pin(9) });
   const mod = await createNodusSendModule(NODUS_SEND_NETWORK, { loadGlue: glue.loadGlue, dial: { addresses: [addr(1, true)] } });

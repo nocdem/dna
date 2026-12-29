@@ -109,6 +109,21 @@ async function opened(t, options) {
   return { ...f, session };
 }
 
+// The same client loses its connection and connects again (src/app.js connectAgain, extension background/nodus.js): Messages stays
+// open, starts no round while there is no connection, and starts one when the client is ready again. Fails on the code before the
+// change: the second `ready` of a client did nothing, the next round came with the 30-second timer.
+test('the same client connected again: Messages stays open and checks at once', async t => {
+  const f = await opened(t), rounds = () => f.calls.filter(name => name === 'nc_contacts_get').length;
+  const before = rounds(), { ownFp } = f.session.snapshot();
+  f.client.state = 'error'; f.session.walletExtension.nodusLeaving({ reason: 'The connection was lost.' });
+  await f.session.action('sync', {});
+  assert.equal(rounds(), before, 'no round without a connection'); assert.equal(f.session.snapshot().phase, 'open');
+  f.client.state = 'ready'; f.session.ready({ client: f.client });
+  await until(() => rounds() > before, () => JSON.stringify(f.session.snapshot()));
+  assert.equal(f.session.snapshot().phase, 'open'); assert.equal(f.session.snapshot().ownFp, ownFp);
+  assert.equal(f.calls.filter(name => name === 'nc_unlock').length, 1, 'not opened again');
+});
+
 function noSecrets(value) {
   const text = JSON.stringify(value);
   for (const secret of [PHRASE, SALT, GROUP_KEY, GROUP_ADDR, SECRET_FIELD]) assert.equal(text.includes(secret), false, 'Public state leaked a sentinel');

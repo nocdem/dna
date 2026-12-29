@@ -9,7 +9,8 @@
 //                       "Reported by one node" (height and price); the request carries neither expiryBase nor gasPrice
 //   another node       no verified height and a node the wallet did not come with: refused, nothing built
 //   a tip 31 off        a node whose tip is 31 blocks from the verified height: refused, nothing built (30 off is accepted)
-//   another price       the node reports another price than the proven one and the settings prove the same again: refused after ONE retry
+//   another price       the node reports another price than the proven one and the settings prove the same again: refused after ONE retry,
+//                       and the session leaves the node
 //   a vote              the settings now prove the node's new price: the build is repeated once with it
 //   no proof of price   an entry node's price is used and marked; another node: nothing is built
 //   no verifier         the request and the review are what they were before this package (no expiryBase, no gasPrice, no marks)
@@ -60,7 +61,7 @@ const sum = list => list.reduce((s, c) => s + BigInt(c.amount), 0n);
 // coins, unresolved, noVerifier, book, noChange.
 function world(kind, o = {}) {
   const opts = { verified: 1000n, price: 100n, nodePrice: 100n, fp: ENTRY, tip: TIP, coins: [coin(1, '900000000000'), coin(2, '300000000')], unresolved: 0, ...o };
-  const state = { requests: [], priceCalls: [], reads: 0 };
+  const state = { requests: [], priceCalls: [], reads: 0, left: [] };
   const total = String(sum(opts.coins));
   const build = decodedFor => async request => {
     state.requests.push(request);
@@ -106,7 +107,7 @@ function world(kind, o = {}) {
     verifier: opts.noVerifier ? undefined : {
       heights: async () => opts.verified,
       gasPrice: async options => { state.priceCalls.push(options ?? {}); return typeof opts.price === 'function' ? opts.price(options ?? {}) : opts.price; },
-      isEntry: pin => pin === ENTRY, unresolved: () => opts.unresolved,
+      isEntry: pin => pin === ENTRY, unresolved: () => opts.unresolved, leave: pin => { state.left.push(pin); },
       ...(opts.book ? { proofs: { book: opts.book } } : {})
     }
   };
@@ -172,15 +173,20 @@ for (const kind of KINDS) {
 
   test(`${kind.id}: another price than the proven one: the settings are proven again once, then it is refused`, async () => {
     const w = world(kind, { price: 100n, nodePrice: 120n });
-    await assert.rejects(kind.make(w.client), /not the one the chain has set/);
+    await assert.rejects(kind.make(w.client), /not the one the chain has set\. Nothing was built\. The wallet is taking another node; try again/);
     assert.deepEqual(w.state.priceCalls, [{}, { force: true }]);
     assert.equal(w.state.requests.length, 1, 'the build is not repeated with the same price');
+    assert.deepEqual(w.state.left, [ENTRY], 'the session goes to another node: there the next try can be made');
+    // the settings prove a new price, but the node names a third one: refused and left as well
+    const third = world(kind, { price: options => (options.force ? 110n : 100n), nodePrice: 120n });
+    await assert.rejects(kind.make(third.client), /not the one the chain has set/);
+    assert.deepEqual(third.state.left, [ENTRY]);
   });
 
   test(`${kind.id}: a vote changed the price: the build is repeated once with the proven new price`, async () => {
     const w = world(kind, { price: options => (options.force ? 120n : 100n), nodePrice: 120n });
     const p = await kind.make(w.client);
-    assert.deepEqual(w.state.requests.map(r => r.gasPrice), ['100', '120']);
+    assert.deepEqual(w.state.requests.map(r => r.gasPrice), ['100', '120']); assert.deepEqual(w.state.left, [], 'an honest node is not left');
     assert.ok(!rowNames(p).includes('Fee price'));
     cleanup(p);
   });

@@ -926,12 +926,28 @@ nodes.
   `app_hash` field of the stored document; preflight check 5 (`GENESIS_APP_HASH_MISMATCH`) and InitChain at height 0
   compare it with the ledger's committed root instead.
 
+### What the wallet's built-in node list needs from the ceremony
+
+The wallet (web wallet, extension, Connect) and `nodus-light` start from a built-in list: the chain id, the entry nodes
+(label, IPv4 address, key hash, whether the node has a browser entry), our owner addresses, and the two numbers of the
+attack lock (§2.2 "A wallet release before a hard fork that changes the state root"). They are written in ONE file,
+`shared/networks/<network>.json`, and `web-wallet/scripts/gen-networks.mjs` writes from it the constants of
+`web-wallet/src/nodus/send-module.js`, the chain id and node table of `nodus/tools/nodus_light_checkpoint.h` and
+`GENESIS_PIN` / `PERSISTENT_PEERS` of `website/install-node.sh`; `node scripts/gen-networks.mjs --check` (and
+`web-wallet/test/networks-generated.test.js`) fails when one of the three differs from the file. The chain id of a version-7
+chain exists only after the ceremony, so for a mainnet: (1) the ceremony, with `chain-id` and `app-hash` equal on every node;
+(2) the network file with that chain id, the key hash of each entry node (its `identity/nodus.fp`), its address and our owner
+addresses; (3) the generator; (4) every entry node must hold a certificate (§2.4) before the wallet release. **What the tree
+has today:** only `shared/networks/nodus-testnet.json`, and the generator names that file in its own code (`FILES.json` in
+`gen-networks.mjs`); a file for another chain, and a program that connects to every entry with exactly its key over 443 and
+4001 and refuses the release when one fails, do not exist yet.
+
 ### Testing the tooling
 
 `bash nodus/tools/genesis/test_check_genesis_conf.sh` (no chain binary, fixtures only, nothing left behind) tests the
 checker and the template. The derivation and the born-at-8 engine are tested by `test_v2_gen`, `test_genesis_born`,
 `test_genesis_t5b` and `test_genesis_t5c` (`cd nodus/build && ctest -R 'test_v2_gen$|test_genesis_born|test_genesis_t5b|test_genesis_t5c'`;
-the three genesis tests are registered only in an EVM-enabled build, `nodus/CMakeLists.txt:3454-3485`), and the harness
+the three genesis tests are registered only in an EVM-enabled build, `nodus/CMakeLists.txt:3868-3888`), and the harness
 scenarios `test_up_v2_birth.sh` / `test_cmt_born_gen8.sh` with `STAGEF_BIRTH_GENERATION=8`
 (`nodus/tests/integration/stagef/README.md`).
 
@@ -1027,6 +1043,26 @@ vote only in `cs.wal`. Therefore:
 ---
 
 ## 2.2 Height-activated parameter (hard fork) — the HF-1 gas price procedure
+
+### A wallet release before a hard fork that changes how the state root is composed
+
+Every hard fork whose rule set changes the composition of the state root (the way the leg roots are joined up to the
+`AppHash`, `dna_v2_state_proof_cp_verify_v9` in `shared/dnac/ledger_roots_v2.h`) needs a **wallet release** (web wallet,
+Connect and extension, one number on every surface) that knows the new composition BEFORE the fork takes effect. The wallet's
+proof check (`nodus/src/client/nodus_state_check.c`, `nodus/src/storage/nodus_storage_assign.c`) knows exactly one rule-set
+generation, `NODUS_SA_RULESET_GEN` (8; "NDS.SYS.v9" and "NDS.STOR.v3", `nodus/src/storage/nodus_storage_assign.h`). The node
+names its generation, and the wallet asks for it before it judges a proof. A wallet that is behind therefore does not take a
+proof of the new shape for a lie: it marks no node, and when an ENTRY node names the newer generation too it shows "Update your
+wallet. The network now uses rules this version does not know." (`UPDATE_WALLET_TEXT`, `web-wallet/src/nodus/update-notice.js`;
+`updateRequired` is set only by an entry node's word, `node-book.js`). A learned node alone cannot cause the notice. Nothing false is accepted, but the wallet is limited
+until it is updated. So the fork procedure below gets one more step:
+
+- **Before the vote is sent**, the wallet release that carries the new composition is out on the three surfaces (the sites at
+  their next opening; the extension only after the store's review, so allow for that time), and the extension and
+  Connect bundles carry the same number as the web wallet.
+- **If the examination of an attack case was finished for this release**, raise `clearNumber` (and `examinedHeight`) in
+  `shared/networks/<network>.json` in the same commit; see `web-wallet/README.md` "The wallet's node list". Never raise them
+  for an unrelated release.
 
 ### Live hard forks — testnet chain `a48d1a785500a1cd…` (genesis 2026-09-30)
 
@@ -2030,15 +2066,74 @@ missing or malformed`, the header is not reaching nodus — stop and fix the pro
 as the proxy's address).
 
 **Capacity.** One node serves at most **256** browser (WebSocket) connections at
-once, Upgrades in progress included; the remaining 768+ of the 1024 client slots
-stay for app clients on 4001. A further browser connection is closed right after
-accept and the log shows `ws: 256 WebSocket connections open, new connection
-refused` — a node that prints this steadily is full, not broken. Per browser
-address the limit is 20 connections; an IPv6 address is counted by its /64
-(`ws: per-IP limit 20 reached for <ip>` names the address that hit it).
+once, Upgrades in progress included (`NODUS_WS_MAX_CONNS`, `nodus_ws.h`); the
+remaining 768+ of the 1024 client slots stay for app clients on 4001. On the client
+port the node does not refuse a newcomer when the 256 (or the 1024) are used: it
+closes one open connection of the same kind (`evict_when_full`, `nodus_server.c`;
+`nodus_tcp.c` `handle_accept_ws`). The longest-connected half of the open
+connections is safe; of the rest, the network group (IPv4 first 16 bits, IPv6 first
+32 bits) with the most connections loses its youngest connection
+(`nodus_tcp.h` "Full pool: which connection to close"). Only when more than 64
+Upgrades are pending, or nothing can be closed, is the newcomer refused, and the log
+then shows `ws: <n> WebSocket connections open, <k> new connection(s) refused since
+the last line` (once per interval) or `ws: <n> upgrades pending, …` — a node that
+prints this steadily is under load, not broken. A wallet treats a closed connection
+as an ordinary drop and connects again. Per browser address the limit is 20
+connections (`NODUS_WS_MAX_CONNS_PER_IP`); an IPv6 address is counted by its /64
+(`ws: per-IP limit 20 reached for <ip>` names the address that hit it). This
+connection limit is separate from the share of one internet address in the
+admission of light blocks, proofs and rows, which counts every IPv6 address as ONE
+address (`ARCHITECTURE.md` §22).
+
+**Announcement to other nodes.** A node whose `nodus.json` has a non-zero `ws_port`
+and an `external_ip` that is exactly a dotted IPv4 address writes
+`wss://<external_ip>:443` into the field `rpc_address` of its NodeInfo in the 4004
+handshake; with no `ws_port`, or an `external_ip` that is not a dotted IPv4 address,
+the field stays empty (`nodus_p2p_host_web_entry_text`, `nodus_p2p_host.c`). Nodes
+that are connected to it hand this on to wallets as `"web": 1` in the answer of
+`dnac_node_addrs` (`messenger/docs/PROTOCOL.md` "Node addresses request"). The text
+is the node's own statement: a node whose certificate failed announces it all the
+same, and a wallet's test of it then fails. It is read by wallets only to order the
+nodes it tests; an older node announces nothing, so "no entry" and "older node"
+cannot be told apart. The same setting reaches the split layout: `nodus-witness`
+builds its host configuration from the same file (`nodus_server_witness_host_config`,
+`nodus/src/server/nodus_server.h`; `nodus/tools/nodus-witness.c`), so the field is
+announced by the process that owns port 4004. When this is rolled out, one node at a
+time as always, look at its 4004 connections before the next node is restarted.
+
+**Installed by the installer (other people's nodes).** `website/install-node.sh` sets
+up this entry itself with the same shape as steps 1 and 2 above, and nothing is typed
+by hand. What it adds, all recorded in the journal `/var/lib/nodus/web-install.record`
+so that `--remove-web` takes away exactly that:
+
+- `"ws_port": 4005` in `/etc/nodus.conf` (an existing node gets it only when the owner
+  says yes or gives `--web`; before the line is written the settings are copied to
+  `/etc/nodus.conf.bak-web`, and the copy goes back if the node does not start with it).
+- The program Caddy from the Caddy project's own signed package source for Debian and
+  Ubuntu (`dl.cloudsmith.io/public/caddy/stable`; key fingerprint
+  `65760C51EDEA2017CEA2CA15155B6D79CA56EA34`, checked before the source is added; an apt
+  rule lets that source deliver the package `caddy` only). The package's own service
+  `caddy` is masked before the installation so that it never opens a port. A version
+  older than 2.11.2 (`WEB_CADDY_MIN`) is refused for the entry.
+- The service `nodus-web` (`nodus/deploy/nodus-web.service`, user `nodus-web`,
+  `/usr/bin/caddy run --config /etc/nodus-web/Caddyfile --adapter caddyfile`), the
+  settings `/etc/nodus-web/Caddyfile` and the certificates in `/var/lib/nodus-web`
+  (`XDG_DATA_HOME`). The Caddyfile is the one above with `default_sni <ip>`,
+  `admin off`, `auto_https disable_redirects`, `protocols h1` (HTTP/1.1 only) and no
+  `trusted_proxies`, so Caddy writes the last `X-Forwarded-For` value itself.
+- When ufw is active and the owner agrees: `ufw allow 443/tcp`.
+
+An existing Caddy, a `/etc/caddy` folder, a Caddy package or service, or any program on
+443 or 4005 makes the script leave the entry out and touch none of it. The certificate
+folder `/var/lib/nodus-web` is deleted by neither an update nor `--remove-web` (Let's
+Encrypt allows five equal certificates in seven days). `nodus-update.sh` works only on
+a source folder in `/opt/dna/nodus` and does not touch `nodus-web`; the installer's own
+update restarts `nodus-web` when its program on disk is newer than the running one.
+Our own nodes keep the Caddy of step 2 and do not use the script. User-facing
+description: `STORAGE_NODE.md` "Browser entry".
 
 **Rollback:** remove `ws_port` (or set it to 0) and restart; the listener is not
-opened and nothing else changes.
+opened and nothing else changes. A node set up by the installer: `--remove-web`.
 
 ---
 

@@ -273,7 +273,8 @@ static int add_once(const nc_ctx_t *ctx, const nc_contact_t *add, size_t n_add,
     nc_contact_t *merged = calloc(cap ? cap : 1, sizeof(*merged));
     if (!merged) { nc_contactlist_clear(&cur); return NC_ERR_INTERNAL; }
     size_t n = 0;
-    bool changed = res->created || (ctx->renew_list && cur.end != 0);
+    bool changed = res->created || ctx->store_again ||
+                   (ctx->renew_list && cur.end != 0);
     for (size_t i = 0; i < cur.count; i++) merged[n++] = cur.items[i];
     for (size_t i = 0; i < n_add; i++) {
         size_t j;

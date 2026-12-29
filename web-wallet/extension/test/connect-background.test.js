@@ -23,7 +23,7 @@ function fixture(options = {}) {
         unread() { return options.unread ?? { count: 42, caughtUp: true }; },
         snapshot() { return { phase: 'open', ownFp: s.detail.client.fp, contacts: [], messages: [] }; },
         async action(name, fields) { s.calls.push({ name, fields }); return options.action ? options.action(s, name, fields) : { accepted: true }; },
-        walletExtension: { nodusSent(detail) { events.push(detail); } },
+        walletExtension: { nodusSent(detail) { events.push(detail); }, nodusLeaving({ reason }) { events.push(`leaving:${index}:${reason}`); } },
       };
       instances.push(s); return s;
     }
@@ -46,6 +46,15 @@ test('one worker session survives UI reads; ready/open for the same client does 
   const before = f.changed;
   f.instances[0].config.onChange();
   assert.equal(f.changed, before, 'Closed session callbacks cannot invalidate the new UI');
+});
+
+test('leaving: the same client connects again; the session stays open and is told why; another client is not meant', async () => {
+  const f = fixture(), client = { fp: 'first' };
+  await f.connect.open({ client });
+  const { epoch } = f.connect.getState();
+  f.connect.leaving({ fp: 'other' }, 'no'); f.connect.leaving(client, 'why'); f.connect.ready(client);
+  assert.deepEqual(f.events, ['open:0', 'leaving:0:why']);
+  assert.equal(f.connect.getState().epoch, epoch); assert.equal(f.instances[0].closed, false); assert.deepEqual(f.instances[0].readyClients, [client]);
 });
 
 // Proves the worker wrapper hands the toolbar badge the open session's own unread value, and the closed value
@@ -157,10 +166,10 @@ test('saved-wallet deletion closes first and serializes counter removal after pe
 test('the memory of the second nodes outlives a reconnect and ends with the lock or with another wallet', async () => {
   const f = fixture(), of = i => f.instances[i].config.secondMemory;
   await f.connect.open({ client: { fingerprint: 'aa' } });
-  of(0).unconfirmed.add('profile'); of(0).barred.add('node');
+  of(0).unconfirmed.set('profile', { seq: '7' }); of(0).barred.add('node');
   f.connect.close();
   await f.connect.open({ client: { fingerprint: 'aa' } });
-  assert.deepEqual([[...of(1).unconfirmed], [...of(1).barred]], [['profile'], ['node']], 'the same wallet, another connection');
+  assert.deepEqual([[...of(1).unconfirmed.keys()], [...of(1).barred]], [['profile'], ['node']], 'the same wallet, another connection');
   f.connect.locked(); assert.equal(f.instances[1].closed, true);
   await f.connect.open({ client: { fingerprint: 'aa' } });
   assert.equal(of(2).unconfirmed.size + of(2).barred.size, 0, 'a lock ends it');

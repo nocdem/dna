@@ -91,9 +91,13 @@ endif()
 # the same option, with the same Release guard, re-added for the hooks
 # above only.
 option(QGP_FAULT_INJECT "Enable test-only fault-injection hooks (test builds only)" OFF)
-if(CMAKE_BUILD_TYPE STREQUAL "Release" AND QGP_FAULT_INJECT)
+# A generator with several configurations (Ninja Multi-Config, Visual Studio)
+# does not read CMAKE_BUILD_TYPE and could still build Release from it.
+get_property(NODUS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(QGP_FAULT_INJECT AND (CMAKE_BUILD_TYPE STREQUAL "Release" OR NODUS_MULTI_CONFIG))
     message(FATAL_ERROR
-        "QGP_FAULT_INJECT must not be set in Release builds — "
+        "QGP_FAULT_INJECT must not be set in Release builds, nor with a "
+        "multi-configuration generator — "
         "the fault hooks would be live in the shipped binary")
 endif()
 if(QGP_FAULT_INJECT)

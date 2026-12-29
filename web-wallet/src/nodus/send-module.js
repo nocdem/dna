@@ -37,7 +37,10 @@ const OCTET = '(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
 const IPV4 = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
 export const NODUS_SEND_MAX_ENDPOINTS = 8;   // nodus/include/nodus/nodus.h NODUS_CLIENT_MAX_SERVERS
 export const NODUS_SEND_MAX_PINS = 64;       // crypto/nodus-send-wasm.c NSW_MAX_PINS
-const MAX_COINS = 100;                       // nodus_types.h NODUS_DNAC_MAX_UTXO_RESULTS
+// nodus/include/nodus/nodus_types.h NODUS_DNAC_MAX_UTXO_RESULTS: the coins of one listing, all of which may be candidates of one
+// payment (the module picks at most 15 of them). test/nodus-coin-limit.test.js compares the two.
+export const NODUS_SEND_MAX_COINS = 1000;
+const MAX_COINS = NODUS_SEND_MAX_COINS;
 const ADDR_HISTORY_MAX_LIMIT = 100;          // nodus/include/nodus/nodus.h NODUS_DNAC_ADDR_HISTORY_MAX_LIMIT
 // The staking ops and their SYSTEM runtime_op (nodus_witness_runtime.h
 // DNA_SYSRULE_STAKE / _DELEGATE / _UNDELEGATE).
@@ -671,7 +674,10 @@ export async function createNodusSendModule(network, { claim = null, evm = null,
     // (plan 5.1 "Choosing"): the old client is gone by then (a failed attempt
     // closes its client), so the module accepts the new list.
     async connectNetwork() {
-      if (attemptNumber++ > 0 && dial?.source?.attempt) setAddresses(checkDialAddresses(await dial.source.attempt()));
+      // The addresses of the first attempt were chosen before this module was loaded: the lock is read again when a learned node is
+      // among them (tick() does the same before every redial).
+      const again = attemptNumber++ > 0 || (dial?.source?.gate !== undefined && dialled.some(a => !a.entry) && !(await dial.source.gate()));
+      if (again && dial?.source?.attempt) setAddresses(checkDialAddresses(await dial.source.attempt()));
       logSockets(dialled);
       const rc = await call('nsw_connect');
       noteAttempt(rc === 0 ? str('nsw_server_fp') : '');

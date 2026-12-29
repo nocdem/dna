@@ -39,6 +39,7 @@ and governing replacement-group decision.
 | **Media Storage** | v1 | Encrypted media attachments in DHT |
 | **Call Signaling** | v1 | PQ VoIP call control over Seal (Faz A) |
 | **Storage rows request** | `dnac_storage_rows` (Nodus 4001) | The committed rows a light storage node verifies its assignment from (Appendix A) |
+| **Node addresses request** | `dnac_node_addrs` (Nodus 4001) | The 4004 address a bonded node announces and whether it announces a browser entry, asked by key hash (Appendix A) |
 | **Storage node reachability check** | channel 0x74 (Nodus 4004), tag `NDS.REACH.v1` | "Can another computer connect back to my port 4004?" and the request for one signed address record (Appendix A) |
 
 ---
@@ -832,6 +833,37 @@ A key that does not belong to the table, or a missing one, is `NODUS_ERR_PROTOCO
 The bytes of tables 1..5 are the leaf preimages of the chain's roots without their tag or prefix byte; the client hashes what it received. Table 6 is answered only to a member of the storage set (set(H) or set(H−E)); any other asker gets `NODUS_ERR_RATE_LIMITED`. Errors: `NODUS_ERR_PROTOCOL_ERROR` (also, from an older node, the fixed text `NODUS_DNAC_UNKNOWN_METHOD_MSG` "unknown DNAC method"), `NODUS_ERR_NOT_FOUND` (table 6: the segment is not published, or a block hash of it is not held — never a part of the list), `NODUS_ERR_RATE_LIMITED`, `NODUS_ERR_INTERNAL_ERROR`.
 
 **What the client checks before it uses a byte** (`nodus_dnac_storage_rows_decode`): `"h"`, `"t"`, `"rows"`, `"more"` each exactly once; `"t"` equals the request's; a whole number of rows; keys strictly ascending and above `"after"`; in tables 5 and 7 every row's fingerprint is one of those asked and the rows ascend (a row left out means "unknown", never "absent": only the trie proof shows absence); numbers inside the ranges of the leaf functions; table 6 exactly 64 × P bytes. Client calls: `nodus_dnac_storage_rows_request_encode`, `nodus_dnac_storage_rows_decode`, `nodus_client_dnac_storage_rows` (`nodus/include/nodus/nodus.h`). Admission: the node keeps a part of its read capacity for members and gives every member its own limit by key (`ARCHITECTURE.md` "Light storage node", fair admission).
+
+### Node addresses request (`dnac_node_addrs`, Nodus 4001)
+
+Added by the wallet node-list work (plan `docs/plans/approved/2026-12-29-wallet-node-list.md` section 7.1). A read-only tier-2 `dnac_*` query: a client that knows which nodes belong to the chain (the verified registry and member rows hold the SHA3-512 hash of each node's key) asks any node where those nodes can be reached. The answer is a hint, not a proof: the key check of the connection decides who is reached (`docs/plans/decisions/2026-09-25-web-wallet-nodus-send-transport.md`), so no signature travels. Wire definition: `nodus/include/nodus/nodus.h` ("dnac_node_addrs"); handler: `nodus_witness_handlers.c` `handle_dnac_node_addrs`.
+
+**Request** (the map of the other `dnac_*` queries with the session token; arguments map `"a"`): `"fps"` exactly once, an array of 1 to 64 byte strings of 64 bytes (`NODUS_DNAC_NODE_ADDRS_MAX_FPS`), strictly ascending. An unknown key is skipped. Anything else (a repeated or missing `"fps"`, a wrong type, 0 or more than 64 entries, an entry that is not 64 bytes, a repeated or descending entry) is `NODUS_ERR_PROTOCOL_ERROR`.
+
+**Response** `"r"`: a map of two keys.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `"h"` | uint | the committed height of the answering node |
+| `"rows"` | array of 0..64 maps | one map for each hash the node can answer, in the order of the request (strictly ascending by `"fp"`) |
+
+Each row is a map of three keys:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `"fp"` | byte string, 64 | one of the hashes asked |
+| `"addr"` | text | `a.b.c.d:port`: the 4004 address of the signed address record the node holds for that key; dotted IPv4, port 1..65535 (at most 21 characters, `NODUS_DNAC_NODE_ADDR_CAP` 24 with the NUL) |
+| `"web"` | uint | 1 when that node's own 4004 handshake announces a browser entry, otherwise 0 |
+
+A hash is **left out** (it is "unknown", never "absent") when it is not in the bonded set (validators and storage-set members), when the node holds no signed record for it, when the record does not name the whole 64-byte hash (the first 32 bytes are only the node's ID on port 4004), or when the record's address is not a public IPv4 address with a port. `"web"` is 1 only when the NodeInfo field `rpc_address` of that node is exactly `wss://` + the IPv4 address of the row + `:443`; a node that is not connected to the answering node, an older node and a node without an entry all read 0, so there is no "has none" (`nodus_p2p_host_node_addr`, `nodus_p2p_host.c`). The answer is at most 64 rows of at most 102 bytes plus the envelope: the handler's buffer is `NODUS_NODE_ADDRS_FRAME_MAX` 6656 bytes.
+
+**Who may ask, and the cost.** Every authenticated session; one unit of the session's budget of 300 units in 10 seconds (`nodus_chain_request_units`, `nodus_server.h`: only `dnac_spend` and `dnac_light_block` cost more). The work of the node is at most 64 look-ups in memory (a binary search of the bonded set and one look-up of the signed record, both by the ID in the hash), one read of the committed height, no signature and no database read of the rows. It is answered on the witness loop, not by the read service.
+
+**Errors:** `NODUS_ERR_PROTOCOL_ERROR` (a malformed request; from an older node also the fixed text `NODUS_DNAC_UNKNOWN_METHOD_MSG` "unknown DNAC method"), `NODUS_ERR_INTERNAL_ERROR` (the committed height is unreadable, or the answer does not fit its buffer).
+
+**What the client checks before it uses a byte** (`nodus_dnac_node_addrs_decode`, strict): `"h"` and `"rows"` each exactly once; every row has `"fp"`, `"addr"` and `"web"` exactly once with the right types; at most as many rows as hashes asked; every row's hash is one of those asked and the rows are in strictly ascending order; the address is a canonical dotted IPv4 with a port of 1..65535 (no leading zero, no space); any `"web"` other than 1 reads as 0; unknown keys are skipped; a failed check refuses the whole answer. The decoder does not judge whether the address is public: the caller checks again. Client calls: `nodus_dnac_node_addrs_request_encode`, `nodus_dnac_node_addrs_decode`, `nodus_client_dnac_node_addrs`, which returns `NODUS_CLIENT_ERR_METHOD_UNSUPPORTED` for a node that answers the unknown-method text (`nodus/include/nodus/nodus.h`).
+
+**Where the announcement comes from.** A node whose settings hold `ws_port` and a dotted IPv4 `external_ip` writes `wss://<external_ip>:443` into `rpc_address` of its NodeInfo in the 4004 handshake; every other node leaves the field empty as before (`nodus_p2p_host_web_entry_text`). The field exists in the reference NodeInfo; nothing else in the handshake changes.
 
 ### Storage node reachability check (Nodus 4004 channel 0x74)
 

@@ -54,13 +54,27 @@ export function updateNoticeOf(compat) {
   return null;
 }
 
+// The notices stand in the page flow at the top. A screen that fills the window (Messages, with the bottom bar over the page) leaves
+// room for them: their height is the page's CSS variable --notice-h, followed when a narrower window wraps the text.
+function keepRoom(doc, box) {
+  const root = doc.documentElement;
+  if (typeof root?.style?.setProperty !== 'function' || typeof doc.querySelectorAll !== 'function') return;
+  const measure = () => {
+    const height = [...doc.querySelectorAll('.update-notice')].reduce((sum, n) => sum + (n.offsetHeight || 0), 0);
+    if (height > 0) root.style.setProperty('--notice-h', `${height}px`); else root.style.removeProperty('--notice-h');
+  };
+  measure();
+  const Observer = doc.defaultView?.ResizeObserver;
+  if (box && Observer) new Observer(measure).observe(box);
+}
+
 // The banner. `doc` the page's document, `reload` what the Reload button
 // does (location.reload in the page). show(notice) replaces what is shown
 // (null removes it); a notice dismissed once (its key) is not shown again.
 export function createUpdateNotice({ doc = globalThis.document, reload = () => globalThis.location.reload() } = {}) {
   const dismissed = new Set();
   let banner = null;
-  function clear() { banner?.remove(); banner = null; }
+  function clear() { if (!banner) return; banner.remove(); banner = null; keepRoom(doc); }
   function show(notice) {
     clear();
     if (!notice || dismissed.has(notice.key)) return;
@@ -99,6 +113,7 @@ export function createUpdateNotice({ doc = globalThis.document, reload = () => g
     box.append(text, details, actions);
     doc.body.prepend(box);
     banner = box;
+    keepRoom(doc, box);
   }
   return { show, clear };
 }
@@ -219,7 +234,7 @@ export function updateNoticeOfNodeList(status) {
 // be made, no node answering). notice: { level, text } from networkNotice (node-book.js) or null. Nothing to click.
 export function createNetworkNotice({ doc = globalThis.document } = {}) {
   let box = null;
-  function clear() { box?.remove(); box = null; }
+  function clear() { if (!box) return; box.remove(); box = null; keepRoom(doc); }
   function show(notice) {
     if (box && notice && box.dataset.level === notice.level && box.firstChild?.textContent === notice.text) return;
     clear();
@@ -234,6 +249,7 @@ export function createNetworkNotice({ doc = globalThis.document } = {}) {
     text.textContent = notice.text;
     box.append(text);
     doc.body.prepend(box);
+    keepRoom(doc, box);
   }
   return { show, clear };
 }

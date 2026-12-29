@@ -485,6 +485,7 @@ export function mountSmartContracts({ panelNode, rootNode }) {
 export const smartContractExtension = {
   nodusReady(detail) { start(detail); },
   nodusClosing() { reset(); },
+  nodusLeaving() { reset(); },
   nodusUnavailable() { reset(); },
   vaultDeleting() { reset(); },
   locked() { reset(); }

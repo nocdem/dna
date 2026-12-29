@@ -150,7 +150,46 @@ test('disconnect: the session closes, the identity stays, nothing goes out meanw
   assert.deepEqual(states, ['identified']); assert.deepEqual(cleared, [7], 'no keepalive without a session'); assert.equal(client.identified, true);
   assert.equal(await client.connectLocal(() => 'local'), 'local');
   await client.connectNetwork(); assert.equal(client.state, 'ready'); assert.equal((await client.balance()).total, '450000000');
+  // what was still waiting for the session goes with it; a local call stays, a call that runs already ends
+  let free; const running = client.connect(() => new Promise(resolve => { free = () => resolve('ran'); })); await new Promise(resolve => setImmediate(resolve));
+  const waits = client.balance(), local = client.connectLocal(() => 'local too'), before = mock.log.filter(x => x === 'balance:start').length;
+  const again = client.disconnect(); await assert.rejects(waits, /not ready/); free();
+  assert.deepEqual([await running, await local], ['ran', 'local too']); await again;
+  assert.equal(mock.log.filter(x => x === 'balance:start').length, before, 'never made'); await client.connectNetwork();
   client.lock(); await assert.rejects(client.disconnect(), /locked/);
+});
+
+// A keepalive that waits in the queue while the client leaves its node goes with the session. It said "the connection is lost" to a
+// client that was leaving on purpose: 'error' instead of 'identified', connectNetwork() refused, and the surface made a new client
+// without the signed payments kept for sending again. Fails on the code before the change (states: identified, error).
+test('disconnect with a keepalive in the queue: the client stays identified and connects again', async () => {
+  const mock = createMockNodusModule(), states = []; let tick;
+  mock.module.disconnect = async () => { mock.log.push('disconnect'); };
+  const client = createNodusClient({ factory: mock.factory, onState: state => states.push(state), setInterval: run => { tick = run; return 7; }, clearInterval() {} });
+  await client.identify({ seed: new Uint8Array(32).fill(5), fingerprint: FINGERPRINT }); await client.connectNetwork(); states.length = 0;
+  let free; const running = client.connect(() => new Promise(resolve => { free = resolve; })); await new Promise(resolve => setImmediate(resolve));
+  tick(); tick();                                           // the first keepalive, and the one after it, behind the call that runs
+  const leaving = client.disconnect(); await new Promise(resolve => setImmediate(resolve)); free(); await running; await leaving;
+  assert.deepEqual(states, ['identified']); await client.connectNetwork(); assert.equal(client.state, 'ready');
+  assert.equal(mock.log.filter(x => x === 'lock').length, 0); client.lock();
+});
+
+// A ready client that lost its connection goes on with the same module: the signed payments it keeps for sending again are only
+// there (plan 6.4 point 5). Fails on the code before the change: disconnect() did nothing in 'error' and the wallet made a new client.
+test('disconnect after a lost connection: the same module connects again; a call that never returns locks the client', async () => {
+  const mock = createMockNodusModule(), timers = [];
+  mock.module.disconnect = async () => { mock.log.push('disconnect'); };
+  let failing = false; const tick = mock.module.tick; mock.module.tick = async () => { if (failing) throw new Error('not ready'); return tick?.call(mock.module); };
+  const client = createNodusClient({ factory: mock.factory, setInterval: () => 7, clearInterval() {}, setTimeout: (run, ms) => { timers.push({ run, ms }); return timers.length; }, clearTimeout() {} });
+  assert.equal(client.reusable, false, 'nothing opened yet');
+  await client.identify({ seed: new Uint8Array(32).fill(5), fingerprint: FINGERPRINT }); await client.connectNetwork();
+  failing = true; assert.equal(await client.checkLiveness(), 'failed'); assert.equal(client.state, 'error'); assert.equal(client.reusable, true);
+  failing = false; await client.disconnect(); assert.equal(client.state, 'identified'); assert.ok(mock.log.includes('disconnect'));
+  await client.connectNetwork(); assert.equal(client.state, 'ready'); assert.equal(mock.log.filter(x => x === 'lock').length, 0, 'never locked: what the module keeps is still there');
+  // the queue is held by a call that never returns
+  void client.connect(() => new Promise(() => {})).catch(() => {}); await new Promise(resolve => setImmediate(resolve));
+  const stuck = client.disconnect(); stuck.catch(() => {}); timers.at(-1).run();
+  await assert.rejects(stuck, error => error.timedOut === true); assert.equal(client.state, 'locked'); assert.equal(client.reusable, false);
 });
 
 // LOCAL FIRST (identify / connectNetwork): the client's state machine.

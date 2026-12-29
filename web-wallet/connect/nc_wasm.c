@@ -582,7 +582,8 @@ static bool first_begin(int first_ok) {
  *              seen or signed, decimal, "" or "0" = none (plan 4.10 item 2).
  *   renew_list 1 when the own contact list read last has less than 10 days
  *              left: the next nc_contacts_add stores the union again even
- *              when it holds nothing new (plan 7.3, L10).
+ *              when it holds nothing new (plan 7.3, L10). 2: it is stored
+ *              again whenever it ends (nc_core.h store_again).
  * @return 0, or -1 (nc_error). */
 int nc_own_set(int named, const char *floor_dec, int renew_list) {
     uint64_t f = 0;
@@ -591,6 +592,7 @@ int nc_own_set(int named, const char *floor_dec, int renew_list) {
     g_ctx.named = named ? true : false;
     g_ctx.profile_floor = f;
     g_ctx.renew_list = renew_list ? true : false;
+    g_ctx.store_again = renew_list == 2;
     return 0;
 }
 
@@ -2490,6 +2492,23 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
     return nc_end(set_result(o));
 }
 
+/* A row FOUND at the address, against the bytes to be stored: the status, or
+ * NULL when it may be replaced (an older head, or a row that is no head of
+ * this group). */
+static const char *group_found(int purpose, const nc_row_t *f, const uint8_t *val,
+                               size_t vl, const nc_group_head_t *mine,
+                               const uint8_t *gid, const uint8_t *own) {
+    nc_group_head_t found;
+    if (f->data_len == vl && memcmp(f->data, val, vl) == 0) return "unchanged";
+    if (purpose != NC_GROUP_PURPOSE_HEAD) return "conflict";
+    if (nc_group_head_verify(f->data, f->data_len, g_keys.id.pk.bytes, gid, own,
+                             &found) != NC_GROUP_HEAD_OK || found.v < mine->v)
+        return NULL;
+    if (found.v > mine->v) return "stale";
+    return memcmp(found.kp_digest, mine->kp_digest, NC_GROUP_DIGEST_LEN) == 0
+               ? "unchanged" : "conflict";
+}
+
 /* The owner publishes its HEAD (1), key packet (2) or record (3) of a
  * version: the value is in the heap input buffer (nc_group_in_alloc —
  * a packet of 64 members is 107,795 B). Owner = the session. The bytes are
@@ -2513,20 +2532,27 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
  * version of a new group and nobody has confirmed that nothing is there: an
  * EMPTY read answers "empty" and writes nothing, 2 = the first version, and
  * two nodes of different owners said "does not exist" (src/connect/
- * second-nodes.js): an EMPTY read is stored as in 0.
+ * second-nodes.js): an EMPTY read is stored as in 0. 3 = as 2, and the same
+ * bytes are stored again where they are already: a first version that two other
+ * nodes did not find is stored once more through the next main session before it
+ * is read back. The bytes of a version 1 given with 0 are treated as 1: the
+ * permission is never assumed.
  * The group's own checks of the head's version and digest above are kept
  * unchanged (plan 4.10, item 3). Result { status: published | unchanged |
- * wait | stale | conflict | no_name | failed, outcome, why, put }. "no_name":
+ * wait | empty | stale | conflict | no_name | failed, outcome, why, put }. "no_name":
  * the page did not give a chain name for this identity (nc_own_set), so
  * nothing was written. The old "taken" does not exist: the key is the
- * owner's own. */
+ * owner's own. A store the holders refuse as STALE is read once more and judged
+ * like the first read: "stale" is said only of a verified head of a higher
+ * version, "unchanged" of the same bytes; where the older head is still shown
+ * the answer is "wait". */
 int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
                  const char *x_dec, int first) {
     size_t vl;
     uint8_t *val = in_take(&vl);
     if (nc_begin() != 0) { in_free(val, vl); return -1; }
     if (session_ok() != 0) { in_free(val, vl); return nc_end(-1); }
-    if (first < 0 || first > 2) { in_free(val, vl); return nc_end(fail("Invalid group write.")); }
+    if (first < 0 || first > 3) { in_free(val, vl); return nc_end(fail("Invalid group write.")); }
     uint8_t gid[NC_GROUP_ID_LEN];
     uint64_t x;
     nc_addr_t addr;
@@ -2564,32 +2590,25 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
         return nc_end(fail("These group bytes do not belong at this address: nothing was published."));
     }
 
+    /* version 1 is the first record of a new group whatever the page says of
+     * it: only `first` 2 creates it */
+    const bool version_1 = (purpose == NC_GROUP_PURPOSE_HEAD ? (uint64_t)mine.v : x) == 1;
+
     nc_read_t raw;
     nc_read_one(&g_ctx, &addr, &raw);
     const char *status = NULL;
     bool put = false;
     if (raw.outcome == NC_UNREADABLE) {
         status = "wait";
-    } else if (raw.outcome == NC_EMPTY && first == 1) {
+    } else if (raw.outcome == NC_EMPTY && (first == 1 || (first == 0 && version_1))) {
         status = "empty";                        /* the first version: nothing is created yet */
     } else if (raw.outcome == NC_FOUND && raw.value) {
         const nc_row_t *f = raw.value;
-        if (f->data_len == vl && memcmp(f->data, val, vl) == 0) {
-            status = "unchanged";
-        } else if (purpose == NC_GROUP_PURPOSE_HEAD) {
-            nc_group_head_t found;
-            if (nc_group_head_verify(f->data, f->data_len, g_keys.id.pk.bytes, gid, own, &found) ==
-                NC_GROUP_HEAD_OK) {
-                if (found.v > mine.v) status = "stale";
-                else if (found.v == mine.v)
-                    status = memcmp(found.kp_digest, mine.kp_digest, NC_GROUP_DIGEST_LEN) == 0
-                             ? "unchanged" : "conflict";
-                else put = true;
-            } else {
-                put = true;                      /* own row, not a HEAD of this group */
-            }
-        } else {
-            status = "conflict";
+        status = group_found(purpose, f, val, vl, &mine, gid, own);
+        put = !status;
+        if (first == 3 && f->data_len == vl && memcmp(f->data, val, vl) == 0) {
+            status = NULL;                       /* the same bytes once more */
+            put = true;
         }
     } else {
         put = true;                              /* empty */
@@ -2610,10 +2629,12 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
             nc_read_t again;
             nc_read_one(&g_ctx, &addr, &again);
             if (again.outcome == NC_FOUND && again.value) {
-                /* group code's own checks stay: a HEAD or any record that
-                 * another device of this owner wrote meanwhile is not
-                 * overwritten blindly — it is reported as stale */
-                status = purpose == NC_GROUP_PURPOSE_HEAD ? "stale" : "conflict";
+                /* group code's own checks stay: what another device of this
+                 * owner wrote meanwhile is not overwritten blindly. The older
+                 * head shown again says only that the newer row was not read:
+                 * nothing is decided on it */
+                status = group_found(purpose, again.value, val, vl, &mine, gid, own);
+                if (!status) status = "wait";
             } else {
                 status = "failed";
             }

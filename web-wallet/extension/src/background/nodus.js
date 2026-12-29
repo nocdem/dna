@@ -35,7 +35,7 @@ import { SWAP_PAYMENT_APPROVAL } from '../constants/swap.js';
 // module queue live in the background. No secret or signed envelope enters UI state.
 // The nodes the wallet came with that a browser can reach (other nodes for a question to the second session).
 const builtInWebNodes = () => NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin }));
-export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged, createList = createNodeList, proofClock }) {
+export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onClientLeaving, onSent, onStateChanged, onActivityChanged, createList = createNodeList, proofClock }) {
   let session, nextReview = 0, writes = Promise.resolve();
   const log = createSessionLog();
   const closedClients = new WeakSet();
@@ -208,9 +208,36 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       reservations: () => s.rows.filter(row => row.chain === 'nodus' && row.address === s.addresses.nodus && !terminal(row.status)
         && !adapter.isClaimRow(row) && (row.kind === 'evm' || (row.kind === undefined && row.to === s.addresses.nodus))) });
   }
+  // What is built on one connection ends with it: open reviews, the shared vaults, the contract account.
+  function endConnectionParts(s) {
+    s.contractAccount = null;
+    sharedVaults.lock();
+    for (const review of s.reviews.values()) review.cancel(); s.reviews.clear();
+  }
+  // THE SAME CLIENT GOES ON, as in src/app.js connectAgain: its module keeps the signed payments that may have to be sent again
+  // (plan 6.4 point 5, 9.1 step 6), and a new client would not have them. A client that lost its connection, or that leaves a node
+  // which gave a false answer, closes its session and connects again itself; Messages stays open. A new client (reconnect) is made
+  // only when this one locked itself or cannot do it.
+  async function connectAgain(s, client) {
+    const now = () => session === s && s.client === client && !s.abort.signal.aborted && !lockCoordinator.isLocked;
+    if (!now()) return;
+    endConnectionParts(s);
+    try { await client.disconnect(); }
+    catch { if (now() && client.state !== 'locked') void reconnect(s); return; }   // 'locked': onState has seen to it
+    await connectIdentified(s, client);
+  }
+  function leaveNode(s) {
+    const client = s.client;
+    if (session !== s || client?.state !== 'ready') return;
+    if (!client.reusable) { client.lock(); return; }
+    s.stopTracking?.(); s.stopTracking = undefined;
+    stopQuarantineTimer(s);
+    onClientLeaving?.(client, 'Connecting to another Nodus node…');
+    void connectAgain(s, client);
+  }
   function newClient(s) {
     s.connection = (s.connection ?? 0) + 1;
-    let previous = 'idle', wasReady = false;
+    let previous = 'idle', wasReady = false, proofs;
     const client = createNodusClient({ factory, steps: stepLog(log, 'net', () => s.retries + 1, NODUS_CONNECT_BOUND_MS),
       onBeforeLock() {
         if (session === s && s.client === client) closeConnect(client);
@@ -218,12 +245,13 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       onState(state, why) {
         log.log('net', `client state ${previous} → ${state}`, { error: state === 'error' }); previous = state;
         if (session !== s || s.client !== client) return;
-        if (state === 'error' || state === 'locked') closeConnect(client);
+        const same = state === 'error' && client.reusable;
+        if ((state === 'error' && !same) || state === 'locked') closeConnect(client);
         if (state === 'ready') {
           wasReady = true; s.retries = 0; makeAccount(s); onClient?.(client);
           // Payments are ended by proof, never by the connected node's word (plan 9.1); the same client tells the send
           // builder which height was verified and how many payments wait for their check (adapter prepare).
-          s.proofs = createPaymentProofs({
+          s.proofs = proofs ??= createPaymentProofs({
             client, get address() { return s.addresses.nodus; }, get nodeList() { return s.nodeList; }, book: s.coinBook,
             alternates: builtInWebNodes,
             webNodes: () => s.nodeList?.webNodes?.() ?? builtInWebNodes(),
@@ -259,7 +287,8 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
           s.stopTracking?.(); s.stopTracking = undefined;
           stopQuarantineTimer(s);
           if (why?.error) log.log('net', why.error, { error: true });
-          scheduleRetry(s);
+          if (same) onClientLeaving?.(client, 'The connection to the Nodus network was lost. Reconnecting by itself…');
+          scheduleRetry(s, same ? () => connectAgain(s, client) : undefined);
         }
         changed(s);
       } });
@@ -293,9 +322,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       const previous = s.client;
       closeConnect(previous);
       s.client = undefined; previous?.lock();
-      s.contractAccount = null;
-      sharedVaults.lock();
-      for (const review of s.reviews.values()) review.cancel(); s.reviews.clear();
+      endConnectionParts(s);
       const client = s.client = newClient(s);
       seed = nodusSigningSeed(getWords());
       await client.identify({ seed, fingerprint: s.addresses.nodus }); current(s);
@@ -325,7 +352,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
       // from the state this publishes
       onChange: () => { if (sendingWaits(s.nodeList?.status())) closeOpenReviews(s); changed(s); },
       onLocked: ({ recycle }) => { if (recycle && session === s && s.client) s.client.lock(); },
-      onLeave: () => { if (session === s && s.client) s.client.lock(); },
+      onLeave: () => leaveNode(s),
     });
     void s.nodeList.start();
     s.client = newClient(s);

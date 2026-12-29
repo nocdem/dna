@@ -50,14 +50,24 @@
 //      The plan leaves open what an owner without a name does (nc_wasm.c
 //      group_end_ok): that this answers "no_name" is what the module does
 //      today, not a plan word;
-//  11. an address nobody wrote is "empty": a profile of a random fingerprint.
+//  11. an address nobody wrote is "empty": a profile of a random fingerprint;
+//  12. a first record needs the page's permission (plan 2026-12-29-wallet-node-list 6.8), although the three wallets here were
+//      opened with words made in this run ("fresh"): 1a, before step 1, a first profile and a first contact list without it answer
+//      "wait" and store nothing (B reads "empty"); 10a, a group record asked in the mode of a first version answers "empty";
+//  13. leaving a node with the same identity (nsw_disconnect, then nsw_connect): a read in between fails, afterwards A has the same
+//      address, reads its own profile and list, and changes its profile again, which B reads;
+//  14. a list is stored again whatever it holds (ownSet storeAgain; plan 6.8, after two other nodes did not find it): the same entries
+//      are "unchanged" without it, "published" under a higher number with it, and read back the same;
+//  15. (only with NODUS_TEST_FUND) A gets a chain name on the test chain, and then its group's first version: record, key packet and
+//      head are stored with the permission and read by B byte for byte; the same bytes are "unchanged" as a later version and
+//      "published" once more with 'again'; the head of version 2 replaces that of version 1, after which version 1 is "stale".
 //
 // What it does NOT show (stated, not assumed):
-//   - Head, key packet and record of a group are NOT shown stored and read:
-//     they have no end and need a chain name (step 10), and a test identity
-//     has none. The day bucket (step 8) is the group part that works without
-//     one. Nothing here sets `ownSet({ named: true })`: a name the chain does
-//     not hold would be a claim the module's writes would then sign.
+//   - Without NODUS_TEST_FUND, head, key packet and record of a group are NOT
+//     shown stored and read: they have no end and need a chain name (step 10),
+//     and a test identity has none. The day bucket (step 8) is the group part
+//     that works without one. `ownSet({ named: true })` is set only in step 15,
+//     after the chain holds the name.
 //   - It does not show the extension's service worker or the wallet's own
 //     page: the page context only (as browser-nodus-caddy.js).
 //   - The node answers one client; the replication to other nodes is
@@ -88,6 +98,10 @@
 // (the nodus-cli binary), NODUS_TEST_CLI_SERVER (the node's client address),
 // NODUS_TEST_CLI_PORT (optional) and NODUS_TEST_CLI_IDENTITY (an identity
 // directory); without them those checks are counted and the run ends NOT RUN.
+// NODUS_TEST_FUND (step 15; the chain must have chain names, e.g. STAGEF_BIRTH_GENERATION=8): a shell command that pays coins to an address of the test
+// chain, called with <address> <raw amount> <count> (stagef: `bash tests/
+// test_wallet_node_list.sh ctl fund`); without it step 15 is left out and the
+// last line says so.
 // Exit 0 = passed, 1 = failed, 2 = NOT RUN (a missing prerequisite is missing
 // coverage, never a pass).
 // Leaves behind: records of the generated identities on the cluster
@@ -204,15 +218,23 @@ const revive = v => v && typeof v === 'object' && typeof v.__hex === 'string' ? 
   : v;
 let core = null;
 window.up = async (network, seedHex, wordsText) => {
-  const mod = await createNodusSendModule(network, { startIndex: 0 });
+  const mod = window.mod = await createNodusSendModule(network, { startIndex: 0 });
   const { fingerprint } = await mod.identify({ seed: fromHex(seedHex) });
   await mod.connectNetwork();
+  window.leave = () => mod.disconnect();
+  window.again = () => mod.connectNetwork();
+  window.at = () => mod.serverFingerprint();
   let queue = Promise.resolve();
   const serial = run => { const p = queue.then(() => mod.connect(run)); queue = p.catch(() => {}); return p; };
   core = createNodusConnectCore({ nodus: { localConnectable: true, fingerprint, connect: serial, connectLocal: serial, connectSync: run => mod.connectSync(run) } });
   const unlocked = await core.unlock({ words: new TextEncoder().encode(wordsText), fresh: true });
   if (unlocked.fingerprint !== fingerprint) throw new Error('the core derived another address than the module');
   return fingerprint;
+};
+window.register = async name => {
+  const { coins } = await mod.list(), { tip } = await mod.rulesetInfo();
+  const built = await mod.nameBuild({ name, expiryHeight: String(BigInt(tip) + 90n), expiryBase: tip, coins: coins.map(({ nullifier, amount }) => ({ nullifier, amount })) });
+  return mod.submit({ envelope: built.envelope });
 };
 window.run = async (method, args) => await core[method](...args.map(revive));
 window.ready = true;
@@ -273,6 +295,16 @@ try {
   assert.match(fpA, /^[0-9a-f]{128}$/); assert.match(fpB, /^[0-9a-f]{128}$/); assert.match(fpC, /^[0-9a-f]{128}$/);
   assert.notEqual(fpA, fpB); assert.notEqual(fpA, fpC);
   step(`three identities unlocked through Caddy: ${fpA.slice(0, 12)}…, ${fpB.slice(0, 12)}… and ${fpC.slice(0, 12)}…`);
+
+  // 1a. (point 12) nothing is created without the permission, whatever the words were
+  const refused = await A('profileUpdate', { bio: 'never stored' }, { firstOk: false });
+  assert.equal(refused.status, 'wait', `a first profile without the permission: ${JSON.stringify(refused)}`);
+  assert.equal((await B('profileGet', fpA)).outcome, 'empty', 'nothing was stored');
+  const refusedList = await A('contactsAdd', [{ fp: fpB }], { firstOk: false });
+  assert.equal(refusedList.status, 'wait', `a first contact list without the permission: ${JSON.stringify(refusedList)}`);
+  assert.equal(refusedList.outcome, 'empty');
+  assert.equal((await A('contactsGet')).outcome, 'empty', 'no list was stored');
+  step('1a without the permission no first profile and no first contact list is created');
 
   // 1. first profile, created and read from the other side
   const created = await A('profileUpdate', { bio: 'first bio of A' }, { firstOk: true });
@@ -463,7 +495,11 @@ try {
 
   // 10. no chain name: no group record
   const headNew = await A('groupHeadNew', { gid: g.group_id, v: '1', digest: 'ab'.repeat(64), issued: tsMs });
-  const put = await A('groupPut', { purpose: 'head', gid: g.group_id, secret: g.addr_secret, x: '0', value: { __hex: headNew.head } });
+  const later = await A('groupPut', { purpose: 'head', gid: g.group_id, secret: g.addr_secret, x: '0', value: { __hex: headNew.head } });
+  assert.equal(later.status, 'empty', `10a a version 1 given as a later one: ${JSON.stringify(later)}`);
+  const ask = await A('groupPut', { purpose: 'head', gid: g.group_id, secret: g.addr_secret, x: '0', value: { __hex: headNew.head }, first: 'ask' });
+  assert.equal(ask.status, 'empty', `10a a first group record that is only asked for: ${JSON.stringify(ask)}`);
+  const put = await A('groupPut', { purpose: 'head', gid: g.group_id, secret: g.addr_secret, x: '0', value: { __hex: headNew.head }, first: 'allowed' });
   assert.equal(put.status, 'no_name', `a group head without a chain name: ${JSON.stringify(put)}`);
   for (const [who, run] of [['A', A], ['B', B]]) {
     const head = await run('groupGet', { purpose: 'head', gid: g.group_id, secret: g.addr_secret, x: '0', owner: fpA });
@@ -477,10 +513,80 @@ try {
   assert.equal(nothing.outcome, 'empty', `the profile of a fingerprint nobody wrote: ${JSON.stringify(nothing)}`);
   step('11 an address nobody wrote reads "empty" (a whole cluster answered)');
 
+  // 13. the session leaves its node and connects again: the same identity, the same module
+  const before = await tabA.evaluate(() => window.at());
+  assert.equal(before, nodeFp);
+  await tabA.evaluate(() => window.leave());
+  await assert.rejects(A('profileGet', fpA), 'no read without a session');
+  await tabA.evaluate(() => window.again());
+  assert.equal(await tabA.evaluate(() => window.at()), nodeFp);
+  const mine = await A('profileGet', fpA);
+  assert.equal(mine.outcome, 'found', `A's own profile after leaving: ${JSON.stringify(mine)}`);
+  assert.equal(mine.profile.bio, 'second bio of A');
+  assert.equal((await A('contactsGet')).contacts.length, 2, 'and its list');
+  assert.equal((await A('profileUpdate', { bio: 'third bio of A' })).status, 'published');
+  assert.equal((await B('profileGet', fpA)).profile.bio, 'third bio of A', 'what it signs is still A\'s');
+  step('13 the session left its node and came back with the same identity: reads and writes go on');
+
+  // 14. the own list stored again whatever it holds
+  const heldList = await A('contactsGet'), entry = [{ fp: fpB, salt: S }];
+  assert.equal((await A('contactsAdd', entry)).status, 'unchanged', 'nothing new: not stored');
+  await A('ownSet', { storeAgain: true });
+  const relisted = await A('contactsAdd', entry); await A('ownSet', {});
+  assert.equal(relisted.status, 'published', `the list stored again: ${JSON.stringify(relisted)}`);
+  const list3 = await A('contactsGet');
+  assert.ok(BigInt(list3.seq) > BigInt(heldList.seq), 'under a higher number');
+  assert.deepEqual(list3.contacts.map(c => c.fp).sort(), heldList.contacts.map(c => c.fp).sort());
+  assert.equal((await A('contactsAdd', entry)).status, 'unchanged', 'only for that one call');
+  step('14 the contact list is stored again whatever it holds, with the same entries under a higher number');
+
+  // 15. a group of an identity that has a chain name
+  const fund = need('NODUS_TEST_FUND');
+  if (fund) {
+    const untilBlocks = async (what, read, blocks = 10) => {
+      const tipOf = async () => Number(await tabA.evaluate(async () => (await window.mod.rulesetInfo()).tip)), start = await tipOf();
+      for (;;) { const value = await read(); if (value) return value; assert.ok(await tipOf() < start + blocks, `${what}: not within ${blocks} blocks`); await delay(1000); }
+    };
+    const price = BigInt(await tabA.evaluate(async () => (await window.mod.namePrices()).prices[3]));
+    const paid = spawnSync('bash', ['-c', `${fund} "$@"`, 'fund', fpA, String(price + 1000000000n), '1'], { encoding: 'utf8' });
+    assert.equal(paid.status, 0, `the funding command: ${paid.stdout}${paid.stderr}`.slice(-600));
+    await untilBlocks('the coin of A', () => tabA.evaluate(async () => (await window.mod.list()).coins.length > 0));
+    const name = `trial${[...randomBytes(6)].map(b => String.fromCharCode(97 + (b % 26))).join('')}`;
+    await tabA.evaluate(n => window.register(n), name);
+    await untilBlocks('the name of A', () => tabA.evaluate(async owner => (await window.mod.nameOf({ owner })).found, fpA));
+    await A('ownSet', { named: true });
+    const G = await A('groupRandom'), gid = G.group_id, key = G.group_key, issued = String(Date.now());
+    const salt = await A('groupSalt', gid, key, '1');
+    const first = async () => {
+      const v = '1';
+      const rec = await A('groupRecordNew', { gid, v, key, name: 'Trial group', members: [fpA], created: issued });
+      const kp = await A('groupKpNew', { gid, v, prev: '', rdigest: rec.digest, issued, key, members: [fpA] });
+      const made = await A('groupHeadNew', { gid, v, digest: kp.digest, issued });
+      return [{ purpose: 'record', secret: salt, x: v, hex: rec.record }, { purpose: 'packet', secret: G.addr_secret, x: v, hex: kp.packet }, { purpose: 'head', secret: G.addr_secret, x: '0', hex: made.head }];
+    };
+    const put = (part, mode) => A('groupPut', { purpose: part.purpose, gid, secret: part.secret, x: part.x, value: { __hex: part.hex }, ...(mode ? { first: mode } : {}) });
+    const parts = await first();
+    for (const part of parts) {
+      assert.equal((await put(part, 'ask')).status, 'empty', `${part.purpose}: only asked for`);
+      const stored = await put(part, 'allowed'); assert.equal(stored.status, 'published', `${part.purpose}: ${JSON.stringify(stored)}`);
+      const read = await B('groupGet', { purpose: part.purpose, gid, secret: part.secret, x: part.x, owner: fpA });
+      assert.equal(read.outcome, 'found', `B reads the ${part.purpose}: ${JSON.stringify(read).slice(0, 200)}`); assert.equal(read.data, part.hex, 'byte for byte');
+      assert.equal((await put(part)).status, 'unchanged', `${part.purpose}: the same bytes are there`);
+      const again = await put(part, 'again'); assert.equal(again.status, 'published', `${part.purpose} once more: ${JSON.stringify(again)}`);
+      assert.ok(BigInt(again.put.seq) > BigInt(stored.put.seq), 'under a higher number');
+      assert.equal((await B('groupGet', { purpose: part.purpose, gid, secret: part.secret, x: part.x, owner: fpA })).data, part.hex);
+    }
+    const head2 = { ...parts[2], hex: (await A('groupHeadNew', { gid, v: '2', digest: 'ab'.repeat(64), issued })).head };      // the head alone decides here
+    assert.equal((await put(head2)).status, 'published', 'the head of version 2 replaces that of version 1');
+    for (const mode of [undefined, 'again']) assert.equal((await put(parts[2], mode)).status, 'stale', 'version 1 never replaces it');
+    assert.equal((await A('groupHeadRead', { head: (await B('groupGet', { purpose: 'head', gid, secret: G.addr_secret, x: '0', owner: fpA })).data, owner: fpA, gid })).v, '2');
+    step(`15 A has the chain name ${name}: record, packet and head of a new group are stored, read by B, stored once more, and an older head never comes back`);
+  }
+
   if (rawSkipped) {
     console.log(`NOT RUN: ${rawSkipped} raw-byte check(s) of steps 3, 3c and 4 need NODUS_TEST_CLI, NODUS_TEST_CLI_SERVER (and optionally NODUS_TEST_CLI_PORT) and NODUS_TEST_CLI_IDENTITY (nodus-cli, the node's client address, an identity directory). Every other step passed.`);
     notRun = true;
-  } else console.log('PASS browser-connect-node (page context only; one node; no chain name, so no group head, key packet or record)');
+  } else console.log(`PASS browser-connect-node (page context only; one node${fund ? '' : '; no NODUS_TEST_FUND, so no chain name and no group head, key packet or record'})`);
 } catch (error) {
   failed = true;
   console.error('FAIL browser-connect-node:', error && error.stack || error);

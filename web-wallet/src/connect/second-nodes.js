@@ -34,7 +34,7 @@ export const READ_GAP_MS = 4000;            // between two reads of the same nod
 // The one setting a test of the whole page may change (test/connect-first-record.test.js sets the gap to 0 so that reading back
 // does not wait real seconds); the wallet never does.
 export const timing = { readGapMs: READ_GAP_MS };
-export const BACK_ROUNDS = 2;               // read-back rounds with a random draw; then the way out (two of ours)
+export const BACK_ROUNDS = 2;               // times a record is read back at a random draw (each after a store of its own); then the way out (two of ours)
 
 // What the user reads (plan 6.8). Short, for people who know nothing technical.
 export const SECOND_TEXTS = Object.freeze({
@@ -50,10 +50,12 @@ export const SECOND_TEXTS = Object.freeze({
 // session there) so that it outlives a reconnect of the main session; it ends with the lock (`clear`).
 //   notFound     pin -> times of "not found" (ms), for the stored record being read back
 //   barred       pins not drawn again in this opening
-//   unconfirmed  the first records ('profile', 'list') a node was asked to store and that two nodes have not returned yet: while
-//                one is in it, the connected node's "found" is not enough, it is read back first
+//   unconfirmed  the first records a node was asked to store and that two nodes have not returned yet: 'profile' -> { seq, round },
+//                'list' -> { seq, contacts, round } (round: the count of `rounds` when it was last stored). While one is in it, the connected node's "found" is not enough, it is read back first
+//   groups       the same for the first version of a group: gid -> its three steps (src/connect/groups/engine.js)
+//   rounds       how often a record was read back without being confirmed ('profile', 'list', 'group:<gid>')
 export function createSecondMemory() {
-  const memory = { notFound: new Map(), barred: new Set(), unconfirmed: new Set() };
+  const memory = { notFound: new Map(), barred: new Set(), unconfirmed: new Map(), groups: new Map(), rounds: new Map() };
   return Object.freeze({ ...memory, clear() { for (const kept of Object.values(memory)) kept.clear(); } });
 }
 
@@ -69,7 +71,7 @@ export function createSecondNodes({ client, now = () => Date.now(), after = glob
   if (!client || typeof client.withSecond !== 'function') throw new Error('A second connection is needed.');
   const note = (line, error = false) => { try { log(line, { error }); } catch { /* the log only records */ } };
   const sleep = ms => new Promise(resolve => { after(resolve, ms); });
-  const { notFound, barred } = memory;
+  const { notFound, barred, rounds } = memory;
   const verifier = () => client.verifier ?? null;
   const mainPin = () => { try { return client.serverFingerprint?.() ?? ''; } catch { return ''; } };
 
@@ -101,12 +103,12 @@ export function createSecondNodes({ client, now = () => Date.now(), after = glob
   // answered, and its answer says the round has failed). -> { answers: [{ node, answer }], complete, stopped }.
   async function gather({ read, judge, places = 2, ours = false, ask = askOne }) {
     const begun = now();
-    const skip = new Set(barred);
+    const skip = new Set(barred), asked = new Set();
     const answers = [];
     let failed = 0, out = ours;
     const main = mainPin();
     const take = async node => {
-      skip.add(node.pin);
+      skip.add(node.pin); asked.add(node.pin);
       const answer = await ask(node, read);
       const verdict = answer === null ? 'replace' : judge(node, answer);
       if (verdict === 'take') answers.push({ node, answer });
@@ -124,9 +126,11 @@ export function createSecondNodes({ client, now = () => Date.now(), after = glob
     }
     if (answers.length < places && live()) {
       // the way out: the missing places are taken by different nodes of ours
-      for (const node of oursOf({ main, skip: [...skip], count: places + OTHERS_MAX })) {
+      // (those that did not find a record before come last: when there is no other of ours, they are asked again)
+      const fresh = oursOf({ main, skip: [...skip], count: places + OTHERS_MAX }), before = oursOf({ main, skip: [...asked], count: places + OTHERS_MAX });
+      for (const node of [...fresh, ...before]) {
         if (answers.length >= places || !live()) break;
-        if (skip.has(node.pin)) continue;
+        if (asked.has(node.pin)) continue;
         if (await take(node) === 'stop') return { answers, complete: false, stopped: true };
       }
     }
@@ -146,43 +150,46 @@ export function createSecondNodes({ client, now = () => Date.now(), after = glob
     //    { create: false, unchecked: true }   fewer than two valid answers
     async beforeCreating(read) {
       const out = await gather({ read, judge: (node, answer) => (answered(answer) ? 'take' : 'replace') });
-      if (!out.complete) { note('second opinion: fewer than two valid answers; nothing is created', true); return { create: false, unchecked: true }; }
       const via = out.answers.map(a => ({ pin: a.node.pin, ours: a.node.ours === true, outcome: a.answer.outcome }));
+      // one node that has it is enough to know that the connected one was wrong, with or without a second answer
       const has = out.answers.find(a => a.answer.outcome === 'found');
       if (has) { note('second opinion: the record exists at another node; nothing is created', true); return { create: false, found: has.answer, via }; }
+      if (!out.complete) { note('second opinion: fewer than two valid answers; nothing is created', true); return { create: false, unchecked: true }; }
       note(`second opinion: both nodes say it does not exist (${via.map(v => v.pin.slice(0, 8)).join(', ')}${via.every(v => v.ours) ? '; both are ours' : ''})`);
       return { create: true, via };
     },
 
     // After a first record was stored. `read(session)` asks for it; `has(answer)` says the answer is this record (right
-    // signer, this version or a newer valid one, whole content). Reading back is ROUNDS: BACK_ROUNDS with a random draw,
-    // then two of ours. A node that does not find it is asked NOT_FOUND_TIMES times; if all say "not found" within
-    // NOT_FOUND_WINDOW_MS it is not drawn again in this opening and the round has failed. -> { saved: true } | { saved: false }
-    async readBack({ read, has }) {
-      for (let round = 0; round <= BACK_ROUNDS && live(); round++) {
-        const out = await gather({
-          read, places: 2, ours: round === BACK_ROUNDS,
-          // a node that could not be asked is replaced; one that was asked and does not find the record fails the round
-          judge: (node, answer) => (answer.has === true ? 'take' : answer.missing === true ? 'stop' : 'replace'),
-          ask: async (node, readOnce) => {
-            // the same node is read again while it does not find the record; every time the second session stays open
-            for (let time = 1; time <= NOT_FOUND_TIMES; time++) {
-              const answer = await askOne(node, readOnce, { keep: true });
-              if (answer === null || !answered(answer)) return null;
-              if (answer.outcome === 'found' && has(answer)) return { outcome: 'found', has: true };
-              const times = (notFound.get(node.pin) ?? []).filter(at => now() - at < NOT_FOUND_WINDOW_MS);
-              times.push(now());
-              notFound.set(node.pin, times);
-              if (times.length >= NOT_FOUND_TIMES) { barred.add(node.pin); note(`second opinion: ${node.pin.slice(0, 8)} did not find the record ${times.length} times; it is not asked again`, true); return { outcome: 'empty', missing: true }; }
-              if (time < NOT_FOUND_TIMES) await sleep(timing.readGapMs);
-            }
-            return { outcome: 'empty', missing: true };
+    // signer, this version or a newer valid one, whole content). ONE round for each store: when it does not confirm the record, the
+    // caller leaves the main session's node, stores again through the next one and comes back; `kind` counts the rounds (memory),
+    // and after BACK_ROUNDS of them two nodes of ours read it back. A node that does not find it is asked NOT_FOUND_TIMES times; if
+    // all say "not found" within NOT_FOUND_WINDOW_MS it is not drawn again in this opening and the round has failed.
+    // -> { saved: true } | { saved: false, last } (last: two of ours did not confirm it either)
+    async readBack({ kind = '', read, has }) {
+      const round = rounds.get(kind) ?? 0, last = round >= BACK_ROUNDS;
+      const out = await gather({
+        read, places: 2, ours: last,
+        // a node that could not be asked is replaced; one that was asked and does not find the record fails the round
+        judge: (node, answer) => (answer.has === true ? 'take' : answer.missing === true ? 'stop' : 'replace'),
+        ask: async (node, readOnce) => {
+          // the same node is read again while it does not find the record; every time the second session stays open
+          for (let time = 1; time <= NOT_FOUND_TIMES; time++) {
+            const answer = await askOne(node, readOnce, { keep: true });
+            if (answer === null || !answered(answer)) return null;
+            if (answer.outcome === 'found' && has(answer)) return { outcome: 'found', has: true };
+            const times = (notFound.get(node.pin) ?? []).filter(at => now() - at < NOT_FOUND_WINDOW_MS);
+            times.push(now());
+            notFound.set(node.pin, times);
+            if (times.length >= NOT_FOUND_TIMES) { barred.add(node.pin); note(`second opinion: ${node.pin.slice(0, 8)} did not find the record ${times.length} times; it is not asked again`, true); return { outcome: 'empty', missing: true }; }
+            if (time < NOT_FOUND_TIMES) await sleep(timing.readGapMs);
           }
-        });
-        if (out.complete) return { saved: true };
-        note(`second opinion: reading back, round ${round + 1} did not confirm the record`, true);
-      }
-      return { saved: false };
+          return { outcome: 'empty', missing: true };
+        }
+      });
+      if (out.complete) { rounds.delete(kind); return { saved: true }; }
+      if (live()) rounds.set(kind, round + 1);          // a page that closed meanwhile has not finished its round
+      note(`second opinion: reading back, round ${round + 1} did not confirm the record`, true);
+      return { saved: false, last };
     },
 
     // The main session is at a node that gave a false or a missing answer: leave it (the surface makes a new connection).

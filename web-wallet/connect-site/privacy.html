@@ -5,7 +5,7 @@
 <!-- Static page: no script, no inline style (the site sends style-src 'self'). The release step sets the date at the top. -->
 <main class="policy">
 <h1>Nodus Connect browser extension — Privacy policy</h1>
-<p class="updated">Last updated: 2026-11-04</p>
+<p class="updated">Last updated: 2026-12-29</p>
 <p>This policy explains what the Nodus Connect browser extension for Google Chrome does with your information. Nodus Connect is a self-custody wallet with built-in Nodus Connect messaging. You do not create an account with us, and we do not collect analytics.</p>
 <p>Questions about this policy: <a href="mailto:privacy@nodusnetwork.io">privacy@nodusnetwork.io</a></p>
 
@@ -22,7 +22,7 @@
 <li><strong>Your wallet.</strong> Your recovery phrase, encrypted with the password you choose.</li>
 <li><strong>Wallet records.</strong> Your transaction history, recent balances, address book and the list of websites you connected. These are stored encrypted and can be read only while your wallet is unlocked.</li>
 <li><strong>Nodus Connect.</strong> Your messages, contacts, profiles, groups and shared vaults, stored encrypted.</li>
-<li><strong>Settings.</strong> Your network and server choices, the auto-lock time and whether you agreed to the data notice. These are not encrypted. The status of transactions you just sent is also kept, without encryption, until the browser closes, so the extension can notify you.</li>
+<li><strong>Settings.</strong> Your network and server choices, the auto-lock time, whether you agreed to the data notice, the list of Nodus nodes the extension learned and the blocks it checked. These are not encrypted. The status of transactions you just sent is also kept, without encryption, until the browser closes, so the extension can notify you.</li>
 </ul>
 <p>Nothing is stored in Chrome sync, so nothing is copied to your other devices.</p>
 
@@ -36,6 +36,8 @@
 
 <h3>Nodus network</h3>
 <p>Your Nodus public key and address, your Nodus balance, history and name lookups, the Nodus transactions you approve, and your Nodus Connect messages, contact requests, groups and payments in chat go through the Nodus network's nodes. The profile name and picture you choose to publish are visible on the Nodus network.</p>
+<p>These nodes belong to many people, not only to us. The extension comes with a few nodes of ours, learns the others from the blockchain, and connects to several of them to check what one node says. Every node it connects to sees your IP address. The node it works with, and a node it asks about your coins or payments, also see your Nodus address.</p>
+<p>When your messaging profile, your contact list or a new group is stored for the first time, the extension also asks two more nodes, chosen at random, whether the record is there. These two see your IP address and which record is asked for. The question is signed with a key that is used once, not with yours.</p>
 
 <h3>Websites you visit</h3>
 <p>Websites can see that the wallet is installed, the extension's identifier and which network it uses, and can ask it to read public blockchain data. A website gets your address or a signature only after you approve it in the extension's own window. The extension does not read the content of the pages you visit.</p>

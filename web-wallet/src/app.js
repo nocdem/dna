@@ -1336,7 +1336,14 @@ function setNodusReady(ready, { reselect = true, keepRead = false } = {}) {
   if (!ready && wallet) wallet.nodusClient = undefined;
   if (!ready) { claimCheck++; portfolio.setAction(NODUS_ASSET.chain, undefined); portfolio.setAction(NODUS_ASSET.chain, undefined, 'faucet'); hideStaking(); hideName(); }
   portfolio.setNetwork(NODUS_ASSET.chain, network, { keepRead });
-  if (reselect && wallet && $('chain').value === NODUS_ASSET.chain) selectChain();
+  if (reselect && wallet && $('chain').value === NODUS_ASSET.chain) {
+    // The connection changed, not the user's choice: what is typed in the send form stays. The amount only while it is still an
+    // amount of the same asset (without a connection the list of assets holds NODUS alone).
+    const to = $('recipient').value, amount = $('amount').value, asset = $('asset').value;
+    selectChain();
+    $('recipient').value = to;
+    if ($('asset').value === asset) $('amount').value = amount;
+  }
 }
 // THE NODE LIST (docs/plans/approved/2026-12-29-wallet-node-list.md, src/nodus/node-book.js): the nodes this wallet
 // learned from the chain, which of them it connects to, what it shows about it. One list for each open wallet; it is
@@ -1375,7 +1382,7 @@ function ensureNodeList(source) {
     // two signed histories: a connection that is, or may be redialled, at a learned node is closed; the new client
     // takes entry nodes only (its attempt reads the lock first)
     onLocked: ({ recycle }) => { if (nodeList === list && recycle) nodusClient?.lock(); },
-    onLeave: () => { if (nodeList === list) nodusClient?.lock(); },
+    onLeave: () => { if (nodeList === list) leaveNodusNode(); },
   });
   void list.start();
 }
@@ -1409,8 +1416,9 @@ function stopNodusSend(options) {
 // tried again, and a client is single-use (src/nodus/client.js unlock), so
 // only a lock / reopen or a reload made a new one. Likewise a ready client
 // that later fell into 'error' (its keepalive failed) stayed down. Now a
-// failed or lost connection is tried again with a NEW client after a fixed,
-// growing wait (no randomness), for as long as the same wallet is open;
+// failed or lost connection is tried again after a fixed, growing wait (no
+// randomness), with a NEW client or, where it can go on, with the same one
+// (connectAgain below), for as long as the same wallet is open;
 // success restores the sendable network, the balance, Earn, the name and
 // the extensions (Messages, vaults) exactly as the first open does.
 const NODUS_RETRY_MS = [5000, 10000, 20000, 40000, 60000];
@@ -1432,6 +1440,25 @@ function scheduleNodusRetry(source, address, again) {
   }, wait);
   return wait / 1000;
 }
+// THE SAME CLIENT GOES ON (plan docs/plans/approved/2026-12-29-wallet-node-list.md, 6.4 point 5 and 9.1 step 6): the client's
+// module keeps the signed payments that may have to be sent again, and a new client would not have them. So a client that lost its
+// connection, or that leaves a node which gave a false answer, closes its session and connects again itself; Messages stays open
+// meanwhile, the other panels start again with nodusReady. A new client is made only when this one locked itself or cannot do it.
+async function connectAgain(source, address, client, markReady) {
+  const current = () => client === nodusClient && source === wallet && !source.locked;
+  if (!current()) return;
+  try { await client.disconnect(); }
+  catch { if (current() && client.state !== 'locked') void startNodusSend(source, address); return; }   // 'locked': onState has seen to it
+  await connectNodus(source, address, client, markReady);
+}
+// The node the session is at gave a false answer, or none where others had one (src/nodus/node-book.js onLeave).
+function leaveNodusNode() {
+  const client = nodusClient, source = wallet;
+  if (!client || client.state !== 'ready' || !source || source.locked) return;
+  if (!client.reusable) { client.lock(); return; }
+  raise('nodusLeaving', { reason: 'Connecting to another Nodus node…' });
+  void connectAgain(source, source.addresses.nodus, client, () => {});
+}
 // The session log's line for one client state change ("client state ready →
 // error"), and for a ready client that failed, why: "keepalive failed (…)",
 // "resume check failed (…)" or "connection lost (…)" (src/nodus/client.js
@@ -1448,9 +1475,10 @@ function logClientState(from, to, why) {
 // connected). When the page is shown again or the browser is back online,
 // a ready client runs its keepalive at once under the CONNECT WATCHDOG
 // (src/nodus/client.js checkLiveness): a failure ends in 'error' and a
-// timeout locks the client — both reach onState above, which closes
-// Messages and tries a NEW client after the RECONNECT wait; Messages opens
-// again on nodusReady. One check at a time. Its outcome is the client's
+// timeout locks the client — both reach onState above, which connects
+// again after the RECONNECT wait: with the same client after a failure,
+// with a new one after a timeout (Messages then closes and opens again on
+// nodusReady). One check at a time. Its outcome is the client's
 // 'resume check' step line ("attempt 1 · resume check 40 ms ok" / "failed
 // (…)" / "timed out after 30 000 ms", stepLog); 'ok' means the keepalive
 // ran, not that the session is open (client.js checkLiveness).
@@ -1474,9 +1502,10 @@ window.addEventListener('online', () => { if (!expireIdle()) resumeCheck('networ
 // extensions are told at once (nodusIdentified — Messages opens from this
 // device's history), then the session is opened (connectNodus). A failed
 // connection attempt keeps the identified client and the extensions' view
-// and is tried again ON THE SAME CLIENT after the RECONNECT wait; only a
-// failed identify, a node of another chain (final — the client locks
-// itself) or a lost ready connection end the client.
+// and is tried again ON THE SAME CLIENT after the RECONNECT wait, and so
+// is a lost ready connection (connectAgain); only a failed identify, a node
+// of another chain (final) or a call that never returned (both: the client
+// locks itself) end the client.
 async function startNodusSend(source, address) {
   stopNodusSend();
   // The list is read from the device in the background: this connection takes whatever it holds at the time
@@ -1503,13 +1532,14 @@ async function startNodusSend(source, address) {
     // (startNodusSend, connectNodus); only a client that was ready and then
     // failed is handled here.
     if (!wasReady) return;
-    // The client failed after it was ready: extensions on it close too, and
-    // a new connection is tried (RECONNECT above).
+    // The client failed after it was ready: a new connection is tried (RECONNECT above), with the same client when it can go on
+    // (connectAgain); otherwise the extensions on it close too and a new client is made.
     if (state === 'locked' || state === 'error') {
-      raise('nodusClosing', { reason: 'The connection to the Nodus network was lost. Reconnecting by itself…' });
+      const same = state === 'error' && client.reusable;
+      raise(same ? 'nodusLeaving' : 'nodusClosing', { reason: 'The connection to the Nodus network was lost. Reconnecting by itself…' });
       setNodusReady(false);
       if (source === wallet && !source.locked) {
-        const seconds = scheduleNodusRetry(source, address);
+        const seconds = scheduleNodusRetry(source, address, same ? () => connectAgain(source, address, client, () => { wasReady = true; }) : undefined);
         setNetStatus('connecting');
         $('nodus-address-status').textContent = `The connection to the Nodus network was lost; trying again in ${seconds} seconds.`;
       }
@@ -1526,6 +1556,8 @@ async function startNodusSend(source, address) {
     webNodes: () => nodeList?.webNodes() ?? proofAlternates(),
     pendingInputs: () => adapters.nodus.lockedInputs(history.filter(row => !terminal(row.status))),
     ownIntents: () => new Set(history.filter(row => row.chain === NODUS_ASSET.chain).map(row => row.hash)),
+    // coins were proven in the background: the balance and the received lines stop saying "being checked" now, not at the next read
+    onProven: () => { if (client === nodusClient && source === wallet && !source.locked) { portfolio.reread(NODUS_ASSET.chain); renderActivity(false); } },
     log: line => sessionLog.log('net', line)
   });
   client.setVerifier({

@@ -134,7 +134,9 @@ export const needsProfile = error => /profile first/i.test(String(error?.message
 export function createGroupsEngine(deps) {
   const { core, ownFp, now = () => Date.now(), state, takeSeq, saveAll, prepareDirect, isContact, ensureProfile, reloadProfile, hasKemKey, nameStatus, lookupName } = deps;
   const opened = new Set();                // gids whose first version two nodes confirmed empty (memory only)
-  const unconfirmed = new Map();           // gid -> the three steps of a first version that was stored, not yet read back
+  // gid -> the three steps of a first version that was stored, not yet read back. Kept by the caller where there is one
+  // (deps.unconfirmed), so that it outlives this engine: a new connection makes a new one. Memory only, it ends with the lock.
+  const unconfirmed = deps.unconfirmed ?? new Map();
   const groups = new Map();                // gid -> group (with `keys`: Map v -> key record)
   const recIds = new Map();                // gid -> its 'g' record id
   const stagePackets = new Map();          // gid -> staged key packet (hex), from its pieces
@@ -435,8 +437,9 @@ export function createGroupsEngine(deps) {
           : { purpose: 'head', secret: g.addr, x: '0', value: hexToBytes(s.head) };
       steps.push(req);
       if (g.stage.done[step]) continue;
-      let r = await core.groupPut({ gid, ...req, first: firstVersion ? (opened.has(gid) ? 'allowed' : 'ask') : 'later' });
-      if (r.status === 'empty') {
+      let r = await core.groupPut({ gid, ...req, // (a caller without second nodes has nobody to ask: the module still wants the permission for a version 1)
+        first: firstVersion ? (opened.has(gid) ? 'allowed' : 'ask') : s.v === 1 && !g.hw ? 'allowed' : 'later' });
+      if (r.status === 'empty' && firstVersion) {
         const checked = await deps.first({ gid, request: req });
         if (checked.create) { opened.add(gid); r = await core.groupPut({ gid, ...req, first: 'allowed' }); }
         else if (checked.found) r = { status: 'conflict' };
@@ -474,7 +477,7 @@ export function createGroupsEngine(deps) {
   }
   // Reads the first version of a new group back at two nodes (deps.confirm). Not confirmed: the group is kept as it is, the
   // node the main session is at is left (deps.leave), and the next check stores it again through another main session (the
-  // same bytes: "unchanged" where it is there, written where it is not) and reads it back.
+  // same bytes, also where that node shows them) and reads it back.
   async function confirmFirst(gid) {
     const steps = unconfirmed.get(gid);
     if (!steps || typeof deps.confirm !== 'function') { unconfirmed.delete(gid); return true; }
@@ -484,12 +487,16 @@ export function createGroupsEngine(deps) {
     try { deps.leave?.(); } catch { /* the surface's reaction never stops the group */ }
     return false;
   }
-  // The steps of a first version that was stored and not confirmed are stored again (core.groupPut, 'allowed': two nodes said
+  // The steps of a first version that was stored and not confirmed are stored again (core.groupPut 'again': two nodes said
   // there was nothing before the first store) and read back.
+  // A newer valid version of the group's head ends the wait: it was written on top of this one ("this version or a newer valid one").
   async function storeAgain(gid) {
     const steps = unconfirmed.get(gid);
+    const newer = () => { unconfirmed.delete(gid); note(gid, null); return true; };
+    if ((groups.get(gid)?.hw?.v ?? 1) > 1) return newer();
     for (const req of steps) {
-      const r = await core.groupPut({ gid, ...req, first: 'allowed' });
+      const r = await core.groupPut({ gid, ...req, first: 'again' });
+      if (req.purpose === 'head' && r.status === 'stale') return newer();
       if (r.status !== 'published' && r.status !== 'unchanged') { note(gid, SECOND_TEXTS.notConfirmed); return false; }
     }
     return confirmFirst(gid);

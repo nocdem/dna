@@ -76,6 +76,8 @@
  *   necessarily a validator; if it is, the peer is exempt — the work cap
  *   does not apply and the run proves nothing about it).
  *
+ * SIGTERM or SIGINT ends the run before --seconds; it still reports.
+ *
  * WHAT IT REPORTS: items sent, send refusals, connections made, the items
  * sent on EACH connection (the first connection ends at the victim's
  * budget + 1; a later connection inside the same height ends after about
@@ -99,6 +101,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -338,6 +341,10 @@ static void usage(void)
         "  --rate     : items per second (default 100; 0 = as fast as the host takes them)\n");
 }
 
+/* SIGTERM / SIGINT end the run early; the totals are printed all the same. */
+static volatile sig_atomic_t g_stop;
+static void on_stop(int sig) { (void)sig; g_stop = 1; }
+
 int main(int argc, char **argv)
 {
     const char *target = NULL, *chain_hex = NULL, *ident_dir = NULL;
@@ -359,7 +366,7 @@ int main(int argc, char **argv)
     uint64_t sent = 0, send_fail = 0, conns = 0, disconnects = 0, cur_items = 0;
     uint64_t per_conn[FLOOD_MAX_CONNS];
     bool     connected = false, ever_connected = false;
-    int64_t  t_start, t_end, t_connect_deadline, next_send;
+    int64_t  t_start, t_end, t_connect_deadline, next_send, next_report = 0;
     int      i, rc = 0;
     const char *at;
 
@@ -486,6 +493,9 @@ int main(int argc, char **argv)
         nodus_p2p_host_free(h);
         return 1;
     }
+    setvbuf(stdout, NULL, _IOLBF, 0);                /* a log file shows each line at once */
+    signal(SIGTERM, on_stop);
+    signal(SIGINT, on_stop);
     printf("stagef_p2p_flood: identity %s -> %s, mode %s, %" PRIu64 " s, rate %" PRIu64 "/s\n",
            nodus_p2p_host_id(h), target, mode_s, seconds, rate);
 
@@ -526,8 +536,12 @@ int main(int argc, char **argv)
             rc = 2;
             break;
         }
-        if (t_end != 0 && now >= t_end) {
+        if (g_stop || (t_end != 0 && now >= t_end)) {
             break;
+        }
+        if (connected && now >= next_report) {       /* once a second, for a script that waits for a count */
+            printf("so far %" PRIu64 "\n", sent);
+            next_report = now + 1000000000LL;
         }
         if (!connected || (rate != 0 && now < next_send)) {
             continue;

@@ -1590,6 +1590,7 @@ export const vaultExtension = {
   // the open vault is opened again then (`resume`); none: a lock or a wallet
   // change, or the reconnect's own closing of the failed client
   nodusClosing({ reason } = {}) { closing(reason); },
+  nodusLeaving({ reason } = {}) { closing(reason); },
   nodusUnavailable() { dropResume(); },
   vaultDeleting() { dropResume(); },
   locked() { dropResume(); }

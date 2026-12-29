@@ -330,14 +330,15 @@ export class EvmAccount {
   // { status: 'applied-success' | 'applied-failed', receipt } or { status:
   // 'refused' } once the chain is past `expiryHeight` without a receipt
   // (refused before execution, or never included: nothing was charged).
-  // Whether the expiry has passed. The connected node's height only starts the question ("refused" lets the user send the same
-  // again): the answer is the height the light client verified, or, when there is none, that of a node the wallet came with.
+  // Whether the expiry has passed. The connected node's height only starts the question ("refused" frees the coins and lets the
+  // user send the same again): the answer is the height the light client verified. While there is none it is not passed, whoever
+  // says so (plan 2026-12-29-wallet-node-list section 1 rule 1: held coins wait). A host without a light client asks its node.
   async expired(expiryHeight, signal) {
     const heights = this.client.verifier?.heights;
+    if (typeof heights !== 'function') return parseRulesetInfo(await this.client.rulesetInfo({ signal })).tip > expiryHeight;
     let height = null;
-    if (typeof heights === 'function') { try { height = await heights(); } catch { height = null; } }
-    if (typeof height !== 'bigint' || height <= 0n) height = parseRulesetInfo(await this.client.rulesetInfo({ signal, entry: true })).tip;
-    return height > expiryHeight;
+    try { height = await heights(); } catch { /* not known now */ }
+    return typeof height === 'bigint' && height > expiryHeight;
   }
   async waitForReceipt(intentId, expiryHeight, { signal } = {}) {
     let delay = POLL_MIN_MS;

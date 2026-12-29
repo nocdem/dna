@@ -168,7 +168,7 @@ const acceptanceSent = new Map();        // successful send, awaiting durable co
 let mlkemRepublishTried = false;         // the own profile was republished with the ML-KEM key this open (checkOwnAccount)
 let renewalTried = false;                // the own profile was renewed (L10) this open
 let removeArmed;                         // the contact whose "Remove" was pressed once (asks to confirm)
-let addResolved;                         // { name, owner }: the add box's chain name, looked up and shown, awaiting confirmation
+let addResolved;                         // { name, owner, reported? }: the add box's chain name, looked up and shown, awaiting confirmation
 // Web 0.1.89 (message actions): the message the composer replies to, the
 // message whose menu is open, how many messages arrived while scrolled up,
 // and the highest local seq drawn per contact (only newer bubbles animate).
@@ -271,7 +271,7 @@ function wipe() {
   try { c?.lock(); } catch { /* the rest must still run */ }
   try { store?.close(); } catch { /* same */ }
   store = undefined; state = undefined; requestRecovery = undefined; messages = []; ownFp = undefined; ownProfile = undefined;
-  fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined; secondOpinion = undefined;
+  fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined; secondOpinion = undefined; leaveDue = false;
   requestScans.clear(); oldFormatScans.clear(); oldFormatWriters = []; ownOldFormat.clear(); ownFormatAsked.clear(); remoteOldFormat = false;
   contactListReadNote = ''; contactListNeedsSave = false; contactListReadable = false;
   accepting.clear(); acceptanceSent.clear();
@@ -433,12 +433,17 @@ async function openLocal(gen) {
         if (out.found) nodes.leave();
         return out.create ? { create: true } : out.found ? { found: true } : { unchecked: true };
       },
-      confirm: ({ gid, steps }) => confirmFirst(gen, 'group', async reader => {
+      unconfirmed: secondMemory.groups,
+      confirm: ({ gid, steps }) => confirmFirst(gen, `group:${gid}`, async reader => {
         // every staged step must be at its address with exactly the bytes that were stored
         for (const step of steps) {
           const got = await reader.groupGet({ purpose: step.purpose, gid, secret: step.secret, x: step.x, owner: ownFp });
           if (got.outcome === 'unreadable') return { outcome: 'unreadable' };
-          if (got.outcome !== 'found' || got.data !== hexOf(step.value)) return { outcome: 'empty' };
+          if (got.outcome !== 'found') return { outcome: 'empty' };
+          if (got.data === hexOf(step.value)) continue;
+          // another device of this wallet wrote the next version on top of this one: a newer valid head confirms it too
+          const head = step.purpose === 'head' ? await core.groupHeadRead({ head: got.data, owner: ownFp, gid }) : null;
+          if (head?.status !== 'ok' || !(u64(head.v) > 1n)) return { outcome: 'empty' };
         }
         return { outcome: 'found', whole: true };
       }, answer => answer.whole === true).catch(error => { if (error instanceof Closed) return false; throw error; })
@@ -519,7 +524,7 @@ function secondNodes(gen) {
 // Whether the first record may be created: the list is learned first ("Preparing your account"), then both nodes say it does
 // not exist. Not two valid answers, or one has it: nothing is created, and the plain words are thrown (Closed). `read(reader)`
 // asks one node for the record. -> true, or false when the page closed meanwhile.
-async function mayCreateFirst(gen, read) {
+async function mayCreateFirst(gen, kind, read) {
   feedback.sync = SECOND_TEXTS.preparing;
   const nodes = secondNodes(gen);
   await nodes.prepare();
@@ -527,20 +532,29 @@ async function mayCreateFirst(gen, read) {
   const out = await nodes.beforeCreating(session => read(core.reader(session)));
   if (gen !== generation) return false;
   if (out.create) return true;
-  if (out.found) { nodes.leave(); throw new Closed(SECOND_TEXTS.elsewhere); }
+  if (out.found) { leaveFor(kind, nodes); throw new Closed(SECOND_TEXTS.elsewhere); }
   throw new Closed(SECOND_TEXTS.unchecked);
 }
 // After a first record was stored: both nodes must return it. Not confirmed: the main session leaves its node, and the
 // plain words are thrown; the record is not called saved, so the next round reads again and may store it again.
-// `kind`: 'profile' | 'list' (secondMemory.unconfirmed) | 'group' (src/connect/groups/engine.js keeps those itself).
+// `kind`: 'profile' | 'list' (secondMemory.unconfirmed) | 'group:<gid>' (secondMemory.groups, src/connect/groups/engine.js).
+// Each of these rounds follows a store of its own: a record that was not confirmed is stored again through the main session that came
+// next, also when its node shows it (plan 6.8). An entry keeps the round it was last stored in.
+const roundOf = kind => secondMemory.rounds.get(kind) ?? 0;
+const storeDue = kind => roundOf(kind) > (secondMemory.unconfirmed.get(kind)?.round ?? 0);
 async function confirmFirst(gen, kind, read, has) {
   const nodes = secondNodes(gen);
-  const out = await nodes.readBack({ read: session => read(core.reader(session)), has });
+  const out = await nodes.readBack({ kind, read: session => read(core.reader(session)), has });
   if (gen !== generation) return false;
-  if (out.saved) { secondMemory.unconfirmed.delete(kind); if (kind !== 'group') feedback.sync = SECOND_TEXTS.saved; return true; }
-  nodes.leave();
-  throw new Closed(SECOND_TEXTS.notConfirmed);
+  if (out.saved) { secondMemory.unconfirmed.delete(kind); if (!kind.startsWith('group:')) feedback.sync = SECOND_TEXTS.saved; return true; }
+  leaveFor(kind, nodes);
+  throw new Closed(out.last ? SECOND_TEXTS.notConfirmed : SECOND_TEXTS.preparing);
 }
+// The main session leaves its node: the same client connects to another one, Messages stays open and its next round asks there. For
+// the contact list it waits until the message check of this round is through: a list that cannot be confirmed for a while must not
+// keep every round from reaching the messages (`leaveDue`, sync).
+let leaveDue = false;
+function leaveFor(kind, nodes) { if (kind === 'list') leaveDue = true; else nodes.leave(); }
 const hexOf = bytes => [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
 
 // The own profile on the network (was the gate of opening Messages; now
@@ -573,7 +587,18 @@ async function checkOwnAccount(gen) {
   const before = ownProfile;
   // the first profile this opening stored and no second node has returned yet: this node's word alone does not make it saved
   const ownIs = seq => answer => answer.outcome === 'found' && answer.profile?.fingerprint === ownFp && u64(answer.profile.seq) >= u64(seq);
-  if (own.outcome === 'found' && secondMemory.unconfirmed.has('profile') && !await confirmFirst(gen, 'profile', reader => reader.profileGet(ownFp), ownIs(own.profile.seq))) return false;
+  if (own.outcome === 'found' && secondMemory.unconfirmed.has('profile')) {
+    // The measure is what was stored first: the same content under a higher number confirms it, and a node that has the first
+    // one is right when a later store never arrived.
+    const { seq } = secondMemory.unconfirmed.get('profile'), least = u64(seq) > 0n ? seq : own.profile.seq;
+    if (storeDue('profile')) {
+      const again = await storeOwnProfileAgain(gen, own, { done: 'stored again, two other nodes did not find it', failed: 'could not be stored again; tried again on the next check' });
+      if (gen !== generation) return false;
+      if (again !== own) secondMemory.unconfirmed.set('profile', { seq: least, round: roundOf('profile') });
+      own = again;
+    }
+    if (!await confirmFirst(gen, 'profile', reader => reader.profileGet(ownFp), ownIs(least))) return false;
+  }
   if (own.outcome === 'found') {
     // The end time of the record read is the remembered one (L10), and its
     // number is given to the module before anything is built on this read: an
@@ -609,14 +634,15 @@ async function checkOwnAccount(gen) {
     const patch = again ? profileAgainPatch(before) : {};
     // The rule above comes first; then two nodes of different owners must say that no profile exists (plan 6.8). The
     // connected node's "empty" alone creates nothing.
-    if (!await mayCreateFirst(gen, reader => reader.profileGet(ownFp))) return false;
-    secondMemory.unconfirmed.add('profile');        // before the store: an answer that never comes may have stored it
+    if (!await mayCreateFirst(gen, 'profile', reader => reader.profileGet(ownFp))) return false;
+    secondMemory.unconfirmed.set('profile', { seq: '0', round: roundOf('profile') });   // before the store: an answer that never comes may have stored it
     const made = await core.profileUpdate(patch, { firstOk: true });
     if (gen !== generation) return false;
     if (made.status !== 'published') throw new Closed(profileStatusText(made.status, made.put));
     logCheck(again ? 'Own profile: it had reached its end; it was published again' : 'Own profile: none on the network yet; the first one was published');
     rememberOwnPut(made);
     // "saved" only when both nodes return this version or a newer valid one; until then the profile is not marked as seen
+    secondMemory.unconfirmed.set('profile', { seq: made.put?.seq ?? '0', round: roundOf('profile') });
     if (!await confirmFirst(gen, 'profile', reader => reader.profileGet(ownFp), ownIs(made.put?.seq))) return false;
     markOwnRecordSeen(state, 'profile', nowSeconds());
     await persist();
@@ -638,9 +664,9 @@ async function checkOwnAccount(gen) {
 // may have "no end"), the highest own-profile number seen or signed (an older
 // fetched copy is neither shown nor used as a base), and whether the own list
 // is due for renewal. Called before every step that can write them.
-function syncOwn() {
+function syncOwn({ storeAgain = false } = {}) {
   keptChainName(ownFp);
-  core.ownSet({ named: !!chainNameOf(ownFp), floor: ownProfileFloor(state), renewList: ownRecordRenewalDue(state, 'list', nowSeconds()) });
+  core.ownSet({ named: !!chainNameOf(ownFp), floor: ownProfileFloor(state), renewList: ownRecordRenewalDue(state, 'list', nowSeconds()), storeAgain });
 }
 // A store of the own profile or list that went through: its number and end
 // time are remembered (the number only goes up) and given to the module at
@@ -654,19 +680,20 @@ function rememberOwnPut(result) {
 // L10: less than 10 days remain of the own profile; it is signed again with
 // the same content (an empty edit keeps every field) and a new end. A failure
 // is logged and tried again on a later open; it never closes Messages.
-async function renewOwnProfile(gen, own) {
+const renewOwnProfile = (gen, own) => storeOwnProfileAgain(gen, own, { done: 'renewed before it ends', failed: 'renewal failed; tried again on a later open' });
+async function storeOwnProfileAgain(gen, own, { done, failed }) {
   try {
     const made = await core.profileUpdate({});
     if (gen !== generation) return own;
-    if (made.status !== 'published') { logCheck(`Own profile: renewal was not written (${made.status}); tried again on a later open`, true); return own; }
+    if (made.status !== 'published') { logCheck(`Own profile: ${failed} (${made.status})`, true); return own; }
     rememberOwnPut(made);
     await persist();
     const again = await core.profileGet(ownFp);
     if (gen !== generation) return own;
-    if (again.outcome === 'found') { logCheck('Own profile: renewed before it ends'); return again; }
+    if (again.outcome === 'found') { logCheck(`Own profile: ${done}`); return again; }
     return own;
   } catch (error) {
-    if (gen === generation) logFailure('Own profile: renewal failed; tried again on a later open', error);
+    if (gen === generation) logFailure(`Own profile: ${failed}`, error);
     return own;
   }
 }
@@ -714,6 +741,7 @@ async function republishWithMlkem(gen, own) {
 const nowSeconds = () => String(Math.floor(Date.now() / 1000));
 // A u64 from a core result (decimal string or small number); anything else is 0.
 const u64 = value => /^(0|[1-9]\d{0,19})$/.test(String(value)) ? BigInt(String(value)) : 0n;
+const laterSeq = (a, b) => String(u64(a) >= u64(b) ? u64(a) : u64(b));
 // Request timestamps come from the verified wire. Ordinary replay receipts
 // require strictly newer requests: a request already handled is not shown
 // again, and that needs an order, which a random number does not have. Which
@@ -830,8 +858,19 @@ async function mergeContactList(gen) {
   }
   // The first list this opening stored and no second node has returned yet: this node's word alone does not make it saved.
   if (secondMemory.unconfirmed.has('list')) {
-    try { if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(list.seq, list.contacts.map(c => c.fp)))) return; }
-    catch (error) {
+    // what was stored is the measure, not what this node shows: an older list of its own does not end the wait
+    const { seq, contacts } = secondMemory.unconfirmed.get('list'), least = u64(seq) > 0n ? seq : list.seq, given = contacts.length ? contacts : list.contacts;
+    try {
+      if (storeDue('list')) {
+        syncOwn({ storeAgain: true });
+        let again;
+        try { again = await core.contactsAdd(given.map(c => ({ fp: c.fp, salt: c.salt || undefined })), { firstOk: false }); } finally { syncOwn(); }
+        if (gen !== generation) return;
+        logCheck(`Contact list: ${again.status === 'published' ? 'stored again, two other nodes did not find it' : `could not be stored again (${again.status}); tried again on the next check`}`, again.status !== 'published');
+        if (again.status === 'published') secondMemory.unconfirmed.set('list', { seq: least, contacts, round: roundOf('list') });
+      }
+      if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(least, given))) return;
+    } catch (error) {
       if (!(error instanceof Closed)) throw error;
       contactListReadable = false; contactListReadNote = error.message;
       return;
@@ -848,8 +887,10 @@ async function mergeContactList(gen) {
   contactListReadNote = '';
 }
 
-// Whether an answer is the own list: this version or a newer valid one, with every one of these contacts.
-const listIs = (seq, fps) => answer => answer.outcome === 'found' && u64(answer.seq) >= u64(seq) && fps.every(fp => answer.contacts.some(c => c.fp === fp));
+// Whether an answer is the own list: this version or a newer valid one (the core checked its signature), with every one of these
+// contacts, and a salt for each that was given one.
+const listIs = (seq, contacts) => answer => answer.outcome === 'found' && u64(answer.seq) >= u64(seq) &&
+  contacts.every(c => { const there = answer.contacts.find(x => x.fp === c.fp); return !!there && (!c.salt || !!there.salt); });
 
 // Contacts this device has that the network list may lack: merge-only add
 // (core.contactsAdd). 'wait' is retried on the next check. The FIRST list is
@@ -872,15 +913,17 @@ async function publishContacts(gen) {
   let result = await core.contactsAdd(listed, { firstOk: false });
   if (gen !== generation) return;
   if (result.status === 'wait' && result.outcome === 'empty' && firstRecordAllowed(state, ownFp, 'list', nowSeconds())) {
-    if (!await mayCreateFirst(gen, reader => reader.contactsGet())) return;
-    secondMemory.unconfirmed.add('list');           // before the store, as for the profile
+    if (!await mayCreateFirst(gen, 'list', reader => reader.contactsGet())) return;
+    secondMemory.unconfirmed.set('list', { seq: '0', contacts: listed, round: roundOf('list') });     // before the store, as for the profile
     result = await core.contactsAdd(listed, { firstOk: true });
     if (gen !== generation) return;
   }
   // A list that was created is called saved only when both nodes return it with every contact given (this version or a
   // newer valid one); until then it is not marked as seen and the contacts stay "not listed"
   if ((result.status === 'published' && result.created === true) || (['published', 'unchanged'].includes(result.status) && secondMemory.unconfirmed.has('list'))) {
-    if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(result.put?.seq ?? '0', entries.map(c => c.fp)))) return;
+    const seq = laterSeq(result.put?.seq, secondMemory.unconfirmed.get('list')?.seq);
+    secondMemory.unconfirmed.set('list', { seq, contacts: listed, round: roundOf('list') });
+    if (!await confirmFirst(gen, 'list', reader => reader.contactsGet(), listIs(seq, listed))) return;
   }
   if (result.status === 'published' || result.status === 'unchanged') {
     for (const c of entries) c.listed = true;
@@ -1101,8 +1144,10 @@ function startNamesRound(gen, { first, stageBegin, stageEnd }) {
 }
 
 // ── sync ───────────────────────────────────────────────────────────────
+// While the client connects again (nodusLeaving) no round starts: every read would fail; the next one starts with nodusReady.
+const connectionAway = () => nodusClient?.state !== undefined && nodusClient.state !== 'ready';
 async function sync() {
-  if (syncing || !isOpen() || !netStarted) return;
+  if (syncing || !isOpen() || !netStarted || connectionAway()) return;
   syncing = true;
   const gen = generation;
   // Progress (web 0.1.71): the first round names each step before the
@@ -1335,7 +1380,12 @@ async function sync() {
       logFailure('The message check met a busy network; checking again automatically', error);
       feedback.sync = 'The network is busy right now. Checking again automatically.';
     } else feedback.sync = explain(error, 'The network could not be reached. Checking again automatically.');
-  } finally { if (gen === generation) syncing = false; }
+  } finally {
+    if (gen === generation) {
+      syncing = false;
+      if (leaveDue) { leaveDue = false; secondNodes(gen).leave(); }
+    }
+  }
 }
 
 // What this step changed on screen (an outgoing request completed, or the
@@ -3278,7 +3328,7 @@ function showAddResolved() {
   if (!ui) return;
   const r = addResolved;
   ui.addResolved.hidden = !r;
-  ui.addResolvedText.textContent = r ? `${r.name} belongs to ${shortId(r.owner)}. Full ID:` : '';
+  ui.addResolvedText.textContent = r ? `${r.name} belongs to ${shortId(r.owner)}${r.reported ? ` ${REPORTED_TEXT}` : ''}. Full ID:` : '';
   ui.addResolvedId.textContent = r ? r.owner : '';
   ui.addSubmit.textContent = r ? `Send request to ${r.name}` : ADD_SUBMIT_TEXT;
 }
@@ -3325,7 +3375,7 @@ async function addContact(event) {
         if (fields.addId !== asked) { feedback.addStatus = ''; return; }
         const refusal = requestRefusal(found.owner, { ownFp, isContact: !!contactOf(found.owner), isRequested: requestedNow(found.owner) });
         if (refusal) throw new Error(refusal);
-        addResolved = { name: found.name, owner: found.owner };
+        addResolved = { name: found.name, owner: found.owner, ...(found.reportedByOne ? { reported: true } : {}) };
         showAddResolved();
         feedback.addStatus = `Check the name and the ID above, then press “Send request to ${found.name}”.`;
         return;
@@ -3690,9 +3740,10 @@ const walletExtension = {
   nodusIdentified(detail) { return [openMessages(detail)]; },
   // The client is ready: the network phase of the Messages opened on THIS
   // client starts (if its local open is still running, it starts at its
-  // end, openLocal); any other client opens Messages anew.
+  // end, openLocal), or a check round when it had started before (the same
+  // client connected again); any other client opens Messages anew.
   nodusReady(detail) {
-    if (core && nodusClient && nodusClient === detail?.client) { if (isOpen()) goOnline(generation); return; }
+    if (core && nodusClient && nodusClient === detail?.client) { if (isOpen()) { if (netStarted) void sync(); else goOnline(generation); } return; }
     // Only a host that hands over the words opens anew (src/app.js does);
     // a bare "ready" (the preview page's connectLoop) after Messages closed
     // keeps the reason already shown.
@@ -3701,7 +3752,10 @@ const walletExtension = {
   // A connection attempt of the identified client failed; the wallet tries
   // again by itself on the same client. The view stays; the reason is shown
   // in the status line (plain words from the wallet).
-  nodusConnectFailed({ reason } = {}) { if (ui && isOpen() && !netStarted && typeof reason === 'string' && reason) feedback.sync = reason; },
+  nodusConnectFailed({ reason } = {}) { if (ui && isOpen() && typeof reason === 'string' && reason) feedback.sync = reason; },
+  // The connection was lost, or the client leaves a node, and the SAME client connects again: Messages stays open with what this
+  // device keeps; nodusReady starts the next check round.
+  nodusLeaving({ reason } = {}) { if (ui && isOpen() && typeof reason === 'string' && reason) feedback.sync = reason; },
   // A NODUS transfer the network accepted (src/app.js confirm-send, web
   // 0.1.90): its payment card goes into the chat it was started from.
   nodusSent(detail) { void onNodusSent(detail); },
@@ -3770,7 +3824,7 @@ function snapshot() {
     transferVerdicts: open ? [...transferVerdicts] : [],
     diagnostics: open ? [...diags].map(([fp, diag]) => [fp, diagText(diag)]) : [],
     dropped: open ? [...dropped] : [], otherCounts: open ? [...others] : [],
-    feedback: { ...feedback }, addResolved: addResolved ? { name: addResolved.name, owner: addResolved.owner } : null,
+    feedback: { ...feedback }, addResolved: addResolved ? { name: addResolved.name, owner: addResolved.owner, ...(addResolved.reported ? { reported: true } : {}) } : null,
     vaults: open ? vaultHost.vaults() : []
   };
 }

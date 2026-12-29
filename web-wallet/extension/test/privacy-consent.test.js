@@ -103,7 +103,10 @@ for (const [name, initial] of [['fresh storage', {}], ['an older text version', 
 
 test('agreeing stores the current text version and opens create, unlock and website requests', { timeout: 60000 }, async t => {
   const { runtime, values } = await setup(t), ui = trustedPort(runtime), remote = sitePort(runtime);
-  assert.equal(CONSENT_VERSION, '1');
+  assert.equal(CONSENT_VERSION, '2');
+  // an agreement to the earlier text is no agreement to this one
+  values[CONSENT_KEY] = '1';
+  assert.equal((await trustedRequest(ui, 'getState')).result.privacyConsent, false);
   assert.equal((await trustedRequest(ui, 'acceptPrivacyNotice')).error, undefined);
   assert.equal(values[CONSENT_KEY], CONSENT_VERSION);
   assert.equal((await trustedRequest(ui, 'getState')).result.privacyConsent, true);

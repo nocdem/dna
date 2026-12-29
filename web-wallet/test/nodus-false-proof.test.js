@@ -33,7 +33,7 @@ function world({ main, other = null, read, newest = () => 100, tokenCoins = [] }
   };
   w.client = client; w.book = createCoinBook();
   w.proofs = createPaymentProofs({ client, address: OWN, book: w.book, now: () => w.t ?? 0, sleep: async ms => { w.t = (w.t ?? 0) + ms; w.slept?.(); },
-    nodeList: { withLight: async use => ({ ok: true, value: await use(facade) }) }, markBad: pin => w.marks.push(pin),
+    nodeList: { withLight: async use => ({ ok: true, value: await use(facade) }) }, markBad: pin => { w.marks.push(pin); w.markedAfter = w.asked.length; },
     webNodes: () => (other ? [{ host: '203.0.113.2', port: 443, pin: OTHER }] : []) });
   return w;
 }
@@ -48,6 +48,7 @@ test('a false proof is known as one: the node is asked for its rules, marked, an
   assert.deepEqual(out.checking, []); assert.equal(w.book.has(IN), true);
   assert.deepEqual(w.asked, ['main', OTHER]); assert.deepEqual(w.marks, [MAIN]); assert.equal(w.generations, 1);
   assert.deepEqual(w.seen, [[1, 0], [1, 8], [2, 8]]);
+  assert.equal(w.markedAfter, 2, 'marked when the other node had been asked: marking makes the surface close the connection both run over');
 });
 test('a proof this wallet cannot read because the node runs newer rules: no mark, another node is asked', async () => {
   const w = world({ main: { raw: 3, generation: 9 }, other: { raw: 2, generation: 8 }, read: judge });
@@ -147,8 +148,8 @@ test('a contract transaction is "refused" only after a height that was checked, 
   };
   assert.deepEqual(await run(async () => 201n), ['refused', false]);
   assert.deepEqual(await run(async () => 150n), ['polling goes on', false]);
-  assert.deepEqual(await run(async () => null, '201'), ['refused', true], 'no verified height: a node the wallet came with');
-  assert.deepEqual(await run(async () => null, '150'), ['polling goes on', true]);
+  assert.deepEqual(await run(async () => null, '201'), ['polling goes on', false], 'no verified height: it is not over, and nobody else is asked');
+  assert.deepEqual(await run(async () => { throw new Error('locked'); }, '201'), ['polling goes on', false]);
 });
 
 // The real module: the same bytes that prove nothing are "not readable" from a node that does not say its rules, and a false proof from one

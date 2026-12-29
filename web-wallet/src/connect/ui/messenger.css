@@ -19,7 +19,7 @@
    (CSP style-src 'self'). */
 
 /* ───────────────────────── Messages ───────────────────────── */
-.messenger { position: relative; display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: min(720px, calc(100dvh - 140px)); min-height: 480px; border: 1px solid #d5f9981c; border-radius: 10px; background: #11170f; overflow: hidden; }
+.messenger { position: relative; display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: min(720px, calc(100dvh - 140px - var(--notice-h, 0px))); min-height: 480px; border: 1px solid #d5f9981c; border-radius: 10px; background: #11170f; overflow: hidden; }
 .messenger button span, .messenger-sync span { float: none; }
 .messenger button { box-shadow: none; }
 .messenger .small { margin: 0; }
@@ -413,7 +413,7 @@ body[data-overlay="about"] :is(#start-screen, #wallet-open) { display: none; }
 .app-body > :first-child { margin-top: 0; }
 
 /* Chats tab: Messages fills the screen above the bottom bar. */
-.connect-app .app-screen-chats .messenger { height: calc(100dvh - var(--nav-h)); min-height: 0; border: 0; border-radius: 0; }
+.connect-app .app-screen-chats .messenger { height: calc(100dvh - var(--nav-h) - var(--notice-h, 0px)); min-height: 0; border: 0; border-radius: 0; }
 /* A screen opened on its own (conversation, contacts, profile) covers the
    bottom bar on a narrow screen, as a pushed screen does in the app. */
 @media (max-width: 900px) {

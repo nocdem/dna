@@ -2391,12 +2391,13 @@ static int fetch_table(nl_sess_t *s, unsigned t, uint8_t **out, size_t *out_len,
     return NL_R_OK;
 }
 
-/* One leg-5 proof for `n` keys over session `s`, read and verified against
- * the header h + 1 (9.3). The raw answer stays in *raw until the proof is
- * freed by the caller. Returns the class, or an NL_R_*. */
-static int fetch_proof5(nl_sess_t *s, const uint8_t *keys, size_t n, int gen,
-                        uint64_t newest, cmt_time_t now,
-                        nodus_sc_proof_t **proof, uint8_t **raw)
+/* One leg-5 proof for `n` keys over session `s`: asked and read, NOT verified.
+ * The header h + 1 it is checked against is made after the answer (9.3), so
+ * the check is a step of its own (judge_list). The raw answer stays in *raw
+ * until the proof is freed by the caller. Returns the class, or an NL_R_*;
+ * nothing is left to free unless it is NODUS_SC_RIGHT. */
+static int ask_proof5(nl_sess_t *s, const uint8_t *keys, size_t n, int gen,
+                      nodus_sc_proof_t **proof, uint8_t **raw)
 {
     const uint8_t *kp[128];
     size_t         kl[128], raw_len = 0;
@@ -2411,13 +2412,7 @@ static int fetch_proof5(nl_sess_t *s, const uint8_t *keys, size_t n, int gen,
     if (rc != 0) { free(*raw); *raw = NULL; return rows_rc(rc, serr); }
     cls = (int)nodus_sc_proof_read(*raw, raw_len, n, gen, proof, &why);
     g_res[RES_WHY] = why;
-    if (cls != NODUS_SC_RIGHT) { free(*raw); *raw = NULL; return cls; }
-    cls = proof_verify_obj(*proof, 5, kp, kl, newest, now, &why);
-    g_res[RES_WHY] = why;
-    if (cls != NODUS_SC_RIGHT) {
-        nodus_sc_proof_free(*proof); *proof = NULL;
-        free(*raw); *raw = NULL;
-    }
+    if (cls != NODUS_SC_RIGHT) { free(*raw); *raw = NULL; }
     return cls;
 }
 
@@ -2450,83 +2445,262 @@ static int class_rc(int cls, bool *again)
     }
 }
 
-/* The registry rows (the OWNER, plan 2.4) of one chunk of up to 128 members:
- * its own leg-5 proof (a proof's keys are the key hashes whose rows are
- * asked), table 5 for the same hashes, nodus_sc_proof_registry. The chunk's
- * records of `list` are filled on NL_R_OK. */
-static int registry_chunk(nl_sess_t *s, const nodus_sc_members_t *mem,
-                          size_t base, size_t cn, int gen, uint64_t newest,
-                          cmt_time_t now, uint8_t *list, bool *again,
-                          nodus_sc_proof_t *given)
-{
-    uint8_t                   keys[128 * 64];
-    nodus_sc_proof_t         *p = NULL;
-    uint8_t                  *raw = NULL, *rraw = NULL;
-    nodus_dnac_storage_rows_t r;
-    nodus_sc_reg_t           *reg = NULL;
-    nodus_sc_why_t            why = NODUS_SC_WHY_NONE;
-    int                       serr = 0, rc, cls;
+/* THE ANSWER OF A LIST REFRESH. A node proves its newest height h, and the root
+ * of that state stands in the header of h + 1 (9.3), so right after the answer
+ * that header does not exist yet; on a quiet chain it comes up to a minute
+ * later. Everything the refresh needs is therefore asked AT ONCE (ask_list) and
+ * kept here; the check (judge_list) waits for that one block. Asking again
+ * would only give the next unfinished height and would use up the share of a
+ * stranger. The registry rows (the OWNER of a node, plan 2.4) are proven for
+ * at most 128 keys in one proof, so a set of up to 1024 members has up to eight
+ * groups, each a proof and its rows of table 5. Were the later groups asked
+ * after the wait for the first, each would need a further block, and a set of
+ * more than 128 members could never be learned on a quiet chain.
+ * One answer at a time. It is dropped when it is used, by nl_refresh_drop, and
+ * by a refresh over another session, at another node or over a session that is
+ * closed.
+ * NL_GROUP_KEYS: the keys of one group. A trial build may set it lower to see
+ * several groups on a network with few storage nodes. */
+#ifndef NL_GROUP_KEYS
+#define NL_GROUP_KEYS 128u
+#endif
+_Static_assert(NL_GROUP_KEYS >= 1u && NL_GROUP_KEYS <= 128u,
+               "one proof has 1..128 keys");
+#define NL_GROUPS_MAX ((NODUS_DNAC_STORAGE_SET_MAX + NL_GROUP_KEYS - 1u) / NL_GROUP_KEYS)
+/* A node gives strangers a few proofs a second (NODUS_ADM_PROOF_STRANGER_*):
+ * "busy" at a further group is waited out for a moment, not taken as the end. */
+#define NL_BUSY_MS    500u
+#define NL_BUSY_TRIES 6u
 
-    for (size_t k = 0; k < cn; k++) memcpy(keys + k * 64u, mem->fp[base + k], 64u);
-    if (given != NULL) {
-        /* the proof already fetched and verified asked exactly these keys in
-         * this order: its leg-5 answer proves their rows too (a node gives a
-         * stranger 0.3 proofs a second, so no second one is asked) */
-        p = given;
-    } else {
-        cls = fetch_proof5(s, keys, cn, gen, newest, now, &p, &raw);
-        if (cls != NODUS_SC_RIGHT) return class_rc(cls, again);
+typedef struct {
+    nodus_sc_proof_t         *proof;          /* points into raw               */
+    uint8_t                  *raw, *rraw;
+    nodus_dnac_storage_rows_t rows;           /* points into rraw              */
+    bool                      verified;
+} nl_group_t;
+
+typedef struct {
+    bool        on;
+    int         sess, gen;
+    uint8_t     pin[64];                      /* the node that gave it         */
+    uint64_t    newest;                       /* verified BEFORE the question  */
+    uint8_t    *m_rows, *s_rows, *c_rows;
+    size_t      m_len, s_len, c_len;
+    uint64_t    m_h, s_h, c_h;
+    uint8_t    *keys;                         /* the members, 64 bytes each    */
+    size_t      n_keys, n_grp;
+    nl_group_t  grp[NL_GROUPS_MAX];
+} nl_pend_t;
+static nl_pend_t g_pend;
+
+static void pend_drop(void)
+{
+    for (size_t g = 0; g < g_pend.n_grp; g++) {
+        nodus_sc_proof_free(g_pend.grp[g].proof);
+        free(g_pend.grp[g].raw);
+        free(g_pend.grp[g].rraw);
     }
-    memset(&r, 0, sizeof(r));
+    free(g_pend.m_rows); free(g_pend.s_rows); free(g_pend.c_rows);
+    free(g_pend.keys);
+    memset(&g_pend, 0, sizeof(g_pend));
+}
+
+/* nl_refresh_drop(): forget an answer that waits for its next block. */
+EMSCRIPTEN_KEEPALIVE void nl_refresh_drop(void) { pend_drop(); }
+
+/* The proof of one group and the registry rows of its keys, asked one after
+ * the other so that both are of one height unless a block came in between. */
+static int ask_group(nl_sess_t *s, const uint8_t *keys, size_t n, int gen,
+                     nl_group_t *g)
+{
+    int serr = 0, rc;
+
+    if (g->proof == NULL) {
+        rc = ask_proof5(s, keys, n, gen, &g->proof, &g->raw);
+        if (rc != NODUS_SC_RIGHT) return rc;
+    }
     rc = nodus_client_dnac_storage_rows(s->client,
                                         NODUS_DNAC_STORAGE_ROWS_T_REGISTRY,
                                         NULL, 0, (const uint8_t (*)[64])keys,
-                                        cn, 0, 0, &r, &rraw, &serr);
-    if (rc != 0) {
-        rc = rows_rc(rc, serr);
-    } else if ((reg = calloc(cn, sizeof(*reg))) == NULL) {
-        rc = NL_R_FAULT;
-    } else {
-        nodus_sc_rows_t rr = { r.rows, r.rows_len, r.height };
+                                        n, 0, 0, &g->rows, &g->rraw, &serr);
+    if (rc == 0) return NODUS_SC_RIGHT;
+    free(g->rraw);
+    g->rraw = NULL;
+    return rows_rc(rc, serr);
+}
 
-        cls = (int)nodus_sc_proof_registry(p, &rr, reg, cn, &why);
-        g_res[RES_WHY] = why;
-        rc = class_rc(cls, again);
-        if (rc == NL_R_OK) {
-            for (size_t k = 0; k < cn; k++) {
-                uint8_t *rec = list + (base + k) * NL_LIST_REC;
+/* Everything one refresh asks the node, into the empty g_pend. The keys of the
+ * proofs are the members of the newest set as the rows say (a hint only: the
+ * proofs and the checks decide what is true); a chain with none is asked about
+ * this node's own key hash. -> NL_R_OK (g_pend.on), or an NL_R_* with *again
+ * when a block came in between two pages. */
+static int ask_list(nl_sess_t *s, int i, int gen, uint64_t newest, bool *again)
+{
+    nl_pend_t *a = &g_pend;
+    uint64_t   newest_epoch = 0;
+    size_t     n = 0;
+    int        rc;
 
-                memcpy(rec, mem->fp[base + k], 64u);
-                if (reg[k].state == NODUS_SC_REG_PROVEN)
-                    memcpy(rec + 64, reg[k].row.payee_fp, 64u);
-                memcpy(rec + 128, &mem->fail_streak[base + k], 4u);
-                rec[132] = (uint8_t)reg[k].state;
-            }
+    a->sess = i; a->gen = gen; a->newest = newest;
+    memcpy(a->pin, s->pin.bytes, 64u);
+    rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_MEMBERS, &a->m_rows, &a->m_len, &a->m_h, again);
+    if (rc == NL_R_OK) rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_SETS, &a->s_rows, &a->s_len, &a->s_h, again);
+    if (rc == NL_R_OK) rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_CONFIG, &a->c_rows, &a->c_len, &a->c_h, again);
+    if (rc != NL_R_OK) return rc;
+
+    a->keys = malloc((size_t)NODUS_DNAC_STORAGE_SET_MAX * 64u);
+    if (a->keys == NULL) return NL_R_FAULT;
+    if (a->s_len >= 72u && a->m_len % 84u == 0 && a->s_len % 72u == 0) {
+        for (size_t k = 0; k < a->s_len / 72u; k++) {
+            uint64_t e = be64(a->s_rows + k * 72u);
+
+            if (e > newest_epoch) newest_epoch = e;
+        }
+        for (size_t k = 0; k < a->m_len / 84u && n < NODUS_DNAC_STORAGE_SET_MAX; k++) {
+            if (be64(a->m_rows + k * 84u) == newest_epoch)
+                memcpy(a->keys + n++ * 64u, a->m_rows + k * 84u + 8u, 64u);
         }
     }
-    free(reg);
-    free(rraw);
-    if (given == NULL) {
-        nodus_sc_proof_free(p);
-        free(raw);
+    if (n == 0) { memcpy(a->keys, s->pin.bytes, 64u); n = 1; }
+    a->n_keys = n;
+
+    for (size_t base = 0; base < n; base += NL_GROUP_KEYS) {
+        size_t      cn = n - base < NL_GROUP_KEYS ? n - base : NL_GROUP_KEYS;
+        nl_group_t *g = &a->grp[a->n_grp++];
+
+        for (unsigned t = 0; ; t++) {
+            rc = ask_group(s, a->keys + base * 64u, cn, gen, g);
+            if (rc != NL_R_BUSY || base == 0 || t == NL_BUSY_TRIES) break;
+            emscripten_sleep(NL_BUSY_MS);
+        }
+        if (rc != NODUS_SC_RIGHT) return class_rc(rc, again);
     }
+    a->on = true;
+    return NL_R_OK;
+}
+
+/* The check of the kept answer: every proof against its header h + 1, the
+ * lists against the first one, the registry rows against their own group's.
+ * -> NL_R_OK with the lists set; NL_R_NO_HEADER (g_pend stays; RES_PROOF_H =
+ * the highest height among the proofs, the block after it is the last one
+ * missing); otherwise the class as an NL_R_*, *again as class_rc says. */
+static int judge_list(cmt_time_t now, bool *again)
+{
+    nl_pend_t          *a = &g_pend;
+    nodus_sc_members_t  mem;
+    nodus_sc_settings_t set;
+    nodus_sc_why_t      why = NODUS_SC_WHY_NONE;
+    nodus_sc_reg_t     *reg = NULL;
+    uint8_t            *list = NULL;
+    uint64_t            top = 0;
+    int                 cls, rc;
+
+    for (size_t g = 0; g < a->n_grp; g++) {
+        uint64_t h = nodus_sc_proof_height(a->grp[g].proof);
+
+        if (h > top) top = h;
+    }
+    g_res[RES_PROOF_H] = (double)top;
+    for (size_t g = 0; g < a->n_grp; g++) {
+        const uint8_t *kp[128];
+        size_t         kl[128], base = g * NL_GROUP_KEYS;
+        size_t         cn = a->n_keys - base < NL_GROUP_KEYS ? a->n_keys - base : NL_GROUP_KEYS;
+
+        if (a->grp[g].verified) continue;
+        for (size_t k = 0; k < cn; k++) { kp[k] = a->keys + (base + k) * 64u; kl[k] = 64u; }
+        cls = proof_verify_obj(a->grp[g].proof, 5, kp, kl, a->newest, now, &why);
+        g_res[RES_WHY] = why;
+        if (cls != NODUS_SC_RIGHT) return class_rc(cls, again);    /* NL_R_NO_HEADER too */
+        a->grp[g].verified = true;
+    }
+
+    memset(&mem, 0, sizeof(mem));
+    memset(&set, 0, sizeof(set));
+    {
+        nodus_sc_rows_t mr = { a->m_rows, a->m_len, a->m_h };
+        nodus_sc_rows_t sr = { a->s_rows, a->s_len, a->s_h };
+        nodus_sc_rows_t cr = { a->c_rows, a->c_len, a->c_h };
+
+        cls = (int)nodus_sc_proof_members(a->grp[0].proof, &mr, &sr, &mem, &why);
+        if (cls == NODUS_SC_RIGHT)
+            cls = (int)nodus_sc_proof_settings(a->grp[0].proof, &cr, &set, &why);
+        g_res[RES_WHY] = why;
+    }
+    if (cls != NODUS_SC_RIGHT) { rc = class_rc(cls, again); goto done; }
+    /* the keys were taken from the same rows, now proven: the same members in
+     * the same order. (None: the one key asked was the node's own.) */
+    if (mem.n != 0 && (mem.n != a->n_keys || memcmp(a->keys, mem.fp, mem.n * 64u) != 0)) {
+        rc = NL_R_NO_ANSWER;
+        goto done;
+    }
+
+    list = calloc(mem.n ? mem.n : 1u, NL_LIST_REC);
+    reg = calloc(NL_GROUP_KEYS, sizeof(*reg));
+    g_set_out = malloc(set.n ? set.n * NL_SET_REC : 1u);
+    if (list == NULL || reg == NULL || g_set_out == NULL) { rc = NL_R_FAULT; goto done; }
+    for (size_t base = 0; base < mem.n; base += NL_GROUP_KEYS) {
+        nl_group_t     *g = &a->grp[base / NL_GROUP_KEYS];
+        size_t          cn = mem.n - base < NL_GROUP_KEYS ? mem.n - base : NL_GROUP_KEYS;
+        nodus_sc_rows_t rr = { g->rows.rows, g->rows.rows_len, g->rows.height };
+
+        cls = (int)nodus_sc_proof_registry(g->proof, &rr, reg, cn, &why);
+        g_res[RES_WHY] = why;
+        if (cls != NODUS_SC_RIGHT) { rc = class_rc(cls, again); goto done; }
+        for (size_t k = 0; k < cn; k++) {
+            uint8_t *rec = list + (base + k) * NL_LIST_REC;
+
+            memcpy(rec, mem.fp[base + k], 64u);
+            if (reg[k].state == NODUS_SC_REG_PROVEN)
+                memcpy(rec + 64, reg[k].row.payee_fp, 64u);
+            memcpy(rec + 128, &mem.fail_streak[base + k], 4u);
+            rec[132] = (uint8_t)reg[k].state;
+        }
+    }
+    /* the settings, as rows of NL_SET_REC bytes */
+    for (size_t k = 0; k < set.n; k++) {
+        uint64_t v[5];
+
+        v[0] = set.rows[k].param_id;
+        v[1] = set.rows[k].new_value;
+        v[2] = set.rows[k].effective_block;
+        v[3] = set.rows[k].commit_block;
+        v[4] = set.rows[k].proposal_nonce;
+        memcpy(g_set_out + k * NL_SET_REC, v, NL_SET_REC);
+    }
+    g_set_out_n = set.n;
+    g_set = set;                             /* kept for nl_settings_at */
+    memset(&set, 0, sizeof(set));
+    g_list = list;
+    list = NULL;
+    g_list_n = mem.n;
+    g_list_h = g_res[RES_PROOF_H] = (double)nodus_sc_proof_height(a->grp[0].proof);
+    g_list_epoch = mem.have_set ? (double)mem.epoch_start : 0;
+    rc = NL_R_OK;
+done:
+    if (rc != NL_R_OK) { free(g_set_out); g_set_out = NULL; }
+    free(list);
+    free(reg);
+    nodus_sc_members_free(&mem);
+    nodus_sc_settings_free(&set);
     return rc;
 }
 
 /* nl_refresh_list(i, newest_verified, now_s, now_ns) (ASYNC): learn the nodes
- * of the chain over open session `i` (plan 5.1 "Entries"). One leg-5 proof, the
- * header h + 1 through the light client, then dnac_storage_rows tables 1
- * (member rows), 2 (set headers), 4 (chain settings) and 5 (registry rows with
- * the owner) — every list hashed to the roots the proof gave, by
- * nodus_state_check.c; nothing of an answer is used unless its class is RIGHT.
- * The node's rule-set generation is asked first (5.2): a newer one is
- * NL_R_NEWER_GEN, no mark. `newest_verified` is the caller's (see
+ * of the chain over open session `i` (plan 5.1 "Entries"): dnac_storage_rows
+ * tables 1 (member rows), 2 (set headers) and 4 (chain settings), the leg-5
+ * proofs of the members and table 5 (registry rows with the owner), then the
+ * header h + 1 through the light client — every list hashed to the roots the
+ * proof gave, by nodus_state_check.c; nothing of an answer is used unless its
+ * class is RIGHT. The node's rule-set generation is asked first (5.2): a newer
+ * one is NL_R_NEWER_GEN, no mark. `newest_verified` is the caller's (see
  * nl_proof_verify). Retried up to 3 times when the rows and the proof name
  * different heights (a block came in between: nobody's fault).
  * Returns 0 and the lists (nl_list_*, nl_settings_*; nl_res(RES_PROOF_H) the
  * proof's height); a class of nodus_state_check as
  * NL_R_BAD_NODE (the node may be marked), NL_R_NO_HEADER, NL_R_BUSY,
- * NL_R_NO_ANSWER, NL_R_UNSUPPORTED (an older node), NL_R_NEWER_GEN. */
+ * NL_R_NO_ANSWER, NL_R_UNSUPPORTED (an older node), NL_R_NEWER_GEN.
+ * NL_R_NO_HEADER keeps the answer (g_pend, nl_res(RES_PROOF_H) = h): the caller
+ * waits for block h + 1 and calls again with the same session. */
 EMSCRIPTEN_KEEPALIVE int nl_refresh_list(int i, double newest_verified,
                                          double now_s, int now_ns)
 {
@@ -2536,135 +2710,31 @@ EMSCRIPTEN_KEEPALIVE int nl_refresh_list(int i, double newest_verified,
 
     res_clear();
     list_drop();
+    if (g_pend.on && (s == NULL || s->state != 2 || g_pend.sess != i ||
+                      memcmp(g_pend.pin, s->pin.bytes, 64u) != 0)) pend_drop();
     if (s == NULL || s->state != 2 || s->kind != NL_KIND_NET ||
         !(newest_verified >= 0) || g_client == NULL) return NL_R_ARG;
-    rc = sess_generation(s, &gen);
-    if (rc != NL_R_OK) return rc;
-    if (gen > NODUS_SA_RULESET_GEN) return NL_R_NEWER_GEN;
-    if (gen == 0) return NL_R_NO_ANSWER;
-    /* only the KNOWN generation can lead to BAD_NODE (5.2): a lower one is an
-     * older node, not a liar, and not a reason for "update your wallet" */
-    if (gen < NODUS_SA_RULESET_GEN) return NL_R_OLDER_GEN;
-
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint8_t         *m_rows = NULL, *s_rows = NULL, *c_rows = NULL, *raw = NULL;
-        size_t           m_len = 0, s_len = 0, c_len = 0;
-        uint64_t         m_h = 0, s_h = 0, c_h = 0;
-        bool             moved = false, again = false;
-        nodus_sc_proof_t *proof = NULL;
-        nodus_sc_members_t mem;
-        nodus_sc_settings_t set;
-        uint8_t          hint[128 * 64];
-        size_t           n_hint = 0;
-        int              cls;
-
-        memset(&mem, 0, sizeof(mem));
-        memset(&set, 0, sizeof(set));
-        rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_MEMBERS, &m_rows, &m_len, &m_h, &moved);
-        if (rc == NL_R_OK) rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_SETS, &s_rows, &s_len, &s_h, &moved);
-        if (rc == NL_R_OK) rc = fetch_table(s, NODUS_DNAC_STORAGE_ROWS_T_CONFIG, &c_rows, &c_len, &c_h, &moved);
-        if (rc != NL_R_OK) {
-            free(m_rows); free(s_rows); free(c_rows);
-            if (moved && attempt + 1 < 3) continue;
-            return rc;
-        }
-        /* the keys of the proof: members of the newest set as the rows say
-         * (a hint only: the proof and the checks decide what is true); a
-         * chain with none is asked about this node's own key hash */
-        if (s_len >= 72u && m_len % 84u == 0 && s_len % 72u == 0) {
-            uint64_t newest_epoch = 0;
-
-            for (size_t k = 0; k < s_len / 72u; k++) {
-                uint64_t e = be64(s_rows + k * 72u);
-
-                if (e > newest_epoch) newest_epoch = e;
-            }
-            for (size_t k = 0; k < m_len / 84u && n_hint < 128u; k++) {
-                if (be64(m_rows + k * 84u) == newest_epoch) {
-                    memcpy(hint + n_hint * 64u, m_rows + k * 84u + 8u, 64u);
-                    n_hint++;
-                }
-            }
-        }
-        if (n_hint == 0) { memcpy(hint, s->pin.bytes, 64u); n_hint = 1; }
-
-        cls = fetch_proof5(s, hint, n_hint, gen, (uint64_t)newest_verified, now,
-                           &proof, &raw);
-        if (cls == NODUS_SC_RIGHT) {
-            nodus_sc_rows_t mr = { m_rows, m_len, m_h };
-            nodus_sc_rows_t sr = { s_rows, s_len, s_h };
-            nodus_sc_rows_t cr = { c_rows, c_len, c_h };
-            nodus_sc_why_t  why = NODUS_SC_WHY_NONE;
-
-            cls = (int)nodus_sc_proof_members(proof, &mr, &sr, &mem, &why);
-            g_res[RES_WHY] = why;
-            if (cls == NODUS_SC_RIGHT) {
-                cls = (int)nodus_sc_proof_settings(proof, &cr, &set, &why);
-                g_res[RES_WHY] = why;
-            }
-            if (cls == NODUS_SC_RIGHT)
-                g_res[RES_PROOF_H] = (double)nodus_sc_proof_height(proof);
-        }
-        free(m_rows); free(s_rows); free(c_rows);
-        again = (cls == NODUS_SC_ASK_AGAIN);
-
-        if (cls == NODUS_SC_RIGHT) {
-            /* the registry rows (the owner), in chunks of 128 members */
-            size_t   n = mem.n;
-            uint8_t *list = calloc(n ? n : 1u, NL_LIST_REC);
-            int      reg_rc = NL_R_OK;
-
-            if (list == NULL) { rc = NL_R_FAULT; goto done_attempt; }
-            for (size_t base = 0; base < n && reg_rc == NL_R_OK; base += 128u) {
-                size_t cn = n - base < 128u ? n - base : 128u;
-                /* the first chunk reuses the proof already fetched when its
-                 * keys are exactly these members in this order */
-                bool   same = base == 0 && cn == n_hint &&
-                              memcmp(hint, mem.fp, cn * 64u) == 0;
-
-                reg_rc = registry_chunk(s, &mem, base, cn, gen,
-                                        (uint64_t)newest_verified, now, list,
-                                        &again, same ? proof : NULL);
-            }
-            if (reg_rc != NL_R_OK) {
-                free(list);
-                rc = reg_rc;
-                goto done_attempt;
-            }
-            /* the settings, as rows of NL_SET_REC bytes */
-            g_set_out = malloc(set.n ? set.n * NL_SET_REC : 1u);
-            if (g_set_out == NULL) { free(list); rc = NL_R_FAULT; goto done_attempt; }
-            for (size_t k = 0; k < set.n; k++) {
-                uint64_t v[5];
-
-                v[0] = set.rows[k].param_id;
-                v[1] = set.rows[k].new_value;
-                v[2] = set.rows[k].effective_block;
-                v[3] = set.rows[k].commit_block;
-                v[4] = set.rows[k].proposal_nonce;
-                memcpy(g_set_out + k * NL_SET_REC, v, NL_SET_REC);
-            }
-            g_set_out_n = set.n;
-            g_set = set;                     /* kept for nl_settings_at */
-            memset(&set, 0, sizeof(set));
-            g_list = list;
-            g_list_n = n;
-            g_list_h = g_res[RES_PROOF_H];
-            g_list_epoch = mem.have_set ? (double)mem.epoch_start : 0;
-            rc = NL_R_OK;
-            goto done_attempt;
-        }
-        /* not RIGHT */
-        rc = class_rc(cls, &again);
-    done_attempt:
-        nodus_sc_members_free(&mem);
-        nodus_sc_settings_free(&set);
-        nodus_sc_proof_free(proof);
-        free(raw);
-        if (again && attempt + 1 < 3) continue;
-        return rc;
+    if (!g_pend.on) {
+        rc = sess_generation(s, &gen);
+        if (rc != NL_R_OK) return rc;
+        if (gen > NODUS_SA_RULESET_GEN) return NL_R_NEWER_GEN;
+        if (gen == 0) return NL_R_NO_ANSWER;
+        /* only the KNOWN generation can lead to BAD_NODE (5.2): a lower one is
+         * an older node, not a liar, and not a reason for "update your wallet" */
+        if (gen < NODUS_SA_RULESET_GEN) return NL_R_OLDER_GEN;
+    } else {
+        gen = g_pend.gen;
     }
-    return NL_R_NO_ANSWER;
+    for (int attempt = 0; ; attempt++) {
+        bool again = false;
+
+        rc = g_pend.on ? NL_R_OK
+                       : ask_list(s, i, gen, (uint64_t)newest_verified, &again);
+        if (rc == NL_R_OK) rc = judge_list(now, &again);
+        if (rc == NL_R_NO_HEADER) return rc;               /* kept */
+        pend_drop();
+        if (!again || attempt == 2) return rc;
+    }
 }
 
 /* nl_list_count / nl_list_ptr: the learned members, NL_LIST_REC bytes each:
@@ -2839,6 +2909,7 @@ EMSCRIPTEN_KEEPALIVE int nl_reset(void)
 {
     proof_drop();
     list_drop();
+    pend_drop();
     client_drop();
     for (size_t i = 0; i < g_nsess; i++) {
         sess_close(&g_sess[i]);

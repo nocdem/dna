@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef QGP_FAULT_INJECT
+#include "crypto/utils/qgp_log.h"
+#endif
 #include "crypto/utils/qgp_safe_string.h"   /* unsafe-string poison guard */
 
 #define MINUTE_MS 60000u
@@ -553,6 +556,23 @@ static void get_unavailable(kad_node_t *n, op_t *op, uint8_t reason) {
     op_end(n, op);
 }
 
+#ifdef QGP_FAULT_INJECT
+/** TEST ONLY (-DQGP_FAULT_INJECT=ON, never a Release build): the lie "norecord"
+ *  of NODUS_FAULT_LIE (the list: nodus_witness_handlers.c). A record this node
+ *  found is answered "does not exist"; stores are taken honestly. */
+static void lie_norecord(kad_get_result_t *res) {
+    const char *e = getenv("NODUS_FAULT_LIE");
+    if (res->code != KAD_GET_FOUND || !e || !strstr(e, "norecord"))
+        return;
+    QGP_LOG_WARN("KAD_NODE", "QGP_FAULT_INJECT lie=norecord: %d record(s) "
+                 "answered as not there", (int)res->count);
+    res->code = KAD_GET_EMPTY;
+    res->count = 0;
+    res->recs = NULL;
+    res->more = false;
+}
+#endif
+
 /** Every holder has answered as far as it will: choose, answer, correct. */
 static void get_finish(kad_node_t *n, op_t *op) {
     kad_get_result_t res;
@@ -607,6 +627,9 @@ static void get_finish(kad_node_t *n, op_t *op) {
     } else {
         res.code = KAD_GET_UNAVAILABLE;
     }
+#ifdef QGP_FAULT_INJECT
+    lie_norecord(&res);
+#endif
     get_answer(n, op, &res);
     free(recs);
     to_correction(n, op);

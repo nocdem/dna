@@ -202,7 +202,7 @@ try {
       },
       async vaultHistory({ descriptor }) { return history(infoFor(descriptor).address); },
       async nameOf({ owner }) { const name = chainNames.get(owner); return name ? { found: true, name, committedHeight: '5012' } : { found: false, committedHeight: '5012' }; },
-      async nameLookup({ name }) { const owner = [...chainNames].find(([, n]) => n === name)?.[0]; return owner ? { found: true, owner } : { found: false }; },
+      async nameLookup({ name }) { const owner = [...chainNames].find(([, n]) => n === name)?.[0]; return owner ? { found: true, owner, registeredHeight: '10', committedHeight: '5012' } : { found: false, committedHeight: '5012' }; },
       async vaultReview({ request: r }) {
         if (refuse.has(r.digest)) throw new Error(NOT_OWNED);
         if (cannot.has(r.digest)) throw new Error(TIP_UNKNOWN);

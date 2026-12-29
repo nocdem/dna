@@ -867,6 +867,7 @@ function reset() {
 export const nodusRolesExtension = {
   nodusReady(detail) { start(detail); },
   nodusClosing() { reset(); },
+  nodusLeaving() { reset(); },
   nodusUnavailable() { reset(); },
   vaultDeleting() { reset(); },
   locked() { reset(); }

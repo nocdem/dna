@@ -79,6 +79,16 @@ test('the session moved to a learned node during the question: it is asked again
   await w.client.claimSubmit({ bytes: Uint8Array.of(1) }); assert.deepEqual(w.asked, [['claimSubmit', 'main']]);
 });
 
+// The same move while the question still WAITS in the queue. Fails on the code before the change: the check was made before the wait, so a
+// claim could be sent through the learned node the module had gone to meanwhile.
+test('the session moved to a learned node before the question was made: it is made at an entry node, also what is sent once', async t => {
+  const w = await world(t, { at: ENTRY_FP });
+  let free; w.answers = { balance: () => new Promise(resolve => { free = () => resolve({ total: '1', spendable: '1', tokens: [] }); }) };
+  const slow = w.client.balance(), claim = w.client.claimSubmit({ bytes: Uint8Array.of(1) });
+  await new Promise(resolve => setImmediate(resolve)); w.at = LEARNED; free(); await slow; await claim;
+  const claims = w.asked.filter(([name]) => name === 'claimSubmit'); assert.equal(claims.length, 1, 'once'); assert.notEqual(claims[0][1], 'main', 'not at the learned node');
+});
+
 test('an entry node that cannot be reached is replaced by another; when none can, the text says so and nothing of the learned node is used', async t => {
   const w = await world(t, { dead: [ENTRY_FP, ENTRY_2] });
   await w.client.namePrices(); assert.equal(w.asked[0][1], ENTRY_3);
@@ -154,11 +164,18 @@ test('height and price with no proof at a learned node: an entry node\'s, marked
 });
 test('a node whose height does not fit the verified one is left, without a mark, and not taken again in this opening', async t => {
   const left = [], w = await world(t, { verifier: { heights: async () => 1000n, leave: fp => left.push(fp) } });
-  await assert.rejects(senderBasis(w.client).height(1031n), /does not fit the chain/); assert.deepEqual(left, [LEARNED]);
+  await assert.rejects(senderBasis(w.client).height(1031n), /does not fit the chain\. Nothing was sent\. The wallet is taking another node; try again/); assert.deepEqual(left, [LEARNED]);
   await senderBasis(w.client).height(1030n); assert.equal(left.length, 1, '30 blocks are allowed');
   const leaves = [], list = createNodeList({ saved: false, serverFingerprint: () => LEARNED, onLeave: at => leaves.push(at.pin), deps: { openLightStore: async () => { throw new Error('no store'); } } });
   assert.equal(list.leaveNode(ENTRY_2), false, 'only the node the session is at'); assert.equal(list.leaveNode(LEARNED), true);
+  assert.deepEqual(leaves, [], 'the refusal is shown first, then the connection closes'); await new Promise(resolve => setTimeout(resolve, 2));
   assert.deepEqual(leaves, [LEARNED]); await list.stop();
+  // a false proof: the node is left in a turn of its own (the proof's result is still handed on), an entry node too, but once
+  let here = LEARNED; const gone = [], second = createNodeList({ saved: false, serverFingerprint: () => here, onLeave: at => gone.push(at.pin), deps: { openLightStore: async () => { throw new Error('no store'); } } });
+  const turn = () => new Promise(resolve => setTimeout(resolve, 2));
+  assert.equal(second.markBadNode(LEARNED), true); assert.deepEqual(gone, [], 'not inside the call'); await turn(); assert.deepEqual(gone, [LEARNED]);
+  here = ENTRY_FP; assert.equal(second.markBadNode(ENTRY_FP), false, 'never marked'); await turn(); second.markBadNode(ENTRY_FP); await turn();
+  assert.deepEqual(gone, [LEARNED, ENTRY_FP], 'an entry node is left once in an opening'); await second.stop();
 });
 test('nameQuote asks prices and the own name where an answer counts', async t => {
   const w = await world(t);

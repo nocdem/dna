@@ -43,7 +43,7 @@ export const NODUS_EXPIRY_AHEAD = 90n;
 export const NODUS_MAX_INPUTS = 15;
 // Upper bound on coins accepted from one list() answer. Not a chain rule: a
 // sanity cap so a hostile node cannot make the wallet hold an unbounded array.
-const MAX_LISTED_COINS = 1000;
+export const MAX_LISTED_COINS = 1000;
 const DECIMALS = NODUS_ASSET.decimals;
 // The signed envelope's full-wire id (0.1.78): the module's nsw_built_wire,
 // the builder's copy of the preflight wire_id (nodus/src/client/
@@ -520,6 +520,8 @@ export async function balances(chain, address, _endpoint, { signal, client, proo
   return rows;
 }
 
+// said when a node was left because it reports something that does not fit the chain (senderBasis leaveNode)
+const TRY_ELSEWHERE = 'The wallet is taking another node; try again in a moment.';
 // ── What every NODUS build that spends coins takes from the verified chain (package W2, plan 6.4 points 7 to 9, section 9
 // rows "Gas price" and "Height used for a new transaction's expiry", 9.1) ───────────────────────────────────────────────
 // prepare(), prepareStake, prepareHf6, prepareName and the smart-contract builds (src/evm/contract.js) all use it, so that no
@@ -541,6 +543,8 @@ export async function balances(chain, address, _endpoint, { signal, client, proo
 export function senderBasis(client, { heights = null, entryNode = true, unresolved = 0, budgetMs = 20_000 } = {}) {
   const verifier = client.verifier ?? null;
   if (heights === null && typeof verifier?.heights === 'function') heights = verifier.heights;
+  // the session's node reports something that does not fit the chain: the surface takes another one (src/nodus/node-book.js leaveNode)
+  const leaveNode = () => { const at = client.serverFingerprint?.() ?? ''; if (at !== '') verifier?.leave?.(at); };
   let entrySteady = true;
   const entryAt = fp => (typeof verifier.isEntry === 'function' ? verifier.isEntry(fp) === true : (typeof verifier.entryNode === 'function' ? verifier.entryNode() : true));
   // An answer is an ENTRY node's only when the session was at the same entry node before and after each call (the module
@@ -586,9 +590,8 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
       if (facts.verified !== null) {
         const spread = BigInt(PROOF_WINDOW_BLOCKS);
         if (tip > facts.verified + spread || tip + spread < facts.verified) {
-          const at = client.serverFingerprint?.() ?? '';
-          if (at !== '') verifier?.leave?.(at);
-          throw new Error('The connected Nodus node reports a block height that does not fit the chain. Nothing was sent; try again later.');
+          leaveNode();
+          throw new Error(`The connected Nodus node reports a block height that does not fit the chain. Nothing was sent. ${TRY_ELSEWHERE}`);
         }
         facts.base = facts.verified;
       } else if (isEntryNode()) {
@@ -631,14 +634,16 @@ export function senderBasis(client, { heights = null, entryNode = true, unresolv
         let again = null;
         try { again = await within(() => verifier.gasPrice({ force: true })); } catch { again = null; }
         if (typeof again === 'bigint') {
-          // the node still names another price than the chain's settings say: it is wrong, nothing is built
-          if (again === facts.price) throw error;
+          // the node still names another price than the chain's settings say: it is wrong, nothing is built, and the session goes to
+          // another node, where the next try is made (no mark: a price that changes in these very blocks looks the same)
+          if (again === facts.price) { leaveNode(); error.message += ` ${TRY_ELSEWHERE}`; throw error; }
           facts.price = again; facts.priceReportedByOne = false;
         } else if (isEntryNode() || canAskEntry()) {
           facts.priceAtEntry = !isEntryNode();
           facts.price = null; facts.priceReportedByOne = verifier !== null;
         } else throw priceWaits();
-        return seen(() => run(extra(), options()));
+        try { return await seen(() => run(extra(), options())); }
+        catch (second) { if (second?.gasMismatch === true && facts.price !== null) { leaveNode(); second.message += ` ${TRY_ELSEWHERE}`; } throw second; }
       }
     },
     // After the build: the node's price, height and listing counted as an entry node's only while the session stayed at one.

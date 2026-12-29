@@ -29,10 +29,13 @@ it wherever a detail matters.
 > It checks the machine (root, OS, AVX/BMI2/ADX), installs the build tools, downloads the
 > latest `main` and builds it, packages it with `deploy/make-dist.sh`, asks for the public IP,
 > writes `/etc/nodus-network.json` and `/etc/nodus.conf` exactly as in step 3, offers to open
-> TCP 4004 in ufw, installs with the package's `install.sh --layout split` and prints the node's
+> TCP 4004 (and, for the browser entry, TCP 443) in ufw, installs with the package's
+> `install.sh --layout split`, sets up the [browser entry](#browser-entry-wallets-in-a-browser-reach-your-node)
+> of a new node and prints the node's
 > fingerprint. Run again on the same machine it **updates** the node (key, settings and chain
 > data are kept; the installed commit is in `/var/lib/nodus/install-commit`). Options:
-> `--help`. The script is `website/install-node.sh` in this repository; its SHA-256 is on the
+> `--help` (among them `--ip`, `--yes`, `--open-firewall`, `--web`, `--no-web`, `--remove-web`,
+> `--build-only`, `--force`). The script is `website/install-node.sh` in this repository; its SHA-256 is on the
 > Wiki page. Then continue with step 5. The steps below are what it does, for doing it by hand.
 
 > **Two words that look alike.** The `nodus-storage` *program* is the DHT half of a node. It
@@ -453,6 +456,73 @@ its data or the node's key.
   downloads both travel on 4004. The other ports (4000-4002) serve the DHT and clients; the
   storage role does not need them reachable from the internet (`nodus-cli` on the node itself
   uses 4001 on `127.0.0.1`).
+- A browser entry (next section) is optional. Without it the node is complete and earns the
+  same; only wallets that run in a browser cannot reach it.
+
+## Browser entry: wallets in a browser reach your node
+
+The web wallet, Nodus Connect and the wallet extension run in a browser, and a browser cannot
+open a plain TCP connection. A node that has a **browser entry** can be used by them: the wallet
+learns the node from the chain (the node's address is in its signed address record) and
+connects to it over `wss://<your IP>:443`. The node's own listener stays on
+`127.0.0.1:4005` (`"ws_port": 4005` in `/etc/nodus.conf`); a reverse proxy, the program Caddy,
+takes the connection on port 443 with a free certificate for your server's IP address and passes
+it on. Nobody signs up anywhere: no account, no e-mail address, no domain name. The node also tells
+the other nodes that it has the entry (`wss://<your IP>:443` in its 4004 handshake), which only
+helps wallets to try such nodes first. How it works and what is checked:
+[`DEPLOY_RUNBOOK.md` §2.4](DEPLOY_RUNBOOK.md), `ARCHITECTURE.md` §22.
+
+**What the install command does about it** (`website/install-node.sh`):
+
+- **A new node** gets the entry together with the node, unless you give `--no-web` or
+  something is in the way (below). The script writes `"ws_port": 4005` into the new settings,
+  installs Caddy from the Caddy project's own signed package source (the key's fingerprint is
+  written in the script and checked; the source may deliver the package `caddy` and nothing
+  else), blocks the package's own service `caddy` so that it never opens a port, and starts
+  its own service `nodus-web` (settings `/etc/nodus-web/Caddyfile`, certificates in
+  `/var/lib/nodus-web`). It then waits up to 3 minutes for the certificate.
+- **A firewall question**, only when `ufw` is active: "The ufw firewall is on. Allow TCP 4004
+  (other nodes) and TCP 443 (wallets in a browser)?" With `--yes`, or without a terminal,
+  nothing is asked and nothing is opened unless you give `--open-firewall`.
+- **An existing node is not changed by an update.** Its settings and its firewall stay byte for
+  byte as they were. If the node has no browser entry, the script asks once: "Wallets in a
+  browser cannot reach this node. Set that up? It changes the node's settings and needs port
+  443." Without a terminal, or with `--yes`, the answer is no and the script says to run it
+  again with `--web`. `--web` means yes; `--no-web` means no and asks nothing. After a yes it
+  copies the settings to `/etc/nodus.conf.bak-web`, adds the line, restarts `nodus-core` and
+  waits up to 60 seconds until the node runs and `127.0.0.1:4005` is open. If that fails, or
+  the script is cut off and run again, the copy goes back and the script says the node runs
+  as before. A node whose settings already name a `ws_port` that this script did not write is
+  not touched and not asked.
+- **Nothing foreign is touched.** If Caddy, its package, its service or `/etc/caddy` is already
+  on the server, or any program uses port 443 or 4005, or a file the script would write exists
+  and is not its own, the entry is left out, the script says why and that the node works and
+  earns the same, and nothing of the other program is changed. The address must be a public
+  IPv4 address; for a private one no certificate can be had and the entry is left out.
+- **A run that is cut off** ends in one of two states: the node as before, or the node with the
+  entry. The script keeps a journal, `/var/lib/nodus/web-install.record`, of what it added.
+- **Two lines at the end** tell the result: "Certificate: received, port 443 is open to the
+  internet." and "Entry: the node answers. Wallets in a browser can now reach it." The first
+  comes from Let's Encrypt itself: it connects to port 443 of the address, so a certificate
+  proves that the port is open. The second is the script's own check that a browser-style
+  connection to `127.0.0.1:443` is answered by the node; it says nothing about the port. If the
+  certificate does not come, the script says that port 443 usually cannot be reached from the
+  internet, to open TCP 443 on the provider's firewall page or, at home, forward 443 in the
+  router, and that it is tried again by itself. When Let's Encrypt's limit (5 equal
+  certificates in 7 days) is reached, the script names the time of the next try.
+- **Removal:** `sudo bash install-node.sh --remove-web` takes away exactly what the script
+  added for the entry and takes the `ws_port` line out of the settings, if it is still the
+  line the script wrote (a line that was changed afterwards is left and the script says so;
+  the node's core service is then restarted). The certificate folder
+  `/var/lib/nodus-web` stays, because the certificate limit above applies to a new one.
+- **Updates.** `nodus-web` renews the certificate itself. The script's update restarts
+  `nodus-web` when its program on disk is newer than the running one.
+
+**Doing it by hand, or with your own web server.** Step 1 and 2 of
+[`DEPLOY_RUNBOOK.md` §2.4](DEPLOY_RUNBOOK.md) are the manual way (the same `ws_port`, a reverse
+proxy on 443 that forwards to `127.0.0.1:4005` and sets `X-Forwarded-For`). An owner with a web
+server of their own can use it instead of Caddy; the setting used on the swap machine (nginx
+and the program lego) is in `website/deploy/README.md`.
 
 ## Windows light storage node (`nodus-light`)
 

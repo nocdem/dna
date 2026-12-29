@@ -17,7 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createNodeBook } from '../src/nodus/node-book.js';
-import { createSecondNodes, NODE_MS, OTHERS_MAX, TOTAL_MS, READ_GAP_MS } from '../src/connect/second-nodes.js';
+import { createSecondMemory, createSecondNodes, NODE_MS, OTHERS_MAX, TOTAL_MS, READ_GAP_MS } from '../src/connect/second-nodes.js';
 
 const pin = i => i.toString(16).padStart(128, '0');
 const OURS = 'aa'.repeat(64);
@@ -82,7 +82,7 @@ function world({ learned = others(4), answer, seed = 3, listed = true, locked = 
       return use({ pin: target.pin, read: async () => { if (result === HANG) return new Promise(() => {}); return result; } });
     }
   };
-  const memory = { notFound: new Map(), barred: new Set() };
+  const memory = createSecondMemory();
   const logs = [];
   const nodes = createSecondNodes({ client, now: clock.now, after: clock.after, stopAfter: clock.stop, memory, log: line => logs.push(line), randomInt: seeded(seed + 1) });
   return { nodes, clock, dials, left, memory, logs, client, ownerOf };
@@ -176,6 +176,13 @@ test('no node of another owner (or the list locked, or not learned): two of ours
   assert.equal(await learnedWorld.nodes.prepare(), true);
 });
 
+test('one node has the record and no second answer comes: that is enough to know that the connected node was wrong', async () => {
+  // every node but one is silent; the one is asked in every world, because the draw goes on until nobody is left
+  const w = world({ learned: others(1), answer: p => (p === pin(10) ? FOUND : BAD) });
+  const out = await drive(w.clock, w.nodes.beforeCreating(ask));
+  assert.equal(out.create, false); assert.equal(out.found?.outcome, 'found', 'not only "could not be checked"');
+});
+
 // ── reading back ──────────────────────────────────────────────────────────
 const has = answer => answer.outcome === 'found' && answer.version >= 5;
 const STORED = { outcome: 'found', version: 5 }, NEWER = { outcome: 'found', version: 6 }, OLDER = { outcome: 'found', version: 4 };
@@ -189,33 +196,49 @@ test('"saved" only when both nodes return this version or a newer valid one', as
   assert.ok(w.dials.every(d => d.keep === true), 'the session stays open for the next read of the same node');
 });
 
+// The page stores again between two rounds (another main session), so each round is a call of its own; `rounds` runs them to the end.
+async function rounds(w) {
+  const outs = [];
+  for (;;) {
+    const from = w.dials.length, out = await drive(w.clock, w.nodes.readBack({ kind: 'profile', read: ask, has }));
+    outs.push({ ...out, dials: w.dials.slice(from) });
+    if (out.saved || out.last || outs.length > 9) return outs;
+  }
+}
 test('an older version is not "saved": the node is read again, three times, and then not drawn again in this opening', async () => {
-  const w = world({ answer: p => (p === pin(10) ? OLDER : STORED) });
-  const out = await drive(w.clock, w.nodes.readBack({ read: ask, has }));
-  assert.equal(out.saved, true, 'the next pair has it');
-  const sicks = w.dials.filter(d => d.pin === pin(10));
-  assert.ok(sicks.length === 0 || sicks.length === 3, 'a node that was drawn at all was asked exactly three times');
-  if (sicks.length === 3) {
+  let drawn = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const w = world({ seed, answer: p => (p === pin(10) ? OLDER : STORED) });
+    const outs = await rounds(w), sicks = w.dials.filter(d => d.pin === pin(10));
+    assert.equal(outs.at(-1).saved, true);
+    if (sicks.length === 0) { assert.equal(outs.length, 1, 'a pair without it has the record at once'); continue; }
+    drawn++;
+    assert.equal(sicks.length, 3, 'asked exactly three times, in one round'); assert.equal(outs[0].saved, false, 'its round failed: the page stores again');
     assert.ok(w.memory.barred.has(pin(10)), 'not drawn again in this opening');
     assert.ok(sicks[2].at - sicks[0].at >= 2 * READ_GAP_MS && sicks[2].at - sicks[0].at < 60_000, 'three reads within 60 s');
   }
-  assert.ok(w.dials.filter(d => d.pin === pin(10)).length <= 3, 'never again after it was barred');
+  assert.ok(drawn >= 3, `the node with the older version was drawn in ${drawn} of 12 worlds`);
 });
 
-test('a node that always says "not found" is not drawn again; after two failed rounds two of ours read it back', async () => {
+test('nodes that always say "not found" are not drawn again; after two failed rounds two of ours read it back', async () => {
   const w = world({ learned: others(4), answer: p => (w.ownerOf.get(p) === 'ours' ? STORED : EMPTY) });
-  const out = await drive(w.clock, w.nodes.readBack({ read: ask, has }));
-  assert.equal(out.saved, true, 'ours had it');
+  // both rounds must meet a node of another owner: every pair holds one
+  const outs = await rounds(w);
+  assert.deepEqual(outs.map(o => [o.saved, o.last ?? null]), [[false, false], [false, false], [true, null]], 'two rounds failed, the third was the way out');
   const dialsOthers = w.dials.filter(d => d.owner !== 'ours');
-  for (const d of new Set(dialsOthers.map(x => x.pin))) assert.ok(dialsOthers.filter(x => x.pin === d).length <= 3, 'a barred node is not asked again');
-  assert.ok(w.dials.slice(-2).every(d => d.owner === 'ours'), 'the last round was the way out: two of ours');
-  assert.equal(new Set(w.dials.slice(-2).map(d => d.pin)).size, 2);
+  for (const d of new Set(dialsOthers.map(x => x.pin))) assert.equal(dialsOthers.filter(x => x.pin === d).length, 3, 'three times, and never again');
+  assert.equal(outs[2].dials.length, 2); assert.ok(outs[2].dials.every(d => d.owner === 'ours'), 'two of ours'); assert.equal(new Set(outs[2].dials.map(d => d.pin)).size, 2);
+  assert.equal(w.memory.rounds.size, 0, 'a record that is confirmed starts from the beginning the next time');
 });
 
-test('if ours do not find it either: not saved', async () => {
+test('if ours do not find it either: not saved, and the page is told that this was the last way; the next round asks ours again', async () => {
   const w = world({ learned: others(4), answer: () => EMPTY });
-  const out = await drive(w.clock, w.nodes.readBack({ read: ask, has }));
-  assert.deepEqual(out, { saved: false });
+  const outs = await rounds(w);
+  assert.deepEqual(outs.map(o => [o.saved, o.last]), [[false, false], [false, false], [false, true]]);
+  for (let i = 0; i < 6; i++) {
+    const from = w.dials.length, out = await drive(w.clock, w.nodes.readBack({ kind: 'profile', read: ask, has }));
+    assert.deepEqual(out, { saved: false, last: true }); assert.ok(w.dials.length > from, 'somebody is still asked, also when each of ours had said "not found" before');
+  }
 });
 
 test('a node that cannot be read while reading back is replaced, not counted as "not found"', async () => {

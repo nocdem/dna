@@ -217,7 +217,22 @@ test('private, loopback, link-local and reserved addresses are not public', () =
   for (const host of ['10.0.0.1', '127.0.0.1', '169.254.1.1', '172.16.0.1', '172.31.255.255', '192.168.0.1', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', 'node.example', '1.2.3']) {
     assert.equal(isPublicIPv4(host), false, host);
   }
-  for (const host of ['164.68.116.180', '172.32.0.1', '100.63.0.1', '8.8.8.8']) assert.equal(isPublicIPv4(host), true, host);
+  for (const host of ['164.68.116.180', '172.32.0.1', '100.63.0.1', '8.8.8.8', '192.0.78.12']) assert.equal(isPublicIPv4(host), true, host);
+  for (const host of ['192.0.0.1', '192.0.2.1', '198.51.100.1', '203.0.113.1', '198.18.0.1']) assert.equal(isPublicIPv4(host), false, host);
+});
+
+// The light module drops an address by a list of its own (crypto/nodus-light-wasm.c public_ipv4). An address only one of the two
+// refuses would be a node the wallet lists and can never dial, or one it never lists. The C function's body is plain enough to run
+// as JavaScript: both rules are asked for every /16 and for the /24s either of them names. Fails when one list is changed alone.
+test('the wallet and its light module refuse the same addresses', () => {
+  const source = readFileSync(new URL('../crypto/nodus-light-wasm.c', import.meta.url), 'utf8');
+  const body = /static bool public_ipv4\(const uint8_t a\[4\]\)\n\{\n([\s\S]*?)\n\}/.exec(source)?.[1];
+  assert.ok(body && /^[\s\w\[\]()&|=<>;*\/,.-]+$/.test(body), 'the C rule was found and holds comparisons only');
+  const inModule = new Function('a', body);
+  assert.equal(inModule([8, 8, 8, 8]), true); assert.equal(inModule([10, 0, 0, 1]), false);
+  for (let a = 0; a < 256; a++) for (let b = 0; b < 256; b++) for (const c of [0, 1, 2, 3, 99, 100, 101, 112, 113, 114, 255]) {
+    if (isPublicIPv4(`${a}.${b}.${c}.7`) !== inModule([a, b, c, 7])) assert.fail(`${a}.${b}.${c}.7: the wallet says ${isPublicIPv4(`${a}.${b}.${c}.7`)}, the module ${inModule([a, b, c, 7])}`);
+  }
 });
 
 test('at most 64 are kept: one for each /16 network first, then the rest at random', () => {
@@ -998,18 +1013,13 @@ test('10: stop() closes the light client first, so a round that waits ends at on
   assert.equal(late.closed, true, 'the store that opened after the end is closed at once');
 });
 
-// 12 and 13: the surfaces. These two read the source: the screens need a browser to run.
+// 12: the extension's screen. It reads the source: the screen needs a browser to run.
 test('12: the extension\u2019s wallet screen passes the node list\u2019s hold to the network definition', () => {
   const source = readFileSync(new URL('../extension/src/ui/wallet-screen.js', import.meta.url), 'utf8');
   assert.match(source, /nodusNetworkFor\(ui\.state\.nodus\?\.state === 'ready', \{ module: true, tokens: ui\.state\.nodus\?\.tokens, holdSending: sendingWaits\(ui\.state\.nodus\?\.nodes\) \}\)/);
 });
 
-test('13: Connect\u2019s own page says the text of case 7 when two signed histories end its connection', () => {
-  const source = readFileSync(new URL('../src/connect/ui/standalone.js', import.meta.url), 'utf8');
-  assert.match(source, /\$\{NODE_TEXTS\.locked\} Unlock again to continue\./);
-  assert.match(source, /endedByHistories = true; built\?\.lock\(\)/);
-  assert.match(source, /endedByHistories \?/);
-});
+// 13: Connect's own page with two signed histories: test/connect-connection.test.js.
 
 // 14. Fails on the code before the change: members were ordered by failed epochs only and handed over 12 at a time.
 test('14: untested nodes come web-announcing first, then fewer failed epochs, then random; exactly the nodes to be tested (at most 3) are handed over', async () => {

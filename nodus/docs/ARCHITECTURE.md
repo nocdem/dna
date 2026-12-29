@@ -697,7 +697,9 @@ all are in core except the witness IPC read budget, which is a count.
 - **Per-session chain budget.** Every request routed to the chain (`dnac_*`, `evm_*`) is charged to the
   session: a fixed 10 s window on core's monotonic clock, 300 units per window (`NODUS_CHAIN_RATE_*`,
   `nodus_server.h`; a JUDGMENT value). `dnac_spend` costs ⌈T2 payload bytes / 4627⌉ (one unit per
-  signature-sized span; a 1 MiB envelope costs ≤ 229), every other request 1. Over budget →
+  signature-sized span; a 1 MiB envelope costs ≤ 229), `dnac_light_block` costs
+  `NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS` = 10 (30 requests in a window; wallet node list plan 7.3 N-c;
+  `nodus_chain_request_units`), every other request 1. Over budget →
   `NODUS_ERR_RATE_LIMITED` (4), nothing forwarded; the SDK returns rc 4 to the caller. `dnac_cc_collect`
   from any identity other than this node's own is refused in core (the witness keeps its own check).
   There is no per-IP or node-wide limit: many sessions / IPs can still load a node's witness — the
@@ -1338,6 +1340,16 @@ the wallet extension and every other site. An old `"ws_origins"` key in `nodus.j
 now ignored.
 
 Startup logs `WebSocket entry listening on 127.0.0.1:<port>`.
+
+**The entry is announced to other nodes, and other owners can set it up.** A node whose `ws_port` is not 0 and whose
+`external_ip` is a dotted IPv4 address puts `wss://<external_ip>:443` into the NodeInfo field `rpc_address` of its 4004
+handshake (`nodus_p2p_host_web_entry_text`; the combined binary and the split `nodus-witness` both pass `ws_port` to the host
+through `nodus_server_witness_host_config`); other nodes hand it on to wallets as `"web": 1` in `dnac_node_addrs` (§22). The
+installer `website/install-node.sh` sets the entry up for other people: Caddy from the Caddy project's package source as the
+service `nodus-web`, a short-lived Let's Encrypt certificate for the node's IP address over port 443, with the journal and
+refusals described in `DEPLOY_RUNBOOK.md` §2.4 and `STORAGE_NODE.md` "Browser entry". A browser that connects here is a
+wallet that learned this node from the chain; it dials the address with exactly one key (§22), and whoever answers there
+without that key is refused before anything is sent.
 
 **One transport, two listening sockets.** The entry is NOT a second `nodus_tcp_t`.
 `srv->tcp` owns a second listening socket (`ws_listen_fd`, epoll marker
@@ -3599,7 +3611,8 @@ Tier 3 uses the same CBOR wire format as T1/T2 but with DNAC-specific method nam
 | `dnac_msig_utxo` | Client→Witness | A multisig vault MEMBER's query of the vault address's coins: `dnac_utxo`'s answer plus `trunc`; with `"nul"` exactly the named coins plus the `"nul"` marker; with `"tok"` one token's coins only (see "Vault-member queries") |
 | `dnac_msig_addr_history` | Client→Witness | A multisig vault MEMBER's query of the vault address's history: `dnac_addr_history`'s answer (see "Vault-member queries") |
 | `dnac_utxo_proof` | Client→Witness | Query UTXO existence proof |
-| `dnac_light_block` | Client→Witness | One cometbft `LightBlock` for the light client (decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`, APPROVED B1-B4). Request `{"h": u64}`, 0 = the latest stored block; response `{"h": u64 resolved height (never 0), "lb": bstr — the `tendermint.types.LightBlock` proto, ≤ `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES` (1 MiB)}`; the commit is the SEEN commit at the latest height, the canonical one below it. Errors: `HEIGHT_TOO_HIGH` (22, above the latest stored block), `NOT_FOUND` (pruned / not held, or no version-3 chain), `INTERNAL_ERROR` (read or encode fault, or an unreadable monotonic clock), `PROTOCOL_ERROR` (malformed request), `RATE_LIMITED` (4, the node-wide limit of `NODUS_LIGHT_BLOCK_RATE_PER_SEC` = 4 builds per second, refused before any store read). Answered to any authenticated session; the pinned-only rule is the client provider's. A peer's word, not a proven RPC (see "Light client packages 2 and 3") |
+| `dnac_light_block` | Client→Witness | One cometbft `LightBlock` for the light client (decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`, APPROVED B1-B4). Request `{"h": u64}`, 0 = the latest stored block; response `{"h": u64 resolved height (never 0), "lb": bstr — the `tendermint.types.LightBlock` proto, ≤ `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES` (1 MiB)}`; the commit is the SEEN commit at the latest height, the canonical one below it. Errors: `HEIGHT_TOO_HIGH` (22, above the latest stored block), `NOT_FOUND` (pruned / not held, or no version-3 chain), `INTERNAL_ERROR` (read or encode fault, or an unreadable monotonic clock), `PROTOCOL_ERROR` (malformed request), `RATE_LIMITED` (4, the node-wide limit of `NODUS_LIGHT_BLOCK_RATE_PER_SEC` = 4 builds per second, refused before any store read). Since the wallet node list the newest 32 FINISHED heights are answered from memory outside those 4 builds, and a request costs 10 units of the session's budget (§22). Answered to any authenticated session; the pinned-only rule is the client provider's. A peer's word, not a proven RPC (see "Light client packages 2 and 3") |
+| `dnac_node_addrs` | Client→Witness | The 4004 address each of up to 64 bonded nodes announces, asked by the SHA3-512 hash of its key, and whether it announces a browser entry (wallet node list plan 7.1; bytes `messenger/docs/PROTOCOL.md` "Node addresses request"). Request `"a": {"fps": [bstr(64), …]}` 1..64, strictly ascending; response `"r": {"h": u64, "rows": [{"fp", "addr", "web"}, …]}`. A hash that is not bonded, has no signed record or has no public IPv4 address is left out ("unknown", never "absent"). One unit of the session's budget; answered on the witness loop; no signature is sent (the key check of the connection decides who is reached). Errors: `PROTOCOL_ERROR` (also the fixed text of an older node), `INTERNAL_ERROR`. See §22 |
 | `dnac_light_evidence` | Client→Witness | HF-10 (`nodus_witness_handlers.h`, plan `docs/plans/approved/2026-12-04-hf10.md` §5.4, P-17): a light client (`nodus-light`) submits the light-client-attack evidence it detected. Request `"a": {"ev": bstr}` — the body of the reference's `LightClientAttackEvidence` message (the Evidence wrapper's branch 2); response `"r": {"st": u64}`: 0 added, already known, or the evidence rule set (generation 7) not in force (answered without adding); 1 provably invalid; 2 not judgeable now or a local read failure (nobody is blamed). A malformed body is `PROTOCOL_ERROR`; a node with no evidence service answers `NOT_FOUND`; admission refusals are `RATE_LIMITED`. Order: per-connection bucket (kept in the connection object, before any decode), node-wide pre-decode cap, decode, `ValidateBasic`, the cheap pool checks (`cmt_evpool_precheck`: rule set in force, not already pending or committed, no semantic duplicate of a pending duplicate-vote pair, and every refusal that needs no signature — expired, evidence time differing from the stored header's, a height not yet judgeable, a failed read — answered 1 / 2 here), and only then the node-wide token in front of the expensive commit verification in the pool's `AddEvidence`. See "HF-10" below |
 | `dnac_validator_list_query` | Client→Witness | Paged validator table {status, limit ≤ 256, offset}; per entry `pk`, `self`, `total`, `ext`, `comm`, `status`, `since` and (added after 0.23.12) `dlg` — the validator's delegator count, i.e. how many of its `NODUS_MAX_DELEGATORS_PER_VALIDATOR` (2048, `nodus/include/nodus/nodus_types.h`) slots are filled. `dlg` is `nodus_delegation_count_by_validator`, the same `COUNT(*) FROM delegations WHERE validator_hash = ?` the DELEGATE cap is decided from (`nodus_witness_rt_native.c` `rtn_sys_delegcnt_fetch`); a count that cannot be read fails the reply (never a 0). Old clients skip the unknown entry key; the client SDK reports an older node's reply as `has_delegator_count = 0` (unknown, not 0). Node-local read; no consensus path reads it. HF-6 generation 4 (sub-slice 3e): + `vid` / `owner` bstr(64) per entry, `dlg` counted by validator_id (see "HF-6 sub-slice 3e"); since slice 7a the client SDK decodes them into `validator_id` / `owner_fp` with `has_v2` (see "HF-6 slice 7a"). |
 
@@ -11463,7 +11476,8 @@ the chain's existing rules while no row of setting 28 is in effect (with one: fi
   MEMBERS (the authenticated key is in set(H) or set(H−E), reloaded when the committed epoch changes) and a smaller part for everyone else; a member also has its own limit counted by its KEY; a stranger may take from the
   members' bucket while it is full (the members' burst is at least 2); a stranger never takes the last idle reader (`stranger_reader_reserve` 1); table 6 is for members only and one is read at a time per node.
   Compiled values, replaceable with `-D`, kept after the measurement of 2026-12-24, which covered rows and proofs, not light blocks and hash lists (decision `docs/plans/decisions/2026-12-25-node-release-proof-service.md`): light blocks members 3 / strangers 1 a second (the node-wide
-  4 a second of B4 stays), proofs 1.5 / 0.5, hash lists 1, rows 24 / 8; per key: light blocks 1, proofs 0.5, rows 4, hash lists 0.1 a second; bursts 3 / 1, 2 / 1, 2, 8 / 2 and per key 2, 1, 4, 1.
+  4 a second of B4 stays), proofs 1.5 / 3.5 (were 1.5 / 0.5 until the wallet node list), hash lists 1 (members only), rows 24 / 8; per key: light blocks 1, proofs 0.5, rows 4, hash lists 0.1 a second; bursts members / strangers 3 / 1 (light blocks), 2 / 4 (proofs, were 2 / 1), 8 / 4 (rows, were 8 / 2) and 2 (hash lists); per key 2, 1, 4, 1.
+  For strangers only, three more limits, all starting values replaceable with `-D` (`nodus_witness_handlers.h`; mechanism §22): 2 000 000 bytes a second for ALL answers of the four kinds together (burst 2 000 000), the share of ONE internet address inside that part (one tenth: 200 000 bytes a second, burst 1 000 000; proofs 0.35 a second, burst 4; row requests 0.8 a second, burst 4; BUILT light blocks 0.1 a second, burst 4), and the finished light blocks kept in memory.
   The read service keeps `queue_cap / NODUS_READ_SVC_MEMBER_PART` (8 of 64) queue slots for members' rows requests. On the split node the witness answers the core server's question whether a key is a member
   (`nodus_witness_key_is_member`, `NODUS_WITNESS_IPC_Q_MEMBER` in `nodus_witness_ipc.c`).
 - **Places for storage members on a split node** (`nodus_chain_backend.h`). Of the `NODUS_CHAIN_IPC_MAX_SESSION_CONNS` 960 client sessions the last `NODUS_CHAIN_IPC_MEMBER_PLACES` 64 go only to members; one key holds at most
@@ -12259,8 +12273,8 @@ admits (one node-wide limiter) and hands off; the finished answer is sent from `
 `NODUS_ERR_NOT_FOUND` (only after the committed generation was established as below 6), `NODUS_ERR_INTERNAL_ERROR`, `NODUS_ERR_RATE_LIMITED`.
 The production start is `nodus_witness_state_proof_ensure` (called by the witness loop, `nodus_witness.c`): behind ONE compile-time constant,
 `NODUS_STATE_PROOF_PRODUCTION_ENABLED`, which is **1** since nodus 0.27.2 (decision `docs/plans/decisions/2026-12-25-node-release-proof-service.md`; `nodus_witness_state_proof.h`; there is no configuration key).
-It starts the service on a version-3 chain whose database is file-backed, once per database handle, with the compiled limits `NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3
-(the light storage plan's §5.11 values, kept after the measurement of 2026-12-24). Without a running service (a build with 0, no database, a failed start) every `dnac_state_proof` request is answered
+It starts the service on a version-3 chain whose database is file-backed, once per database handle, with the compiled limits `NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 5 a second (1.5 for members, 3.5 for strangers), `_BURST` 6 (the members' 2 plus the strangers' 4; the
+rate was 2 and the burst 3, the light storage plan's §5.11 values, until the wallet node list, plan 7.3 N-d, which keeps 5 as a starting value for low load: with 100 000 recent transactions one proof takes 330 ms and the strangers get about 3 a second at most). Without a running service (a build with 0, no database, a failed start) every `dnac_state_proof` request is answered
 `NODUS_ERR_RATE_LIMITED` before any read (the admission rule with a limit of zero). The proof service is what a light storage node needs for its assignment ("Light storage node" below).
 In front of the node-wide limiter sits the fair admission (below). Client wire: `nodus_client_dnac_state_proof` / `nodus_dnac_state_proof_decode`
 (`nodus.h`, `nodus_client.c`; the decoder accepts up to `NODUS_DNAC_STATE_PROOF_MAX_LEGS` 16 roots in a composition step, legs 1..15, keys up to `NODUS_DNAC_STATE_PROOF_KEY_MAX` 128 bytes).
@@ -13655,8 +13669,162 @@ birth generation.
 
 **Tests.** `test_v2_gen` (format, parser cases), `test_genesis_born` (determinism, committed state, engine across
 three epochs, powers, refusals), `test_genesis_t5b` (differential: a generation-1 genesis plus every edge against a
-chain born at 8), `test_genesis_t5c` (above); all registered in `nodus/CMakeLists.txt:3438-3470`. The three genesis
+chain born at 8), `test_genesis_t5c` (above); all registered in `nodus/CMakeLists.txt:3868-3888`. The three genesis
 tests exist only in an EVM-enabled build (`if(NODUS_EVM_ENABLED)`), and exit 77 (reported as skipped, never as passed)
-when the build's constants have no D7 / D8 literal (`:3436-3455`). Scripts: `nodus/tools/genesis/test_check_genesis_conf.sh`
+when the build's constants have no D7 / D8 literal (`:3857-3867`). Scripts: `nodus/tools/genesis/test_check_genesis_conf.sh`
 (checker and template, no chain binary); harness scenarios `test_up_v2_birth.sh` and `test_cmt_born_gen8.sh`
 (`STAGEF_BIRTH_GENERATION=8`, `nodus/tests/integration/stagef/README.md`).
+
+---
+
+## 22. Wallet node list — a wallet in a browser takes its nodes from the chain and checks them itself
+
+Plan `docs/plans/approved/2026-12-29-wallet-node-list.md`; operator answers `docs/plans/decisions/2026-12-29-wallet-node-list-answers.md`;
+Kurultay 63 summary `docs/plans/decisions/2026-12-29-kurultay-63-wallet-node-list-summary.md`; transport
+`docs/plans/decisions/2026-09-25-web-wallet-nodus-send-transport.md`; light client `docs/plans/decisions/2026-10-16-kurultay-25-summary.md`
+(K25-1, K25-2, K25-8 to K25-12) and `2026-10-16-dnac-light-block-rpc.md`. **No chain rule, block, vote or root changes**: every
+node-side part below is local to a node and no consensus path reads it. Browser side and its files: `web-wallet/README.md`
+"The wallet's node list". Function contracts: `messenger/docs/functions/ledger.md` §37. Bytes: `messenger/docs/PROTOCOL.md`
+"Node addresses request". Installing a browser entry: `STORAGE_NODE.md` "Browser entry" and `DEPLOY_RUNBOOK.md` §2.4.
+
+### 22.1 The picture
+
+```
+wallet page (web wallet, Connect, extension)
+  ├─ main session  (send.wasm, wallet key)     ── wss, ONE key per address ──┐
+  ├─ light module  (light.wasm, throw-away key) ── wss, ONE key per address ──┤──► a node's browser entry
+  └─ second session (inside send.wasm), on demand ── wss, ONE key per address ─┘     (Caddy :443 → 127.0.0.1:4005)
+
+light module: light client (shared/dnac/cmt_light_*) + nodus_light_provider + nodus_light_root + nodus_state_check
+node:         dnac_light_block (kept finished heights) · dnac_state_proof · dnac_storage_rows · dnac_node_addrs
+              fair admission: members / strangers / one internet address
+```
+
+The wallet no longer talks only to addresses written into it. It asks the nodes for the addresses of the nodes the chain knows
+(`dnac_node_addrs`), checks that each one belongs to the chain by the light client's verified blocks and by proofs, and dials each
+address with exactly one key. The node side serves this to strangers within limits that do not starve members and that one
+internet address cannot use up alone.
+
+### 22.2 The browser entry and its announcement
+
+The entry itself is the one of "WebSocket entry (browser clients)" in §10. New: a node with `ws_port` and a dotted IPv4
+`external_ip` announces `wss://<external_ip>:443` in `rpc_address` of its NodeInfo (`nodus_p2p_host_web_entry_text`; the field
+was `""` before). The announcement is the node's own statement: it only orders which nodes a wallet tests first, and a node
+without a certificate announces it all the same. A connected peer's NodeInfo is the only place the answering node reads it from,
+so `"web"` is 0 for a node that is not connected to the answering node, for an older node and for a node without an entry: there
+is no "has none".
+
+### 22.3 `dnac_node_addrs`
+
+A tier-2 read query answered on the witness loop (`handle_dnac_node_addrs`, `nodus_witness_handlers.c`), not on the read service,
+because its whole work is at most 64 look-ups in memory. For each hash asked: `nodus_witness_p2p_node_addr` (`nodus_witness_p2p.c`)
+requires the node to be in the bonded set (validators and storage-set members, a binary search by the first 32 bytes of the
+hash, which are the node's ID on port 4004), then `nodus_p2p_host_node_addr` takes the signed address record by the same ID,
+compares the whole 64-byte hash, and requires a public IPv4 address with a port. It never walks the bonded keys and never hashes
+a key (`dnac_roster` does both). No signature is sent: the pin check of the connection decides who is reached, so a false address
+costs a failed dial and nothing else. One unit of the session's chain budget; at most 6.6 KB. `dnac_roster` stays for older
+programs. Bytes and errors: `PROTOCOL.md`.
+
+### 22.4 Finished light blocks kept ready (plan 7.3 N-a)
+
+`nodus_witness_lb_keep_after_save` is a third job of the one slot `node_block_saved` (`nodus_witness_cmt_node.c`), after the
+shadow run and the state-sync trigger: when a block is saved, the light block of the height BELOW it is built once with the build's
+own code and kept in memory (`NODUS_LB_KEPT_MAX` 32 newest heights). A height is finished when the block above it is stored: its
+commit is then the canonical one (the seen commit exists only at the newest height), the very bytes a build answers for it; the
+tip itself is never kept. Nothing is kept while the node is catching up, and everything is dropped when the store's database
+handle changed, when a height below is missing from the run, or when the kept block below is not the new block's predecessor. A
+failure to build is logged and that height is simply not kept; it never reaches the block. `handle_dnac_light_block` first tries
+`nodus_witness_lb_kept_find` (it answers only a well-formed request for a kept height, of at most 1024 bytes); anything else takes
+the present way with the present limits. Memory is bounded by 32 answers of at most 949 929 bytes (`NODUS_ADM_LIGHT_BLOCK_LARGEST`,
+the light block of 128 validators): 1.7 MB at 7 validators, 7.6 MB at 32, 30 MB at 128. **Departure from decision
+`2026-10-16-dnac-light-block-rpc.md` B4** (which rejected a cache because "the attacker picks a new height each time"): no request
+can cause a build of a kept height, because the node builds it itself, one height per saved block; a height that is not kept is
+answered by the old way with the old limits. A proof at height h needs the header h + 1, so the kept blocks serve proofs too.
+
+### 22.5 What strangers may use (plan 7.3 N-b to N-e)
+
+A member is a key in set(H) or set(H−E) of the storage set; everyone else is a stranger. Members keep their limits. For strangers
+there are, in this order (`nodus_fair_adm_admit_from`, `_admit_kept`, `_charge_bytes`; one thread, the witness loop):
+
+| Limit | What it counts | Compiled value (starting value, `-D`) |
+|---|---|---|
+| Byte limit of all strangers (N-b) | the bytes of every answer of the four kinds (kept blocks, built blocks, proofs, rows) together | 2 000 000 a second, burst 2 000 000 (`NODUS_ADM_STRANGER_BYTES_PER_SEC`, `_BURST`) |
+| Share of ONE internet address (N-e) | bytes, proofs, row requests and BUILT light blocks, a bucket each | one tenth (`NODUS_ADM_ADDR_SHARE_DIV` 10): 200 000 bytes a second, burst 1 000 000; proofs 0.35 a second, burst 4; rows 0.8 a second, burst 4; built blocks 0.1 a second, burst 4 |
+| Strangers' own buckets | per kind | light blocks 1 a second, burst 1; proofs 3.5, burst 4; rows 8, burst 4; hash lists none |
+| Weight in the session budget (N-c) | one `dnac_light_block` request | 10 of 300 units in 10 s (`NODUS_CHAIN_RATE_LIGHT_BLOCK_UNITS`, `nodus_server.h`) |
+| Proofs in all (N-d) | the node-wide proof service | 5 a second: members 1.5, strangers 3.5; burst 6 = 2 + 4 |
+
+How a stranger's request is judged: (1) the strangers' byte bucket must hold something, else `NODUS_ADM_REFUSED_BYTES`; (2) its
+address must have a token of its own and something in its byte bucket, else it is served only while the strangers' bucket of that
+kind and their byte bucket are both full (the node is idle for them), else `NODUS_ADM_REFUSED_SHARE`; an address that is not known
+or found no slot is handled the same way; (3) the strangers' own bucket of the kind, plus, only for a request served within the
+address's share, the one token they may borrow from the members' full bucket. The sizes of answers are not known before they are
+built, so built blocks, proofs and rows are charged after they were SENT, for the bytes sent (a byte bucket may go into debt,
+bounded to 60 s: `NODUS_ADM_DEBT_MAX_NS`); a kept block's size is known, so it is charged BEFORE the send. Bytes served above the
+share are charged to the strangers' bytes only, so spare capacity does not use up what an address is guaranteed; a member's
+request for a kept height is answered from the same store inside the members' own limits. A request that a limit refuses starts
+no build. The sums are `_Static_assert`ed (`nodus_witness_handlers.c`): light-block buckets 3 + 1 = 4, proof buckets 2 + 4 = 6
+= `NODUS_STATE_PROOF_PRODUCTION_BURST`, and the proof rates 1.5 + 3.5 = 5.
+
+The internet address a stranger is counted by (`nodus_witness_requester_addr`): on the split node the witness IPC preface carries
+the real address of the client (`conn->client_bucket`), also through the browser entry; on the one-program node it is the
+connection's own address text (`conn->ip`: the socket peer, or the real client of a WebSocket Upgrade). **Every IPv6 address is
+ONE address** (family 6, key zero), because one range holds very many addresses and no wallet comes over IPv6 (the entries name
+IPv4 addresses only); this differs from the connection limit of §10, which counts an IPv6 client by its /64. The table of
+addresses is a fixed array of `NODUS_ADM_ADDR_TABLE` (4096) slots, probed `NODUS_ADM_ADDR_PROBE` (8) deep, so memory and the work
+of one admission are bounded whatever clients send; a slot whose four buckets are full again is free.
+
+**What the share does not do.** Many people can share one address (a mobile network, an office): while the node has spare
+capacity they are not limited, and only while somebody attacks do they share one tenth. A person is not an address: somebody who
+uses several addresses can still use up the strangers' part at several nodes (the code counts addresses only; nothing in it
+counts people). The proof rates are starting values for low load: one proof reads on a reader thread and takes 1 to 3 ms, with 100 000
+recent transactions 330 ms, and a stranger must leave the last idle reader free (`stranger_reader_reserve` 1).
+
+### 22.6 The client library
+
+- **One key per address.** `nodus_client_config_t.server_pins[i]` is the only key accepted at `servers[i]`; a dial (and every
+  automatic reconnect, which uses the same dial) passes that one key to the secret-connection handshake, so an address named by a
+  stranger cannot be answered by a node whose key belongs to another address. It satisfies the "trusted list is required" check
+  by itself. `nodus_client_key_refused` tells "the address is alive, only the claimed key is wrong" from "nothing answered";
+  `nodus_client_server_fp` gives the key hash of the node connected now.
+- **A proof handed out as received.** `nodus_client_dnac_state_proof_raw` copies the reply frame without decoding it, so that the
+  module that judges the proof can tell a node of a newer rule-set generation from a node that lies (`nodus_state_check.h`).
+- **Provider memory (D4, opt-in).** `nodus_light_provider_set_memory`: the light client asks twice for its starting block at the
+  same stated height; the provider answers the second request from its copy, only for the same node (key hash), the same
+  connection generation, the same chain and the same stated height above 0.
+- **No memory is not a lie.** The trie proof functions return -3 for "no memory here"; `nodus_storage_assign.c` maps it to a
+  caller-class result, never to "bad node" (`NODUS_SA_NO_MEMORY`).
+
+### 22.7 The light client in the browser
+
+`web-wallet/crypto/nodus-light-wasm.c` (built by `web-wallet/scripts/build-nodus-light-wasm.sh` into `light.wasm` and `light-module.js`)
+compiles the SAME light client (`shared/dnac/cmt_light_*`, unchanged), `nodus_light_provider.c`, `nodus_light_root.c`,
+`nodus_state_check.c` and `nodus_storage_assign.c` as the native `nodus-light` program, so ctest covers them (`nodus-light` calls
+the three decisions of `nodus_light_root.h`). The module holds no key of the wallet: its sessions use one throw-away ML-DSA-87
+identity made inside it. It keeps no file: the light client's store is a table of functions (`shared/dnac/cmt_light_store.h`) over
+rows the page loads at the start, every write goes to the page's IndexedDB and returns OK only after the transaction is complete.
+Choices fixed in the module (`nodus-light-wasm.c`): 8 kept blocks, a trusting period of 48 hours (K25-2), a starting block at most
+10 s ahead of the device's clock, at most 32 verify steps, 4 seconds to connect, at most 12 sessions; the newest height is the
+primary's word and the block asked is the one TWO BELOW it, verified by the light client; while a witness's wait is open the SAME
+height is asked again and the client object is not rebuilt. The starting block is asked of several entry nodes at once and must
+be given by at least two different nodes with one hash (`nodus_light_root_tally_*`, K25-12, no majority). The clear of an attack
+lock is one page write that marks the records and writes the clear number together (`nl_try_clear`). Files and the wallet's use:
+`web-wallet/README.md`.
+
+### 22.8 What the checks of one proof decide
+
+`nodus_state_check.c` judges ONE received answer against ONE header the light client verified: the node's generation first
+(`NODUS_SA_RULESET_GEN` 8; an unknown one is not read and nobody is marked), then the composition, the trie walk and the age rule
+(a proof counts only up to `NODUS_SC_MAX_AGE_BLOCKS` 30 below the newest verified height), then one content check per leg: coins
+with all six fields of the leaf (leg 1), a name with its owner and registration height (leg 4), registry rows with the owner
+(`payee_fp`), the members of the newest storage set with their set headers, and the whole list of chain settings (leg 5). Only
+`BAD_NODE` is ever a mark against a node. Classes and contracts: `ledger.md` §37.5.
+
+### 22.9 Tests
+
+Native ctest: `test_light_root`, `test_state_check`, `test_light_block_rpc` (the kept blocks, the limits and the codec's bound),
+`test_node_addrs_rpc`, `test_fair_admission` (byte limit, share of one address, IPv6 as one address), `test_hf9_proof_service`,
+`test_p2p_host` (the announcement), `test_witness_p2p` (the address look-up), `test_client_pin` (one key per address),
+`test_nodus_light` (provider memory), registered in `nodus/CMakeLists.txt`; the load tool mode `wallet` of
+`stagef/bench_rpc_flood.sh` and the scenario `test_wallet_node_list.sh` (`nodus/tests/integration/stagef/README.md`); the
+browser tests of `web-wallet/test/` are listed in `web-wallet/README.md`. This section records no run.
