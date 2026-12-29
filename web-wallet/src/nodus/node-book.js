@@ -39,7 +39,7 @@ import { openLightStore, readStoredLock, deleteLightStore, carryAttackRecords } 
 
 export const ATTEMPT_ADDRESSES = 3;          // plan 5.1 "Choosing": 2 at random, then 1 entry node
 export const MAX_LEARNED = 64;               // plan 5.1 "Remembering"
-export const MAX_FAILED = 256;               // addresses that failed, kept with the book
+export const MAX_FAILED = 256;               // failed addresses, and failed keys at an address, kept with the book
 export const GOOD_TARGET = 12;               // untested nodes are tested until 12 learned nodes are known good
 export const REFRESH_BELOW_GOOD = 4;         // refresh the list when fewer good learned nodes are left
 export const KEEP_SECONDS = 14 * 86400;      // an entry is deleted 14 days after the block that last proved it
@@ -96,10 +96,15 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   const ours = new Set(built.ownerAddresses);
   // pin -> { pin, kind, owner, hosts: [ip], web, proofTime, goodAt, goodHost, failStreak, badUntil }
   let learned = new Map();
-  // Addresses that failed, by address WHATEVER key it is named for (plan 5.1): host -> { until, pin } (7 days of block
-  // time; `pin` is the key it was named for). Kept with the book, at most MAX_FAILED of them: the expired go first, then
-  // those that end soonest. A failure under another key does not block an address that was tested good for its own key.
+  // What failed, for 7 days of block time (plan 5.1), both kept with the book, at most MAX_FAILED of each: the expired go
+  // first, then those that end soonest.
+  //   failed      host -> until: the ADDRESS did not answer. It is not dialled again whatever key it is named for, except
+  //               by the key it was tested good for: a stranger cannot switch a good node off by naming its address.
+  //   failedKeys  'host|key' -> until: this key failed at this address, in any way. When another key answered there, the
+  //               address is alive and only the claim was false: a stranger that names the address of an untested node for
+  //               its own key does not keep the wallet from trying the node that is really there.
   let failed = new Map();
+  let failedKeys = new Map();
   let blockTime = 0;            // the newest block time the book has seen, seconds
   let refreshedAt = 0;          // block time of the last list refresh
   let cycle = new Set();        // pins used by the attempts of this opening
@@ -116,22 +121,20 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   // as the 48 hours of the light client do.
   function expire() {
     for (const [pin, n] of learned) if (blockTime >= n.proofTime + KEEP_SECONDS) learned.delete(pin);
-    for (const [host, f] of failed) if (f.until <= blockTime) failed.delete(host);
+    for (const map of [failed, failedKeys]) for (const [key, until] of map) if (until <= blockTime) map.delete(key);
   }
 
-  // an address that failed is not dialled again for 7 days, whatever key it is named for (plan 5.1) — except an
-  // address that was tested good for its OWN key, which a failure under another key cannot switch off
-  const blockedAt = (n, host) => {
-    const f = failed.get(host);
-    return !!f && f.until > blockTime && (f.pin === n.pin || n.goodHost !== host);
+  const running = (map, key) => (map.get(key) ?? 0) > blockTime;
+  const blockedAt = (n, host) => running(failedKeys, `${host}|${n.pin}`) || (n.goodHost !== host && running(failed, host));
+  const keepUntil = (map, key, until) => {
+    if ((map.get(key) ?? 0) <= until) map.set(key, until);
+    while (map.size > MAX_FAILED) map.delete([...map].sort((x, y) => x[1] - y[1])[0][0]);
   };
-  const markFailed = (host, pin) => {
+  // `silent`: the address did not answer (else: it answered, but not as this key)
+  const markFailed = (host, pin, silent = true) => {
     const until = blockTime + BAD_SECONDS;
-    if ((failed.get(host)?.until ?? 0) <= until) failed.set(host, { until, pin });
-    while (failed.size > MAX_FAILED) {
-      const [oldest] = [...failed.entries()].sort((a, b) => a[1].until - b[1].until)[0];
-      failed.delete(oldest);
-    }
+    keepUntil(failedKeys, `${host}|${pin}`, until);
+    if (silent) keepUntil(failed, host, until);
   };
   const usableHosts = n => n.hosts.filter(h => isPublicIPv4(h) && !blockedAt(n, h));
   const marked = n => n.badUntil > blockTime;
@@ -140,7 +143,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   const goodNow = n => n.goodAt !== null && n.goodHost !== null && n.hosts.includes(n.goodHost) && isPublicIPv4(n.goodHost) && !blockedAt(n, n.goodHost);
   const dialableNode = n => goodNow(n) && !marked(n);
   // the failures of the addresses of one node as the book keeps them (host -> until), for the views
-  const view = n => ({ ...structuredClone(n), addrFail: Object.fromEntries(n.hosts.filter(h => (failed.get(h)?.until ?? 0) > blockTime).map(h => [h, failed.get(h).until])) });
+  const view = n => ({ ...structuredClone(n), addrFail: Object.fromEntries(n.hosts.map(h => [h, Math.max(failed.get(h) ?? 0, failedKeys.get(`${h}|${n.pin}`) ?? 0)]).filter(([, until]) => until > blockTime)) });
 
   const book = {
     entries,
@@ -159,8 +162,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
 
     list() { return [...learned.values()].map(view); },
     get(pin) { const n = learned.get(pin); return n ? view(n) : null; },
-    // the addresses that failed and until when (block time), whatever key they were named for
-    failedAddresses() { return Object.fromEntries([...failed].filter(([, f]) => f.until > blockTime).map(([h, f]) => [h, f.until])); },
+    // the addresses that did not answer and until when (block time), whatever key they were named for
+    failedAddresses() { return Object.fromEntries([...failed].filter(([, until]) => until > blockTime)); },
     counts() {
       const all = [...learned.values()];
       return { entries: entries.length, learned: all.length, good: all.filter(dialableNode).length };
@@ -318,7 +321,9 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
           case 'newer-generation': sessionSkip.add(n.pin); break;          // no mark; asked no more in this opening
           case 'no-answer': case 'wrong-key': case 'refused': case 'not-public': {
             const host = hostOf.get(r.pin) ?? n.hosts[0];
-            if (host) markFailed(host, n.pin);                              // the address is left alone for 7 days
+            // left alone for 7 days: the address when nothing answered there (or it may not be dialled at all), only
+            // this key at it when another key answered or the dial was not made
+            if (host) markFailed(host, n.pin, r.status === 'no-answer' || r.status === 'not-public');
             break;
           }
           // busy, behind, locked, older-generation (an older node: no mark, not good, never a reason for the update
@@ -345,7 +350,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     serialize() {
       return {
         v: 1, clearNumber: built.clearNumber, blockTime, refreshedAt, learned: [...learned.values()].map(n => structuredClone(n)),
-        failedAddresses: [...failed].map(([host, f]) => ({ host, until: f.until, pin: f.pin })),
+        failedAddresses: [...failed].map(([host, until]) => ({ host, until })),
+        failedKeys: [...failedKeys].map(([key, until]) => { const [host, pin] = key.split('|'); return { host, pin, until }; }),
       };
     },
     // Merges the book another tab (the holder of the light client) wrote into this one: the newer list of nodes
@@ -373,13 +379,14 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       if (!newer) for (const [pin, m] of mine) if (!next.has(pin)) next.set(pin, m);
       learned = capLearned(next);
       // the later failure of each address
-      for (const f of theirs.failedAddresses) if ((failed.get(f.host)?.until ?? 0) < f.until) failed.set(f.host, { until: f.until, pin: f.pin });
+      for (const f of theirs.failedAddresses) keepUntil(failed, f.host, f.until);
+      for (const f of theirs.failedKeys) keepUntil(failedKeys, `${f.host}|${f.pin}`, f.until);
       refreshedAt = Math.max(refreshedAt, other.refreshedAt);
       expire();
       return true;
     },
     restore(value) {
-      learned = new Map(); failed = new Map(); blockTime = 0; refreshedAt = 0;
+      learned = new Map(); failed = new Map(); failedKeys = new Map(); blockTime = 0; refreshedAt = 0;
       if (!value || value.v !== 1 || !Array.isArray(value.learned)) return false;
       // A list written before the lock was cleared may come from the false history: a build with a higher clear number
       // (plan 4.4) never takes nodes from it, whatever tab wrote it and whenever the clear itself ran.
@@ -401,7 +408,10 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         });
       }
       for (const f of Array.isArray(value.failedAddresses) ? value.failedAddresses.slice(0, MAX_FAILED) : []) {
-        if (f && isPublicIPv4(f.host) && Number.isSafeInteger(f.until) && f.until > 0 && typeof f.pin === 'string' && HEX128.test(f.pin)) failed.set(f.host, { until: f.until, pin: f.pin });
+        if (f && isPublicIPv4(f.host) && Number.isSafeInteger(f.until) && f.until > 0) failed.set(f.host, f.until);
+      }
+      for (const f of Array.isArray(value.failedKeys) ? value.failedKeys.slice(0, MAX_FAILED) : []) {
+        if (f && isPublicIPv4(f.host) && Number.isSafeInteger(f.until) && f.until > 0 && typeof f.pin === 'string' && HEX128.test(f.pin)) failedKeys.set(`${f.host}|${f.pin}`, f.until);
       }
       // the time only the book knows: the newest proof it holds (a stored book never runs ahead of its blocks)
       for (const n of learned.values()) if (n.proofTime > blockTime) blockTime = n.proofTime;

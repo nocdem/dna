@@ -31,6 +31,9 @@
  *   P5b the right key in the GENERAL list and ANOTHER key for that address →
  *       refused: the per-address key is the only one tried (the control is
  *       P2, the same config without server_pins, which is READY).
+ *   P5d why a dial failed (nodus_client_key_refused): true only when a node
+ *       answered at the address with another key; false when nothing listens
+ *       there and after a dial that succeeded.
  *   P5c two entries for the same server, the first with another node's key:
  *       the connect lands on the SECOND (the key of the first address was
  *       refused although the general list held the right key); the control
@@ -46,7 +49,8 @@
  *       session to open). Lower bound only — no upper bound is asserted (a
  *       timing assertion that fails under load; CLAUDE.md DETERMINISM).
  *
- * Compile flags: none. Environment: none. Ports: real server 15400-15404
+ * Compile flags: none. Environment: none. Ports: real server 15400-15404,
+ * and 15409, at which nobody listens (P5d)
  * (test-unique, see the parallel-safety note in nodus/CMakeLists.txt); the
  * silent peer listens on 127.0.0.1:0. Data dir /tmp/nodus_client_pin_test_<pid>,
  * removed at the end. Leaves nothing behind (server thread joined).
@@ -330,6 +334,25 @@ int main(void) {
         pins_cfg(&pc, 1, NULL, pin_own, 1);
         CHECK(connect_idx(&pc, id, &idx, NULL),
               "P5b control: the same general list without server_pins -> READY");
+
+        /* P5d: why a dial failed. Three clients: another key at the address,
+         * nothing at the address, the right key. */
+        for (int k = 0; k < 3; k++) {
+            c = calloc(1, sizeof(*c));
+            pins_cfg(&pc, 1, k == 0 ? pin_other : pin_own, NULL, 0);
+            if (k == 1) pc.servers[0].port = 15409;      /* nobody listens */
+            const bool up = nodus_client_init(c, &pc, id) == 0;
+            const bool before = nodus_client_key_refused(c);
+            const int rc = up ? nodus_client_connect(c) : -9;
+            CHECK(up && !before && (rc == 0) == (k == 2) &&
+                  nodus_client_key_refused(c) == (k == 0),
+                  k == 0 ? "P5d another key answers: refused, and the client says so" :
+                  k == 1 ? "P5d nothing answers: refused, not because of a key" :
+                           "P5d the right key: READY, no refusal");
+            nodus_client_close(c);
+            free(c);
+        }
+        CHECK(!nodus_client_key_refused(NULL), "P5d NULL argument");
 
         /* P5c: the first entry names another key, the second the right one */
         pins_cfg(&pc, 2, pins_wrong_first, both, 2);

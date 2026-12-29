@@ -2068,7 +2068,7 @@ add_test(NAME test_client COMMAND test_client)
 # NODUS send design package (c1)): a pinned client refuses every weak
 # handshake path (no kpk / cached key / unsigned kpk / bad or missing
 # mpk_sig / key not in the list) and an unpinned one behaves as before;
-# client timeouts run on the monotonic clock. Real server on 15400-15404
+# client timeouts run on the monotonic clock. Real server on 15400-15404 (15409 stays free)
 # (test-unique), fake server on 127.0.0.1:0.
 add_executable(test_client_pin tests/test_client_pin.c)
 target_link_libraries(test_client_pin nodus dsa kem nodus pthread)

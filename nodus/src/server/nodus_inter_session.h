@@ -120,6 +120,9 @@ void nodus_inter_session_free(nodus_inter_session_module_t *s);
  * handshake deadline. Read by the load-measurement driver (plan 4.5). */
 typedef struct {
     uint64_t started, opened, queue_refused, deadline_closed;
+    /* Dials ended before the key exchange because the node that answered named
+     * a key the dial does not accept (nodus_client_key_refused reads it). */
+    uint64_t identity_refused;
     /* Run time of each job kind measured around cmt_p2p_sc_job_run (wall
      * nanoseconds on the monotonic clock, on whichever thread ran it, queue
      * wait excluded): index = CMT_P2P_SC_JOB_ENCAPS .. _VERIFY. */

@@ -288,6 +288,9 @@ typedef struct nodus_client {
     void                      *session_mod;
     _Atomic uint64_t           conn_generation;
     bool                       session_open;
+    /* the last dial reached a node that named another key
+     * (nodus_client_key_refused) */
+    bool                       key_refused;
 
 } nodus_client_t;
 
@@ -364,6 +367,17 @@ int nodus_client_server_pubkey(nodus_client_t *client, nodus_pubkey_t *out);
  * never the hash of a node that was connected earlier) or on NULL.
  */
 int nodus_client_server_fp(nodus_client_t *client, nodus_key_t *out);
+
+/**
+ * Why the last dial failed: true when a node answered at the address and named
+ * a key this client does not accept there (the dial ended before the key
+ * exchange), false when nothing answered, the handshake failed for another
+ * reason, or the dial succeeded. The address is then alive and only its claimed
+ * key is wrong. The name the node gave is not proven: it must not be used for
+ * anything but this distinction. Read it after a failed nodus_client_connect,
+ * before the next dial.
+ */
+bool nodus_client_key_refused(const nodus_client_t *client);
 
 /** O15C-D — the request/result correlation rule: the pending entry that
  * is in_use AND holds exactly `txn`, or NULL. A response therefore can

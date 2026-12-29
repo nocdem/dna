@@ -417,6 +417,7 @@ int nodus_inter_session_submit(nodus_tcp_conn_t *conn) {
     if (sj->kind == CMT_P2P_SC_JOB_ENCAPS &&
         !pin_matches(conn, cmt_p2p_sc_remote_pubkey(&c->sc))) {
         cmt_p2p_sc_abort(&c->sc);
+        pthread_mutex_lock(&s->mu); s->stats.identity_refused++; pthread_mutex_unlock(&s->mu);
         QGP_LOG_WARN(LOG_TAG, "dial identity mismatch before encapsulation, slot=%d", conn->slot);
         return CMT_REJECT;
     }

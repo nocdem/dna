@@ -955,8 +955,10 @@ static int sess_open(nl_sess_t *s)
     if (s->state == 0 && sess_client_init(s) != 0) return NL_R_FAULT;
     s->state = 1;
     if (nodus_client_connect(s->client) != 0) {
+        /* another key answered at this address, or nothing did */
+        const int rc = nodus_client_key_refused(s->client) ? NL_R_KEY : NL_R_NO_ANSWER;
         sess_close(s);
-        return NL_R_NO_ANSWER;
+        return rc;
     }
     if (nodus_client_server_fp(s->client, &fp) != 0 ||
         memcmp(fp.bytes, s->pin.bytes, sizeof(fp.bytes)) != 0) {

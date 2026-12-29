@@ -1081,6 +1081,32 @@ test('5: a failed address is held whatever key it is named for, for 7 days of bl
   assert.equal(b.counts().good, 0, 'a failure under its own key does switch it off');
 });
 
+// Fails on the code before the change: "wrong key" blocked the address for every key for 7 days, so a lying node could
+// name the addresses of honest untested nodes for its own keys and keep the wallet from ever trying them.
+test('5: another key answered at the address: only the false claim is left alone, the node that is there is tried', () => {
+  for (const status of ['wrong-key', 'refused']) {
+    const book = createNodeBook({ built, randomInt: seeded(5) });
+    book.ingest(two(210, 211, '32.0.0.1'));                         // 210 claims the address at which 211 really is
+    book.applyTests([{ pin: pin(210), status }], [{ pin: pin(210), host: '32.0.0.1' }]);
+    assert.deepEqual(book.untested().map(n => n.pin), [pin(211)], `${status}: the honest node is still tried`);
+    assert.deepEqual(book.failedAddresses(), {});
+    const copy = createNodeBook({ built, randomInt: seeded(5) });
+    copy.restore(JSON.parse(JSON.stringify(book.serialize())));
+    assert.deepEqual(copy.untested().map(n => n.pin), [pin(211)], 'also after a restart');
+    book.applyTests([{ pin: pin(211), status: 'good' }], [{ pin: pin(211), host: '32.0.0.1' }]);
+    assert.equal(book.counts().good, 1);
+    book.noteBlockTime(T0 + BAD_SECONDS);
+    assert.deepEqual(book.untested().map(n => n.pin), [pin(210)], 'the claim may be tried again 7 days later');
+  }
+  // two failures at one address do not overwrite each other: the node\u2019s own failure stays
+  const both = createNodeBook({ built, randomInt: seeded(5) });
+  both.ingest(two(212, 213, '33.0.0.1'));
+  both.applyTests([{ pin: pin(213), status: 'good' }], [{ pin: pin(213), host: '33.0.0.1' }]);
+  both.applyTests([{ pin: pin(213), status: 'no-answer' }], [{ pin: pin(213), host: '33.0.0.1' }]);
+  both.applyTests([{ pin: pin(212), status: 'no-answer' }], [{ pin: pin(212), host: '33.0.0.1' }]);
+  assert.equal(both.counts().good, 0);
+});
+
 test('5: the failed addresses are bounded, kept with the book, and joined at merge', () => {
   const book = createNodeBook({ built, randomInt: seeded(6) });
   for (let i = 0; i < 300; i++) book.noteAttempt({ addresses: [{ host: `70.${i >> 8}.${i & 255}.1`, port: 443, pin: pin(900), entry: false }], connected: '' });

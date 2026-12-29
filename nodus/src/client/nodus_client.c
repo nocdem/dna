@@ -1089,6 +1089,19 @@ int nodus_client_server_fp(nodus_client_t *client, nodus_key_t *out) {
     return nodus_fingerprint(&pk, out) == 0 ? 0 : -1;
 }
 
+bool nodus_client_key_refused(const nodus_client_t *client) {
+    return client && client->key_refused;
+}
+
+/* Dials of this client that ended on a key it does not accept. */
+static uint64_t client_identity_refused(nodus_client_t *client) {
+    nodus_inter_session_stats_t st;
+    memset(&st, 0, sizeof(st));
+    if (client->session_mod)
+        nodus_inter_session_stats((nodus_inter_session_module_t *)client->session_mod, &st);
+    return st.identity_refused;
+}
+
 int nodus_client_connect(nodus_client_t *client) {
     if (!client || !client->tcp) return -1;
 
@@ -1141,6 +1154,8 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
      * the connect can complete or any byte is written, and the module
      * refuses an empty one. */
     client->session_open = false;
+    client->key_refused = false;
+    const uint64_t refused_before = client_identity_refused(client);
     atomic_store(&client->conn_generation, 0);
     /* One key per address (config.server_pins): the dial is given the key of
      * THIS address alone. Both callers (nodus_client_connect and the
@@ -1209,6 +1224,7 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
 #endif
     }
     if (!client->conn || !client->session_open) {
+        client->key_refused = client_identity_refused(client) != refused_before;
         QGP_LOG_ERROR(LOG_TAG, "Auth failed to %s:%d", ep->ip, ep->port);
         fprintf(stderr, "[NODUS_CLIENT] Auth FAILED to %s:%d\n", ep->ip, ep->port);
         if (client->conn) {
