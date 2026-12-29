@@ -308,7 +308,15 @@ export function nodusDialSource() { return dialSource; }
 export function builtInAddresses(random = Math.random, count = 3) {
   const list = NODUS_BUILT_IN.entries.filter(e => e.web).map(e => ({ host: e.host, port: e.port, pin: e.pin, entry: true }));
   for (let i = list.length - 1; i > 0; i--) { const j = Math.min(i, Math.floor(random() * (i + 1))); [list[i], list[j]] = [list[j], list[i]]; }
-  return list.slice(0, count);
+  // each next one from another /16 network where one is left (the node book's rule), else the next in the draw
+  const group = a => a.host.split('.').slice(0, 2).join('.');
+  const chosen = [];
+  while (chosen.length < count && list.length > 0) {
+    const used = chosen.map(group);
+    const at = list.findIndex(a => !used.includes(group(a)));
+    chosen.push(list.splice(at >= 0 ? at : 0, 1)[0]);
+  }
+  return chosen;
 }
 const builtInSource = Object.freeze({ attempt: async () => builtInAddresses() });
 

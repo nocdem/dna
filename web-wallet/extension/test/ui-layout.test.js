@@ -721,6 +721,26 @@ describe('mounted extension screens follow the web-wallet layout and preserve pr
         await page.locator('#page-send .page-back').click();
         await page.locator('#portfolio-refresh').click(); await waitHome(page);
         await selectNetwork(page, 'nodus');
+        // Case 5 of the node list (no starting block, sending waits) while the connection stays ready: the open review
+        // closes and the send page is left (Send is offered only where the network can send now), and both are offered
+        // again when it ends. BEFORE: only the connection state was looked at, so the review and the form stayed open.
+        await page.locator('.wallet-navigation a[href="#send"]').click();
+        await assertNavigation(page, 'send');
+        await page.locator('#recipient').fill('cd'.repeat(64)); await page.locator('#amount').fill('1');
+        await page.locator('#review-button').click(); await page.locator('#review-dialog[open]').waitFor();
+        await page.evaluate(async () => { window.layout.state.nodus.nodes = { network: 'no-starting-block' }; await window.layout.refresh(); });
+        await page.waitForFunction(() => !document.getElementById('review-dialog').open);
+        assert.deepEqual(await page.evaluate(() => window.layout.calls.filter(call => call.method === 'cancelNodusSend').map(call => call.params)), [['layout-nodus-review']]);
+        assert.equal(await page.evaluate(() => window.layout.calls.some(call => call.method === 'confirmNodusSend')), false);
+        await page.locator('#wallet-home').waitFor({ state: 'visible' });
+        assert.equal(await page.locator('#page-send').isVisible(), false);
+        assert.equal(await page.locator('.wallet-navigation a[href="#send"]').isVisible(), false);
+        assert.equal(await page.locator('#quick-send').isDisabled(), true);
+        assert.match(await page.locator('#send-disabled-note').textContent(), /none of the nodes it came with answers\. Sending waits until one does/);
+        await page.evaluate(async () => { window.layout.state.nodus.nodes = null; await window.layout.refresh(); });
+        await page.locator('.wallet-navigation a[href="#send"]').click();
+        await page.locator('#send-fields').waitFor({ state: 'visible' });
+        await page.locator('#page-send .page-back').click();
         await page.locator('.wallet-navigation a[href="#wallet-activity"]').click();
         await assertNavigation(page, 'wallet-activity');
         assert.equal(await page.locator('#activity-panel .page-chip').textContent(), 'Nodus · Testnet');

@@ -96,10 +96,11 @@ const client = { onNotification: () => () => {}, onDisconnect: () => () => {}, c
       { chain, hash, dir: 'in', amount: '1234567.123456789', symbol: CHAINS[chain]?.symbol ?? 'CPUNK', peer: addresses[chain === 'cellframe' ? 'cpunk' : chain], status: 'confirmed', time: 1700000000000 },
     ] };
   }
+  if (method === 'prepareNodusSend') return { id: 'layout-nodus-review', ...params[0], fee: '0.01 NODUS', expiresAt: Date.now() + 60000, review: [['Amount', `${params[0].amount} NODUS`]] };
   if (method === 'prepareEvmSend') return { id: 'layout-review', ...params[0], fee: 'Up to 0.001 ETH', expiresAt: Date.now() + 60000,
     review: [['Network', 'Ethereum mainnet'], ['From', addresses.ethereum], ['To', params[0].to], ['Asset', params[0].symbol], ['Amount', params[0].amount], ['Network fee', 'Up to 0.001 ETH'], ['Transaction number (nonce)', 7]] };
   if (method === 'confirmEvmSend') return 'public-fixture-transaction';
-  if (method === 'cancelEvmSend') return;
+  if (method === 'cancelEvmSend' || method === 'cancelNodusSend') return;
   if (method === 'resolvePendingApproval' || method === 'rejectPendingApproval') { delete state.pendingApprovals[params[0]]; return; }
   if (method === 'approvePermissionsRequest') { delete state.pendingApprovals[params[0].id]; return; }
   if (method === 'removePermissionsFor') { for (const origin of Object.keys(params[0])) delete state.subjects[origin]; return; }

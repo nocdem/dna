@@ -35,10 +35,11 @@
 // memory form), so every opening begins from the built-in nodes.
 import { NODUS_BUILT_IN, setNodusDialSource, nodusDialSource } from './send-module.js';
 import { Light, NETWORK_STATE } from './light.js';
-import { openLightStore, readStoredLock, deleteLightStore } from './light-store.js';
+import { openLightStore, readStoredLock, deleteLightStore, carryAttackRecords } from './light-store.js';
 
 export const ATTEMPT_ADDRESSES = 3;          // plan 5.1 "Choosing": 2 at random, then 1 entry node
 export const MAX_LEARNED = 64;               // plan 5.1 "Remembering"
+export const MAX_FAILED = 256;               // addresses that failed, kept with the book
 export const GOOD_TARGET = 12;               // untested nodes are tested until 12 learned nodes are known good
 export const REFRESH_BELOW_GOOD = 4;         // refresh the list when fewer good learned nodes are left
 export const KEEP_SECONDS = 14 * 86400;      // an entry is deleted 14 days after the block that last proved it
@@ -93,8 +94,12 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   const entries = built.entries.filter(e => e.web).map(e => Object.freeze({ label: e.label, host: e.host, port: e.port ?? WEB_PORT, pin: e.pin, entry: true }));
   const entryByPin = new Map(built.entries.map(e => [e.pin, e]));
   const ours = new Set(built.ownerAddresses);
-  // pin -> { pin, kind, owner, hosts: [ip], web, proofTime, goodAt, failStreak, badUntil, addrFail: { ip: until } }
+  // pin -> { pin, kind, owner, hosts: [ip], web, proofTime, goodAt, goodHost, failStreak, badUntil }
   let learned = new Map();
+  // Addresses that failed, by address WHATEVER key it is named for (plan 5.1): host -> { until, pin } (7 days of block
+  // time; `pin` is the key it was named for). Kept with the book, at most MAX_FAILED of them: the expired go first, then
+  // those that end soonest. A failure under another key does not block an address that was tested good for its own key.
+  let failed = new Map();
   let blockTime = 0;            // the newest block time the book has seen, seconds
   let refreshedAt = 0;          // block time of the last list refresh
   let cycle = new Set();        // pins used by the attempts of this opening
@@ -111,12 +116,31 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
   // as the 48 hours of the light client do.
   function expire() {
     for (const [pin, n] of learned) if (blockTime >= n.proofTime + KEEP_SECONDS) learned.delete(pin);
+    for (const [host, f] of failed) if (f.until <= blockTime) failed.delete(host);
   }
 
-  const usableHosts = n => n.hosts.filter(h => isPublicIPv4(h) && !((n.addrFail[h] ?? 0) > blockTime));
+  // an address that failed is not dialled again for 7 days, whatever key it is named for (plan 5.1) — except an
+  // address that was tested good for its OWN key, which a failure under another key cannot switch off
+  const blockedAt = (n, host) => {
+    const f = failed.get(host);
+    return !!f && f.until > blockTime && (f.pin === n.pin || n.goodHost !== host);
+  };
+  const markFailed = (host, pin) => {
+    const until = blockTime + BAD_SECONDS;
+    if ((failed.get(host)?.until ?? 0) <= until) failed.set(host, { until, pin });
+    while (failed.size > MAX_FAILED) {
+      const [oldest] = [...failed.entries()].sort((a, b) => a[1].until - b[1].until)[0];
+      failed.delete(oldest);
+    }
+  };
+  const usableHosts = n => n.hosts.filter(h => isPublicIPv4(h) && !blockedAt(n, h));
   const marked = n => n.badUntil > blockTime;
-  // a learned node an attempt may use: tested good, not marked, with an address that did not fail
-  const dialableNode = n => n.goodAt !== null && !marked(n) && usableHosts(n).length > 0;
+  // "good" belongs to the ADDRESS that was tested: a learned node an attempt may use is tested good at an address that
+  // is still in its list and did not fail, and is not marked
+  const goodNow = n => n.goodAt !== null && n.goodHost !== null && n.hosts.includes(n.goodHost) && isPublicIPv4(n.goodHost) && !blockedAt(n, n.goodHost);
+  const dialableNode = n => goodNow(n) && !marked(n);
+  // the failures of the addresses of one node as the book keeps them (host -> until), for the views
+  const view = n => ({ ...structuredClone(n), addrFail: Object.fromEntries(n.hosts.filter(h => (failed.get(h)?.until ?? 0) > blockTime).map(h => [h, failed.get(h).until])) });
 
   const book = {
     entries,
@@ -133,8 +157,10 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       return blockTime;
     },
 
-    list() { return [...learned.values()].map(n => structuredClone(n)); },
-    get(pin) { const n = learned.get(pin); return n ? structuredClone(n) : null; },
+    list() { return [...learned.values()].map(view); },
+    get(pin) { const n = learned.get(pin); return n ? view(n) : null; },
+    // the addresses that failed and until when (block time), whatever key they were named for
+    failedAddresses() { return Object.fromEntries([...failed].filter(([, f]) => f.until > blockTime).map(([h, f]) => [h, f.until])); },
     counts() {
       const all = [...learned.values()];
       return { entries: entries.length, learned: all.length, good: all.filter(dialableNode).length };
@@ -144,7 +170,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
 
     // The learned nodes the light client may use as providers (it takes two at random at each opening).
     lightLearned() {
-      return [...learned.values()].filter(dialableNode).map(n => ({ label: n.pin.slice(0, 8), host: n.hosts.find(h => usableHosts(n).includes(h)), port: WEB_PORT, pin: n.pin }));
+      return [...learned.values()].filter(dialableNode).map(n => ({ label: n.pin.slice(0, 8), host: n.goodHost, port: WEB_PORT, pin: n.pin }));
     },
 
     // ── what enters (plan 5.1) ───────────────────────────────────────────
@@ -153,7 +179,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     //   members     [{ fp, owner (128 hex | null), failStreak, registry }] the storage set; the owner counts only
     //               when registry is 2 (proven), never for another value
     //   addresses   [{ fp, addr: 'ip:port', web, from }] what two nodes said
-    //   proofTime   the time of the block that proved the lists
+    //   proofTime   the time of the newest verified block at the moment the lists were read: at most 30 blocks (2 to 3
+    //               minutes) after the block that proved them, of the 14 days an entry is kept (plan 9.3)
     // A node that is in neither list any more is dropped; an entry node is never added to the learned ones.
     ingest({ validators = [], members = [], addresses = [], proofTime }) {
       if (!Number.isSafeInteger(proofTime) || proofTime <= 0) throw new Error('A list is ingested with the time of the block that proved it.');
@@ -184,8 +211,10 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         const old = learned.get(pin);
         next.set(pin, {
           pin, kind: info.kind, owner: info.owner, hosts: [...hosts], web: webOf.get(pin) === true || old?.web === true,
-          proofTime, goodAt: old?.goodAt ?? null, failStreak: info.failStreak, badUntil: old?.badUntil ?? 0,
-          addrFail: Object.fromEntries(Object.entries(old?.addrFail ?? {}).filter(([h]) => hosts.includes(h))),
+          proofTime, failStreak: info.failStreak, badUntil: old?.badUntil ?? 0,
+          // "good" belongs to the address that was tested: when that address is no longer in the list the node is untested again
+          goodAt: old?.goodHost && hosts.includes(old.goodHost) ? old.goodAt : null,
+          goodHost: old?.goodHost && hosts.includes(old.goodHost) ? old.goodHost : null,
         });
       }
       learned = capLearned(next);
@@ -202,25 +231,28 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
       const pool = entries.map(e => ({ ...e }));
       if (allowLearned) {
         for (const n of learned.values()) {
-          if (!dialableNode(n)) continue;
-          const hosts = usableHosts(n);
-          pool.push({ host: hosts[randomInt(hosts.length)], port: WEB_PORT, pin: n.pin, entry: false });
+          // only the address that was tested good
+          if (dialableNode(n)) pool.push({ host: n.goodHost, port: WEB_PORT, pin: n.pin, entry: false });
         }
       }
       // A round: every node is used once before one is used twice. What is left of a round is drawn first, the
-      // rest of the attempt is drawn from everybody; when the round is over the next one begins.
+      // rest of the attempt is drawn from everybody; when the round is over the next one begins. Another /16 network
+      // goes before "not used in this round": first unused with another /16, then used with another /16, then
+      // unused, then any.
       const fresh = pool.filter(c => !cycle.has(c.pin));
       const chosen = [];
-      const pickOne = (list, avoid) => {
-        const options = shuffle(list.filter(c => !chosen.some(x => x.pin === c.pin)));
-        return options.find(c => !avoid.includes(group16(c.host))) ?? options[0] ?? null;
+      const pickOne = (preferred, all, avoid) => {
+        const free = list => shuffle(list.filter(c => !chosen.some(x => x.pin === c.pin)));
+        const a = free(preferred), b = free(all);
+        const other = c => !avoid.includes(group16(c.host));
+        return a.find(other) ?? b.find(other) ?? a[0] ?? b[0] ?? null;
       };
       const groups = () => chosen.map(c => group16(c.host));
-      const first = pickOne(fresh, []) ?? pickOne(pool, []);
+      const first = pickOne(fresh, pool, []);
       if (first) chosen.push(first);
-      const second = pickOne(fresh, groups()) ?? pickOne(pool, groups());
+      const second = pickOne(fresh, pool, groups());
       if (second) chosen.push(second);
-      const third = pickOne(fresh.filter(c => c.entry), groups()) ?? pickOne(pool.filter(c => c.entry), groups());
+      const third = pickOne(fresh.filter(c => c.entry), pool.filter(c => c.entry), groups());
       if (third) chosen.push(third);
       for (const c of chosen) cycle.add(c.pin);
       if (pool.every(c => cycle.has(c.pin))) cycle = new Set();
@@ -243,19 +275,12 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         return;
       }
       const n = learned.get(connected);
-      if (n) n.goodAt = Math.max(blockTime, 1);
-      for (const f of failedAttempts.values()) {
-        if (f.pin === connected) continue;
-        const m = learned.get(f.pin);
-        if (m) m.addrFail[f.host] = blockTime + BAD_SECONDS;
-      }
-      failedAttempts.clear();
       const at = addresses.findIndex(a => a.pin === connected);
-      for (const a of at > 0 ? addresses.slice(0, at) : []) {
-        if (a.entry) continue;
-        const m = learned.get(a.pin);
-        if (m) m.addrFail[a.host] = blockTime + BAD_SECONDS;
-      }
+      // good belongs to the address that answered
+      if (n && at >= 0) { n.goodAt = Math.max(blockTime, 1); n.goodHost = addresses[at].host; }
+      for (const f of failedAttempts.values()) if (f.pin !== connected) markFailed(f.host, f.pin);
+      failedAttempts.clear();
+      for (const a of at > 0 ? addresses.slice(0, at) : []) if (!a.entry) markFailed(a.host, a.pin);
     },
 
     // ── trying (plan 5.1 "Trying") ───────────────────────────────────────
@@ -263,7 +288,8 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     // we know in this opening. Those that announce a browser entry come first, within them those with fewer failed
     // epochs, then at random. Returns [{ pin, host, port, web }].
     untested() {
-      const list = [...learned.values()].filter(n => n.goodAt === null && !marked(n) && !sessionSkip.has(n.pin) && usableHosts(n).length > 0);
+      // a node whose good address failed since is tried again at another address of its own, when it has one
+      const list = [...learned.values()].filter(n => !goodNow(n) && !marked(n) && !sessionSkip.has(n.pin) && usableHosts(n).length > 0);
       const rank = n => (n.web ? 0 : 1) * 1e9 + n.failStreak;
       list.sort((a, b) => rank(a) - rank(b));
       const out = [];
@@ -284,11 +310,15 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         const n = learned.get(r.pin);
         if (!n) continue;
         switch (r.status) {
-          case 'good': n.goodAt = Math.max(blockTime, 1); break;
+          case 'good': {
+            const host = hostOf.get(r.pin) ?? usableHosts(n)[0] ?? n.hosts[0];
+            if (host) { n.goodAt = Math.max(blockTime, 1); n.goodHost = host; }   // good at THIS address
+            break;
+          }
           case 'newer-generation': sessionSkip.add(n.pin); break;          // no mark; asked no more in this opening
           case 'no-answer': case 'wrong-key': case 'refused': case 'not-public': {
             const host = hostOf.get(r.pin) ?? n.hosts[0];
-            if (host) n.addrFail[host] = blockTime + BAD_SECONDS;           // the address is left alone for 7 days
+            if (host) markFailed(host, n.pin);                              // the address is left alone for 7 days
             break;
           }
           // busy, behind, locked, older-generation (an older node: no mark, not good, never a reason for the update
@@ -300,7 +330,7 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
 
     // A node proven wrong by the light client's check (class BAD_NODE): 7 days out, silently (plan 5.2).
     markBad(pins) {
-      for (const pin of pins ?? []) { const n = learned.get(pin); if (n) { n.badUntil = blockTime + BAD_SECONDS; n.goodAt = null; } }
+      for (const pin of pins ?? []) { const n = learned.get(pin); if (n) { n.badUntil = blockTime + BAD_SECONDS; n.goodAt = null; n.goodHost = null; } }
     },
 
     // The lock was cleared (plan 4.4): the list of learned nodes is emptied and learned again.
@@ -313,7 +343,10 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
 
     // ── keeping it ──────────────────────────────────────────────────────
     serialize() {
-      return { v: 1, blockTime, refreshedAt, learned: [...learned.values()].map(n => structuredClone(n)) };
+      return {
+        v: 1, clearNumber: built.clearNumber, blockTime, refreshedAt, learned: [...learned.values()].map(n => structuredClone(n)),
+        failedAddresses: [...failed].map(([host, f]) => ({ host, until: f.until, pin: f.pin })),
+      };
     },
     // Merges the book another tab (the holder of the light client) wrote into this one: the newer list of nodes
     // is taken, and for a node known to both the marks are joined by time (the later "good", the later bad
@@ -322,29 +355,35 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
     merge(value) {
       const other = createNodeBook({ built, randomInt });
       if (!other.restore(value)) return false;
-      const theirs = other.list();
+      const theirs = other.serialize();
       const mine = new Map(learned);
       if (Number.isSafeInteger(value.blockTime) && value.blockTime > blockTime) blockTime = value.blockTime;
       const newer = other.refreshedAt > refreshedAt;
       const next = new Map();
-      for (const t of theirs) {
+      for (const t of theirs.learned) {
         const m = mine.get(t.pin);
         if (!m) { if (newer) next.set(t.pin, t); continue; }
-        const addrFail = { ...m.addrFail };
-        for (const [h, until] of Object.entries(t.addrFail)) addrFail[h] = Math.max(addrFail[h] ?? 0, until);
         const base = t.proofTime > m.proofTime ? t : m;
-        next.set(t.pin, { ...base, goodAt: Math.max(m.goodAt ?? 0, t.goodAt ?? 0) || null, badUntil: Math.max(m.badUntil, t.badUntil), addrFail: Object.fromEntries(Object.entries(addrFail).filter(([h]) => base.hosts.includes(h))) });
+        // the later "good" with its address, as long as that address is in the list that is kept
+        const g = (t.goodAt ?? 0) > (m.goodAt ?? 0) ? t : m;
+        const good = g.goodAt !== null && g.goodHost !== null && base.hosts.includes(g.goodHost);
+        next.set(t.pin, { ...base, goodAt: good ? g.goodAt : null, goodHost: good ? g.goodHost : null, badUntil: Math.max(m.badUntil, t.badUntil) });
       }
       // what only this tab knows stays unless the other list is the newer one (then it was dropped from the chain's lists)
       if (!newer) for (const [pin, m] of mine) if (!next.has(pin)) next.set(pin, m);
       learned = capLearned(next);
+      // the later failure of each address
+      for (const f of theirs.failedAddresses) if ((failed.get(f.host)?.until ?? 0) < f.until) failed.set(f.host, { until: f.until, pin: f.pin });
       refreshedAt = Math.max(refreshedAt, other.refreshedAt);
       expire();
       return true;
     },
     restore(value) {
-      learned = new Map(); blockTime = 0; refreshedAt = 0;
+      learned = new Map(); failed = new Map(); blockTime = 0; refreshedAt = 0;
       if (!value || value.v !== 1 || !Array.isArray(value.learned)) return false;
+      // A list written before the lock was cleared may come from the false history: a build with a higher clear number
+      // (plan 4.4) never takes nodes from it, whatever tab wrote it and whenever the clear itself ran.
+      if (!Number.isSafeInteger(value.clearNumber) || value.clearNumber < built.clearNumber) return false;
       if (Number.isSafeInteger(value.blockTime) && value.blockTime > 0) blockTime = value.blockTime;
       if (Number.isSafeInteger(value.refreshedAt) && value.refreshedAt >= 0) refreshedAt = value.refreshedAt;
       for (const n of value.learned.slice(0, MAX_LEARNED)) {
@@ -354,10 +393,15 @@ export function createNodeBook({ built = NODUS_BUILT_IN, randomInt = defaultRand
         if (hosts.length === 0) continue;
         learned.set(n.pin, {
           pin: n.pin, kind: n.kind === 'validator' ? 'validator' : 'storage', owner: typeof n.owner === 'string' && HEX128.test(n.owner) ? n.owner : null,
-          hosts, web: n.web === true, proofTime: n.proofTime, goodAt: Number.isSafeInteger(n.goodAt) ? n.goodAt : null,
+          hosts, web: n.web === true, proofTime: n.proofTime,
+          // "good" with the address it was tested at; a stored node without a valid address is untested
+          goodAt: Number.isSafeInteger(n.goodAt) && hosts.includes(n.goodHost) ? n.goodAt : null,
+          goodHost: Number.isSafeInteger(n.goodAt) && hosts.includes(n.goodHost) ? n.goodHost : null,
           failStreak: Number.isSafeInteger(n.failStreak) ? n.failStreak : 0, badUntil: Number.isSafeInteger(n.badUntil) ? n.badUntil : 0,
-          addrFail: n.addrFail && typeof n.addrFail === 'object' ? Object.fromEntries(Object.entries(n.addrFail).filter(([h, t]) => hosts.includes(h) && Number.isSafeInteger(t))) : {},
         });
+      }
+      for (const f of Array.isArray(value.failedAddresses) ? value.failedAddresses.slice(0, MAX_FAILED) : []) {
+        if (f && isPublicIPv4(f.host) && Number.isSafeInteger(f.until) && f.until > 0 && typeof f.pin === 'string' && HEX128.test(f.pin)) failed.set(f.host, { until: f.until, pin: f.pin });
       }
       // the time only the book knows: the newest proof it holds (a stored book never runs ahead of its blocks)
       for (const n of learned.values()) if (n.proofTime > blockTime) blockTime = n.proofTime;
@@ -407,7 +451,7 @@ export function deleteNodeStore({ built = NODUS_BUILT_IN } = {}) { return delete
 //   onlineTarget  where the browser says "online" (default globalThis): a round starts at once then, if the last did not end in "ok"
 export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, randomInt = defaultRandomInt, deps = {}, onChange, onLocked, sessionsAtLearned = SESSIONS_AT_LEARNED_NODES, serverFingerprint, setInterval: every = globalThis.setInterval, clearInterval: stopEvery = globalThis.clearInterval, setTimeout: after = globalThis.setTimeout, clearTimeout: stopAfter = globalThis.clearTimeout, onlineTarget = globalThis } = {}) {
   if (typeof saved !== 'boolean') throw new Error('Say whether the wallet is saved on this device.');
-  const D = { Light, openLightStore, readStoredLock, deleteLightStore, ...deps };
+  const D = { Light, openLightStore, readStoredLock, deleteLightStore, carryAttackRecords, ...deps };
   const book = createNodeBook({ built, randomInt });
   const webEntries = built.entries.filter(e => e.web).map(e => ({ label: e.label, host: e.host, port: e.port ?? WEB_PORT, pin: e.pin }));
   let store = null, storeOk = false, loadedBook = false, starting = null;
@@ -576,9 +620,13 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
       if (running) return running;
       running = (async () => {
         let mine = light;             // the round works on its own reference: a stop() meanwhile never meets a null
-        try {
+        // A store that could not be opened is opened again by controller.start() below (it forgets a failed opening) and
+        // the round is planned again on the same schedule as any round that did not end in ok.
+        // Every way out of the round (its early returns too) is followed by persist() and scheduleRetry() below.
+        const round = async () => {
           await controller.start();
-          if (stopped || !storeOk) return controller.status();
+          if (stopped) return;
+          if (!storeOk) { settled = false; return; }
           if (!mine) {
             mine = light = new D.Light({
               chainId: built.chainId, entries: webEntries, build: { clearNumber: built.clearNumber, examinedHeight: built.examinedHeight },
@@ -596,22 +644,24 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
           }
           if (!lightOpen) {
             const st = await mine.open();
-            if (stopped) return controller.status();
+            if (stopped) return;
             lightOpen = true;
             if (st.role === 'holder') await becameHolder(); else role = 'reader';
             trustedNow();
           }
           // a reader tab does no round: it shows the stored state, and a round starts when it becomes the holder
-          if (mine.status().role !== 'holder') { settled = true; emit(); return controller.status(); }
+          if (mine.status().role !== 'holder') { settled = true; emit(); return; }
+          // A block younger than an hour is not asked again, but only when the list was read before: a first start ends
+          // with a block that is seconds old and must learn the list at once (refreshedAt is 0 until it was read).
           const age = mine.trustedAgeSeconds?.() ?? null;
-          if (!force && age !== null && age < OPENING_CHECK_AFTER_SECONDS) {
+          if (!force && age !== null && age < OPENING_CHECK_AFTER_SECONDS && book.refreshedAt > 0) {
             settled = true;
             trustedNow();
             emit();
-            return controller.status();
+            return;
           }
           const r = await mine.update({ maxMs });
-          if (stopped) return controller.status();
+          if (stopped) return;
           state.checks++;
           recordSaved = r.recordSaved === true;
           trustedNow();
@@ -622,6 +672,9 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
           }
           settled = mine.status().state === NETWORK_STATE.OK;
           emit();
+        };
+        try {
+          await round();
         } catch (error) {
           if (!stopped) note(`node list: the check failed (${error?.code ?? ''} ${error?.message ?? error})`, true);
           settled = false;
@@ -687,10 +740,43 @@ export function createNodeList({ built = NODUS_BUILT_IN, saved, log = () => {}, 
       store = null; storeOk = false;
     },
 
-    // The saved wallet is deleted: so is its light store (plan 6.3).
+    // The saved wallet is deleted: so is the light store of this site (plan 6.3), also when the open session is a
+    // temporary one (saved false): the store on the device belongs to the site, not to this session.
     async forgetDevice() {
       await controller.stop();
-      if (saved) await D.deleteLightStore({ chainId: built.chainId });
+      await D.deleteLightStore({ chainId: built.chainId });
+    },
+
+    // A wallet that was open without being saved is saved now (plan 6.3): from then on the list and the lock live on
+    // the device. The connection is not cut, only the light client is made again on the device store. In this order:
+    // the device store is opened, the light client is closed (from then on it writes no attack record that would be
+    // missed), its attack records that are not cleared are written to the device store, and only then the memory store
+    // is dropped. When a step fails the memory store stays in use and the next round makes a light client on it again.
+    async becomeSaved() {
+      if (saved || stopped) return;
+      try { await starting; } catch { /* a store that did not open: nothing to carry */ }
+      try { await running?.catch(() => {}); } catch { /* the round ended */ }
+      if (saved || stopped) return;
+      let device;
+      try {
+        device = await D.openLightStore({ chainId: built.chainId, saved: true, buildClearNumber: built.clearNumber });
+        liveState();
+        const old = light; light = null; lightOpen = false;
+        try { await old?.close(); } catch { /* the lock goes with the page anyway */ }
+        if (store) await D.carryAttackRecords(store, device);
+        // the wallet ended meanwhile: stop() closed the memory store, the device store is closed here
+        if (stopped) { device.close(); return; }
+      } catch (error) {
+        try { device?.close(); } catch { /* nothing left */ }
+        note(`node list: the node list could not be moved to the device (${error?.message ?? error})`, true);
+        if (!stopped) { settled = false; scheduleRetry(); }
+        return;
+      }
+      try { store?.close(); } catch { /* the memory store */ }
+      store = device; storeOk = true; saved = true; role = 'unknown'; dirty = true;
+      try { book.merge(await store.getList(BOOK_LIST)); } catch { /* an unreadable stored list: ours stays */ }
+      note('node list: the wallet is saved; the list and the lock live on the device now');
+      await controller.check({ force: true });
     },
   };
 

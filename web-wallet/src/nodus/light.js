@@ -149,9 +149,22 @@ function deferred() {
 // written in that slot too. No method waits for another queued call (no
 // nested queue, so no deadlock).
 export class LightInstance {
-  #m; #tail = Promise.resolve(); #closed = false;
+  #m; #tail = Promise.resolve(); #closed = false; #abandoned = false; #pending = new Set();
   constructor(mod) { this.#m = mod; }
   get closed() { return this.#closed; }
+
+  // abandon(): the light client is closed and does not wait for this module. In this order: the store bridge is cut
+  // (every later write of the module is refused, so no second client of the store can exist in effect), the callers
+  // that wait for a slot get the error 'closed', new slots are refused, and nothing is called into the module any
+  // more (it may be suspended in a network call; it ends by itself when its time limits run out).
+  abandon() {
+    if (this.#abandoned) return;
+    this.#abandoned = true; this.#closed = true;
+    const refused = () => Promise.reject(new LightError('The light store was closed.', 'closed'));
+    this.#m.nlStore = { putBlock: refused, deleteBlocks: refused, putRecord: refused, clearRecords: refused };
+    for (const reject of [...this.#pending]) reject(new LightError('The light module was closed.', 'closed'));
+    this.#pending.clear();
+  }
 
   // slot(fn): run fn(x) alone. x.c(name, types, args) is a synchronous call,
   // x.a(...) one that may suspend (awaited), x.put(bytes) a copy into the
@@ -159,38 +172,47 @@ export class LightInstance {
   // buffer the module owns, x.read(ptr, n) a copy out, x.res(k) the
   // result field k, x.io() the address of the io buffer.
   slot(fn) {
+    if (this.#abandoned) return Promise.reject(new LightError('The light module was closed.', 'closed'));
     if (this.#closed) return Promise.reject(new LightError('The light module was released.', 'released'));
     const m = this.#m;
+    // an abandoned module is never called again, also not by a slot that was queued before and starts now
+    const alive = () => { if (this.#abandoned) throw new LightError('The light module was closed.', 'closed'); };
     const run = async () => {
+      alive();
       const owned = [];
       const x = {
-        c: (name, types, args = []) => m.ccall(name, 'number', types, args),
-        a: (name, types, args = []) => m.ccall(name, 'number', types, args, { async: true }),
+        c: (name, types, args = []) => { alive(); return m.ccall(name, 'number', types, args); },
+        a: (name, types, args = []) => { alive(); return m.ccall(name, 'number', types, args, { async: true }); },
         put: bytes => {
+          alive();
           const ptr = m.ccall('malloc', 'number', ['number'], [Math.max(1, bytes.length)]);
           if (!ptr) throw new LightError('The light module is out of memory.', 'memory');
           owned.push(ptr);
           m.HEAPU8.set(bytes, ptr);
           return ptr;
         },
-        read: (ptr, n) => new Uint8Array(m.HEAPU8.buffer, ptr, n).slice(),
-        write: (ptr, bytes) => { m.HEAPU8.set(bytes, ptr); },
-        res: k => m.ccall('nl_res', 'number', ['number'], [k]),
-        resAll: () => { const o = {}; for (const [name, k] of Object.entries(RES)) o[name] = m.ccall('nl_res', 'number', ['number'], [k]); return o; },
-        io: () => m.ccall('nl_io', 'number', [], []),
+        read: (ptr, n) => { alive(); return new Uint8Array(m.HEAPU8.buffer, ptr, n).slice(); },
+        write: (ptr, bytes) => { alive(); m.HEAPU8.set(bytes, ptr); },
+        res: k => { alive(); return m.ccall('nl_res', 'number', ['number'], [k]); },
+        resAll: () => { alive(); const o = {}; for (const [name, k] of Object.entries(RES)) o[name] = m.ccall('nl_res', 'number', ['number'], [k]); return o; },
+        io: () => { alive(); return m.ccall('nl_io', 'number', [], []); },
       };
       try {
         return await fn(x);
       } finally {
-        for (const p of owned) m.ccall('free', 'number', ['number'], [p]);
+        if (!this.#abandoned) for (const p of owned) m.ccall('free', 'number', ['number'], [p]);
       }
     };
     const p = this.#tail.then(run, run);
     this.#tail = p.then(() => {}, () => {});
-    return p;
+    // a waiting caller is let go with 'closed' the moment the module is abandoned, whatever the module still does
+    return new Promise((resolve, reject) => {
+      this.#pending.add(reject);
+      p.then(v => { this.#pending.delete(reject); resolve(v); }, e => { this.#pending.delete(reject); reject(e); });
+    });
   }
 
-  setBridge(name, value) { this.#m[name] = value; }
+  setBridge(name, value) { if (!this.#abandoned) this.#m[name] = value; }
 
   stat(k) { return this.slot(x => x.c('nl_stat', ['number'], [k])); }
   res(k) { return this.slot(x => x.res(k)); }
@@ -422,6 +444,8 @@ export class Light {
   #needRebuild = false;
   #counters = { instances: 0 };
   #testsMade = 0;                           // untested nodes tested in this opening (5.1: at most 3)
+  #bridgeCut = false;                       // close() cut the module's store bridge: no write reaches the store
+  #callOff = (() => { const d = deferred(); d.promise.catch(() => {}); return d; })();   // close() calls off a waiting sleep
 
   constructor(opts) {
     const o = opts ?? {};
@@ -448,7 +472,14 @@ export class Light {
     return { seconds: Math.floor(ms / 1000), nanos: (ms % 1000) * 1_000_000 };
   }
   #random(n) { return (this.#opts.randomInt ?? defaultRandomInt)(n); }
-  #sleep(ms) { return (this.#opts.sleep ?? (t => new Promise(r => setTimeout(r, t))))(ms); }
+  // a sleep (the 31 s of a witness's wait) that close() calls off at once
+  #sleep(ms) {
+    if (this.#opts.sleep) return Promise.race([this.#opts.sleep(ms), this.#callOff.promise]);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      this.#callOff.promise.catch(error => { clearTimeout(timer); reject(error); });
+    });
+  }
   #log(event, fields = {}) { if (this.#opts.log) this.#opts.log({ event, ...fields }); }
   #once(key, fn) {
     const running = this.#inflight.get(key);
@@ -516,7 +547,11 @@ export class Light {
   // The store as the module sees it: every write is awaited by the module and
   // changes ITS copy only after this resolves (nodus-light-wasm.c st_durable).
   #bridge() {
-    const store = () => { const s = this.#store; if (!s) throw new LightError('The light store is closed.', 'not-open'); return s; };
+    const store = () => {
+      const s = this.#store;
+      if (this.#bridgeCut || !s) throw new LightError('The light store is closed.', 'not-open');
+      return s;
+    };
     const w = this.#opts.storeWrapper ?? (s => s);
     return {
       putBlock: (h, b) => w(store()).putBlock(h, b),
@@ -588,7 +623,9 @@ export class Light {
         this.#openChannel();
         const lock = await this.#store.readLock();
         this.#alive();
-        this.#locked = lock.uncleared > 0;
+        // a lock heard on the channel before this read stays (known || stored), also when open() runs again after a
+        // failure: only a clear, or the message "cleared", lifts it
+        this.#locked = this.#locked || lock.uncleared > 0;
         this.#state = this.#locked ? NETWORK_STATE.LOCKED : NETWORK_STATE.BEING_CHECKED;
         if (this.#role === 'holder') await this.#openHolder();
         else await this.#openReader();
@@ -637,8 +674,18 @@ export class Light {
     for (const n of this.#nodes) if (!n.entry) await this.#main.sessClose(n.index).catch(() => {});
   }
 
+  // close() ends at once and does not wait for the module. In this order: the store bridge is cut (a write that the
+  // module still makes does not reach the store), the module instances are abandoned (waiting callers get 'closed',
+  // new slots are refused), the sleep of a waiting witness is called off; then the Web Lock, the channel and the
+  // store are released. The abandoned module ends by itself when its time limits run out. Its web sockets cannot be
+  // reached: the glue opens them through the global WebSocket and exports no SOCKFS (build script, EXPORTED_RUNTIME_METHODS).
   close() {
-    this.#closed = true;
+    if (!this.#closed) {
+      this.#closed = true;
+      this.#bridgeCut = true;
+      for (const inst of this.#instances) inst.abandon();
+      this.#callOff.reject(new LightError('The light client was closed.', 'closed'));
+    }
     return this.#once('close', () => this.#teardown());
   }
 
@@ -917,18 +964,18 @@ export class Light {
       const taken = await this.#main.tallyTake(2);
       if (taken.code < 0) {
         const busy = answers.some(a => a.r.code === R.BUSY || a.r.code === R.NO_ANSWER);
-        return this.#noStart('not-enough-answers', busy);
+        return this.#noStart('not-enough-answers', busy, answers.some(a => a.r.code === R.OK));
       }
       let rc = R.NOT_ENOUGH;
       for (let attempt = 0; attempt < 3 && rc === R.NOT_ENOUGH; attempt++) {
         const order = await this.#openOrder(this.#pickOrder());
         this.#alive();
-        if (order.length < 2) return this.#noStart('providers-silent', true);
+        if (order.length < 2) return this.#noStart('providers-silent', true, true);
         rc = await this.#main.clientOpen(1, target, order, now, taken.hash);
         this.#alive();
         if (rc === R.OK) this.#order = order;
       }
-      if (rc !== R.OK) return this.#noStart(`client-refused-${rc}`, rc === R.NOT_ENOUGH);
+      if (rc !== R.OK) return this.#noStart(`client-refused-${rc}`, rc === R.NOT_ENOUGH, true);
       await this.#afterClient();
       if (!this.#locked) this.#state = NETWORK_STATE.BEING_CHECKED;
       this.#rememberTrusted();
@@ -939,9 +986,13 @@ export class Light {
     }
   }
 
-  #noStart(reason, retry) {
-    this.#state = NETWORK_STATE.NO_STARTING_BLOCK;
-    this.#log('no-starting-block', { reason });
+  // `answered`: at least one entry node gave a usable answer. Case 5 ("none of the nodes it came with answers",
+  // sending waits) is only for the case that NO entry node did; with one entry node answering and no two that agree
+  // the wallet works as today (plan 4.1, table "What works with which nodes", row "one entry node, nothing else"):
+  // the state is "could not be checked" with the reason, and the node list tries again.
+  #noStart(reason, retry, answered = false) {
+    this.#state = answered ? NETWORK_STATE.COULD_NOT_CHECK : NETWORK_STATE.NO_STARTING_BLOCK;
+    this.#log(answered ? 'could-not-start' : 'no-starting-block', { reason });
     return { state: this.#state, reason, retry };
   }
 
@@ -1184,6 +1235,11 @@ export class Light {
           this.#state = NETWORK_STATE.COULD_NOT_CHECK;
           await this.#takeTrusted();
           return this.#result(r, 'could-not-check', { reason: 'store' });
+        case S.FAULT:
+          // a memory failure right after a write: the block that write saved is trusted all the same, so it is taken
+          // over from the module before the error is thrown
+          await this.#takeTrusted().catch(() => {});
+          throw new LightError(`The light module failed (step ${r.code}).`, 'module');
         default:
           throw new LightError(`The light module failed (step ${r.code}).`, 'module');
       }
@@ -1284,7 +1340,8 @@ export class Light {
       return this.#freshStart();
     }
     const open = await this.#openOrder(this.#pickOrder({ allowLearned: !this.#locked }));
-    if (open.length < 2) return this.#noStart('providers-silent', true);
+    // a usable stored block exists here: that is not case 5 (no starting block), the check cannot be made now
+    if (open.length < 2) return this.#noStart('providers-silent', true, true);
     const rc = await this.#main.clientOpen(0, 0, open, now);
     if (rc !== R.OK) throw new LightError(`The light client could not be rebuilt (${rc}).`, rc === R.STORE ? 'store' : 'client');
     this.#order = open;

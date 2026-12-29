@@ -162,7 +162,7 @@ test('the starting blocks of the entry nodes disagree: no starting block, no maj
   // the second entry node's instance holds another history
   const { light } = await makeLight({}, { tip: { '*': 20 }, fileOf: info => (info.role === 'helper' && ++helpers === 2 ? other.bytes : undefined) });
   const status = await light.open();
-  assert.ok(['starting-blocks-disagree', 'no-starting-block'].includes(status.state));
+  assert.equal(status.state, 'starting-blocks-disagree');
   await light.close();
 });
 

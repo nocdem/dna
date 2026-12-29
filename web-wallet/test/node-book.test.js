@@ -660,6 +660,41 @@ test('the cleared lock empties the list of learned nodes, which is learned again
   await list.stop();
 });
 
+// The clear runs inside light.open() (or while a reader tab becomes the holder), when this tab does not write the list
+// yet. BEFORE: the stored list of the time before the clear was read back right after it, nodes of the false history
+// included.
+test('a list written before the clear is never read back: not at the opening, not when a tab becomes the holder', async () => {
+  const cleared = { ...built, clearNumber: 1 };
+  const old = learnedBook(3, { good: [100, 101, 102] }).serialize();      // written by a build with clear number 0
+  assert.equal(old.clearNumber, 0);
+  for (const role of ['holder', 'reader']) {
+    FakeLight.instances = [];
+    FakeLight.script = { ...FakeLight.script, open: { role, state: 'being-checked', locked: false }, list: { ok: false }, update: 'ok', tests: 'good', age: null };
+    const store = fakeStore();
+    await store.putList('node-book', old);
+    class ClearingLight extends FakeLight {
+      async open() { if (role === 'holder') this.opts.onCleared({ number: 1 }); return super.open(); }
+    }
+    const list = createNodeList({ built: cleared, saved: true, randomInt: seeded(4), sessionsAtLearned: true, setTimeout: () => 1, clearTimeout: () => {}, deps: { Light: ClearingLight, openLightStore: async () => store, readStoredLock: async () => ({ total: 0, uncleared: 0 }) } });
+    await list.start();
+    assert.equal(list.status().learned, 0, `${role}: nothing is taken from the old list at the start`);
+    await list.check({ force: true });
+    if (role === 'reader') {
+      const light = FakeLight.instances[0];
+      light.opts.onCleared({ number: 1 });
+      light.role = 'holder';
+      light.opts.log({ event: 'promoted' });
+      await settle();
+    }
+    assert.equal(list.status().learned, 0, `${role}: nor after the clear`);
+    assert.deepEqual(FakeLight.instances[0].opts.learned, [], 'the light client gets none of them');
+    const stored = await store.getList('node-book');
+    assert.equal(stored.clearNumber, 1, `${role}: the list is written with the new number`);
+    assert.deepEqual(stored.learned, []);
+    await list.stop();
+  }
+});
+
 test('the end of the wallet: the light client, the store and the dial source go; the saved wallet\u2019s deletion also deletes the store', async () => {
   const { list, store, deleted } = setup();
   await list.start();
@@ -675,7 +710,7 @@ test('the end of the wallet: the light client, the store and the dial source go;
   await saved.list.start(); await temporary.list.start();
   await saved.list.forgetDevice(); await temporary.list.forgetDevice();
   assert.deepEqual(saved.deleted, [{ chainId: built.chainId }]);
-  assert.deepEqual(temporary.deleted, [], 'a wallet that is not saved wrote nothing to delete');
+  assert.deepEqual(temporary.deleted, [{ chainId: built.chainId }], 'the store of the site goes with the saved wallet, from whichever session it is deleted');
   assert.deepEqual(deleted, []);
   setNodusDialSource(null);
 });
@@ -801,8 +836,8 @@ test('4: the browser\u2019s "online" starts a round at once when the last did no
 });
 
 // 5. Fails on the code before the change: a round always updates.
-test('5: on opening a check runs only when the newest trusted block is an hour old or more; a younger one is no failure and nothing is retried', async () => {
-  const t = setup();
+test('5: on opening a check runs only when the newest trusted block is an hour old or more (and the list was read before); a younger one is no failure and nothing is retried', async () => {
+  const t = setup({ store: await goodStore() });
   await t.list.start();
   FakeLight.script.age = 3599;
   await t.list.afterReady({ fingerprint: pin(1) });
@@ -815,13 +850,26 @@ test('5: on opening a check runs only when the newest trusted block is an hour o
   assert.ok(light.calls.includes('update'), 'force always checks (24 hours, retries, later callers)');
   await t.list.stop();
   for (const [age, runs] of [[3600, true], [null, true], [-5, false]]) {
-    const u = setup();
+    const u = setup({ store: await goodStore() });
     await u.list.start();
     FakeLight.script.age = age;
     await u.list.afterReady({ fingerprint: pin(1) });
     assert.equal(FakeLight.instances[0].calls.includes('update'), runs, `age ${age}`);
     await u.list.stop();
   }
+});
+
+// 8. Fails on the code before the change: a first start ends with a block seconds old and skipped the first learning.
+test('8: a first start (the list was never read) checks and learns the list at once, whatever the age of the block', async () => {
+  const t = setup();
+  await t.list.start();
+  FakeLight.script.age = 4;
+  await t.list.afterReady({ fingerprint: pin(1) });
+  const light = FakeLight.instances[0];
+  assert.ok(light.calls.includes('update') && light.calls.includes('refreshList'));
+  assert.equal(t.list.status().learned, 3);
+  assert.ok(t.list.book.refreshedAt > 0);
+  await t.list.stop();
 });
 
 test('5: light.js answers the age of its newest trusted block with its own clock, and null without a block', async () => {
@@ -909,7 +957,7 @@ test('9: only the holder writes the book; a tab that becomes the holder reads th
   await settle();
   const kept = store.lists.get('node-book').learned;
   assert.deepEqual(kept.map(n => n.pin).sort(), [pin(100), pin(101), pin(102), pin(103)]);
-  assert.ok(Object.keys(kept.find(n => n.pin === pin(100)).addrFail).length >= 1, 'the failure the reader noted is joined, not lost');
+  assert.ok(store.lists.get('node-book').failedAddresses.some(f => f.host === '20.0.0.1'), 'the failure the reader noted is joined, not lost');
   await a.list.stop(); await b.list.stop();
 });
 
@@ -1005,4 +1053,214 @@ test('16: "Node in use" follows the node the session is at now, also after the m
   fp = '';
   assert.equal(t.list.status().inUse.host, '11.1.1.4', 'no session at this moment: the last node stays shown');
   await t.list.stop();
+});
+
+// ── the round after the independent check (points 5 to 12 and 14) ───────────
+
+const two = (a, b, host = '30.0.0.1') => ({ validators: [pin(a), pin(b)], members: [], addresses: [pin(a), pin(b)].map(fp => ({ fp, addr: `${host}:4004`, web: true, from: pin(1) })), proofTime: T0 });
+
+// 5. Fails on the code before the change: a failure was remembered for the one key it was named for only.
+test('5: a failed address is held whatever key it is named for, for 7 days of block time; a node tested good at its own address is not switched off by another key', () => {
+  const book = createNodeBook({ built, randomInt: seeded(5) });
+  book.ingest(two(200, 201));
+  book.applyTests([{ pin: pin(200), status: 'no-answer' }], [{ pin: pin(200), host: '30.0.0.1' }]);
+  assert.deepEqual(book.untested().map(n => n.pin), [], 'the other key at the same address is not tried either');
+  assert.deepEqual(Object.keys(book.failedAddresses()), ['30.0.0.1']);
+  book.noteBlockTime(T0 + BAD_SECONDS - 1);
+  assert.equal(book.untested().length, 0);
+  book.noteBlockTime(T0 + BAD_SECONDS);
+  assert.equal(book.untested().length, 2, '7 days of block time later both may be tried');
+  // the exception
+  const b = createNodeBook({ built, randomInt: seeded(5) });
+  b.ingest(two(202, 203, '31.0.0.1'));
+  b.applyTests([{ pin: pin(202), status: 'good' }], [{ pin: pin(202), host: '31.0.0.1' }]);
+  b.applyTests([{ pin: pin(203), status: 'no-answer' }], [{ pin: pin(203), host: '31.0.0.1' }]);
+  assert.equal(b.counts().good, 1, 'a stranger naming the address of a good node cannot switch it off');
+  assert.deepEqual(b.untested().map(n => n.pin), [], 'but the stranger\u2019s own key is left alone there');
+  b.applyTests([{ pin: pin(202), status: 'no-answer' }], [{ pin: pin(202), host: '31.0.0.1' }]);
+  assert.equal(b.counts().good, 0, 'a failure under its own key does switch it off');
+});
+
+test('5: the failed addresses are bounded, kept with the book, and joined at merge', () => {
+  const book = createNodeBook({ built, randomInt: seeded(6) });
+  for (let i = 0; i < 300; i++) book.noteAttempt({ addresses: [{ host: `70.${i >> 8}.${i & 255}.1`, port: 443, pin: pin(900), entry: false }], connected: '' });
+  book.noteAttempt({ addresses: [], connected: pin(1) });
+  const kept = Object.keys(book.failedAddresses()).length;
+  assert.ok(kept > 0 && kept <= 256, `${kept} addresses`);
+  assert.ok(book.serialize().failedAddresses.length <= 256);
+  const copy = createNodeBook({ built, randomInt: seeded(6) });
+  assert.equal(copy.restore(JSON.parse(JSON.stringify(book.serialize()))), true);
+  assert.deepEqual(copy.failedAddresses(), book.failedAddresses());
+  const a = createNodeBook({ built, randomInt: seeded(7) }), c = createNodeBook({ built, randomInt: seeded(7) });
+  a.ingest(two(200, 201)); c.ingest(two(200, 201));
+  a.applyTests([{ pin: pin(200), status: 'no-answer' }], [{ pin: pin(200), host: '30.0.0.1' }]);
+  assert.equal(c.merge(a.serialize()), true);
+  assert.ok('30.0.0.1' in c.failedAddresses(), 'a failure of another tab is joined');
+});
+
+// 6. Fails on the code before the change: any address of a good node was handed out, and "good" survived a new address.
+test('6: "good" belongs to the address that was tested: only it is handed out, and a node whose tested address left the list is untested again', () => {
+  const book = createNodeBook({ built, randomInt: seeded(8) });
+  const rows = hosts => hosts.map(h => ({ fp: pin(300), addr: `${h}:4004`, web: true, from: pin(1) }));
+  book.ingest({ validators: [pin(300)], members: [], addresses: rows(['40.0.0.1', '41.0.0.1']), proofTime: T0 });
+  book.applyTests([{ pin: pin(300), status: 'good' }], [{ pin: pin(300), host: '41.0.0.1' }]);
+  assert.equal(book.get(pin(300)).goodHost, '41.0.0.1');
+  for (let i = 0; i < 60; i++) for (const a of book.attempt()) if (a.pin === pin(300)) assert.equal(a.host, '41.0.0.1');
+  assert.deepEqual(book.lightLearned().map(n => n.host), ['41.0.0.1']);
+  book.noteAttempt({ addresses: [{ host: '40.0.0.1', port: 443, pin: pin(300), entry: false }], connected: pin(300) });
+  assert.equal(book.get(pin(300)).goodHost, '40.0.0.1', 'a node that answered at an address is good at that address');
+  book.ingest({ validators: [pin(300)], members: [], addresses: rows(['42.0.0.1']), proofTime: T0 + 10 });
+  assert.equal(book.get(pin(300)).goodAt, null, 'the tested address is no longer in the list');
+  assert.equal(book.counts().good, 0);
+  assert.deepEqual(book.untested().map(n => n.host), ['42.0.0.1']);
+  const copy = createNodeBook({ built, randomInt: seeded(8) });
+  copy.restore(JSON.parse(JSON.stringify(book.serialize())));
+  assert.equal(copy.get(pin(300)).goodAt, null);
+  // the good address of a node fails later: the node is tried again at another address of its own
+  book.ingest({ validators: [pin(300)], members: [], addresses: rows(['42.0.0.1', '43.0.0.1']), proofTime: T0 + 20 });
+  book.applyTests([{ pin: pin(300), status: 'good' }], [{ pin: pin(300), host: '42.0.0.1' }]);
+  assert.deepEqual(book.untested(), []);
+  book.applyTests([{ pin: pin(300), status: 'no-answer' }], [{ pin: pin(300), host: '42.0.0.1' }]);
+  assert.equal(book.counts().good, 0);
+  assert.deepEqual(book.untested().map(n => n.host), ['43.0.0.1']);
+});
+
+// 7. Fails on the code before the change: the unused rest of a round went before another /16.
+test('7: another /16 goes before "not used in this round", over whole rounds of one book', () => {
+  const wide = { ...built, entries: [
+    { label: 'A1', host: '50.1.1.1', pin: pin(11), web: true }, { label: 'A2', host: '50.1.2.2', pin: pin(12), web: true },
+    { label: 'B1', host: '60.2.1.1', pin: pin(13), web: true }, { label: 'B2', host: '60.2.2.2', pin: pin(14), web: true },
+    { label: 'C1', host: '70.3.1.1', pin: pin(15), web: true }, { label: 'D1', host: '80.4.1.1', pin: pin(16), web: true },
+  ] };
+  for (let seed = 1; seed <= 60; seed++) {
+    const book = createNodeBook({ built: wide, randomInt: seeded(seed) });
+    for (let round = 0; round < 4; round++) {
+      const a = book.attempt();
+      assert.equal(a.length, 3);
+      assert.notEqual(group16(a[0].host), group16(a[1].host), `seed ${seed} attempt ${round}: the two random ones`);
+    }
+  }
+});
+
+test('7: the built-in fallback takes three addresses from different /16 networks where it can', async () => {
+  const { builtInAddresses } = await import('../src/nodus/send-module.js');
+  for (let i = 0; i < 200; i++) {
+    const a = builtInAddresses();
+    assert.equal(a.length, 3);
+    assert.equal(new Set(a.map(x => group16(x.host))).size, 3, a.map(x => x.host).join());
+  }
+});
+
+// 9. Fails on the code before the change: an early return inside try skipped the planning of the next try.
+test('9: a store that cannot be opened is tried again on the same schedule; a reader and a young block plan none', async () => {
+  let opens = 0;
+  const good = fakeStore();
+  const t = setup({ openLightStore: async () => { if (++opens <= 2) throw new Error('no space'); return good; } });
+  await t.list.start();                                          // the first opening fails
+  await t.list.afterReady({ fingerprint: pin(1) });              // the second fails too: no light client, a retry is planned
+  assert.equal(FakeLight.instances.length, 0);
+  assert.equal(t.timers.live().length, 1);
+  assert.equal(t.timers.live()[0].ms, 60000);
+  t.timers.fire(t.timers.live()[0]); await t.list.check();
+  assert.equal(opens, 3, 'the store was opened again');
+  assert.ok(FakeLight.instances[0].calls.includes('update'), 'and the round ran');
+  assert.equal(t.timers.live().length, 0, 'ok: no retry');
+  await t.list.stop();
+  const reader = setup();
+  await reader.list.start();
+  FakeLight.script.open = { role: 'reader', state: 'being-checked', locked: false };
+  await reader.list.afterReady({ fingerprint: pin(1) });
+  assert.equal(reader.timers.live().length, 0);
+  await reader.list.stop();
+});
+
+// 11. Fails on the code before the change: a temporary session left the light store of the site.
+test('11: deleting the saved wallet deletes the light store of the site, also from a temporary session', async () => {
+  const temporary = setup({ saved: false });
+  await temporary.list.start();
+  await temporary.list.forgetDevice();
+  assert.deepEqual(temporary.deleted, [{ chainId: built.chainId }]);
+  const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(source, /ending \? ending\.forgetDevice\(\) : deleteNodeStore\(\)\)\.catch\(error => sessionLog\.log\('net'/, 'a blocked deletion goes to the session log');
+});
+
+// 12. Fails on the code before the change: becomeSaved did not exist.
+test('12: a wallet saved during the session: the attack records go to the device before the memory store is dropped, and the list lives on the device', async () => {
+  const { openLightStore, carryAttackRecords } = await import('../src/nodus/light-store.js');
+  const memory = await openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 });
+  const device = await openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 });     // stands in for the device store
+  await memory.putRecord(1, new Uint8Array([1, 2, 3]));
+  await memory.putRecord(2, new Uint8Array([4, 5, 6]));
+  await device.putRecord(1, new Uint8Array([9]));
+  const events = [];
+  const closeMemory = memory.close.bind(memory);
+  memory.close = () => { events.push('memory closed'); closeMemory(); };
+  FakeLight.instances = [];
+  FakeLight.script = { age: 7200, list: { ok: true, bad: [], newerGeneration: [], members: [], validators: [pin(100)], addresses: [{ fp: pin(100), addr: '20.0.0.1:4004', web: true, from: pin(1) }] }, update: 'ok', open: { role: 'holder', state: 'being-checked', locked: false }, tests: 'good' };
+  const list = createNodeList({ built, saved: false, randomInt: seeded(3), setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    deps: { Light: FakeLight, openLightStore: async args => (args.saved ? device : memory), readStoredLock: async () => ({ total: 0, uncleared: 0 }),
+      carryAttackRecords: async (from, to) => { events.push('carried'); return carryAttackRecords(from, to); } } });
+  await list.start();
+  await list.afterReady({ fingerprint: pin(1) });
+  assert.equal(FakeLight.instances[0].opts.saved, false);
+  await list.becomeSaved();
+  assert.deepEqual(events, ['carried', 'memory closed'], 'carried first');
+  const rows = (await device.load()).records;
+  assert.deepEqual(rows.map(r => [...r.bytes]), [[9], [1, 2, 3], [4, 5, 6]], 'the records of the memory store follow the ones of the device; nothing is overwritten');
+  assert.ok(FakeLight.instances[0].calls.includes('close'), 'the old light client is closed');
+  const second = FakeLight.instances[1];
+  assert.equal(second.opts.saved, true);
+  assert.equal(second.opts.store, device);
+  assert.equal((await device.getList('node-book')).learned.length, 1, 'the list is written to the device');
+  await list.stop();
+});
+
+// The light client is closed BEFORE its records are carried (a record it would write in between would be lost), a failure
+// leaves the memory store in use, and a wallet that ends meanwhile leaves no open device store behind.
+test('12: saving during the session: the light client is closed before the records are carried; a failure keeps the memory store; the end of the wallet leaves nothing open', async () => {
+  const { carryAttackRecords } = await import('../src/nodus/light-store.js');
+  const make = ({ carry, onDevice } = {}) => {
+    const events = [];
+    FakeLight.instances = [];
+    FakeLight.script = { age: 7200, list: { ok: false }, update: 'ok', open: { role: 'holder', state: 'being-checked', locked: false }, tests: 'good' };
+    const named = name => { const s = fakeStore(); const end = s.close?.bind(s); s.close = () => { events.push(`${name} closed`); end?.(); }; s.load ??= async () => ({ records: [] }); return s; };
+    const memory = named('memory'), device = named('device');
+    class Watched extends FakeLight { async close() { events.push('light closed'); return super.close(); } }
+    const timers = [];
+    const list = createNodeList({ built, saved: false, randomInt: seeded(3), setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      deps: { Light: Watched, openLightStore: async args => { if (args.saved) { await onDevice?.(list); return device; } return memory; }, readStoredLock: async () => ({ total: 0, uncleared: 0 }),
+        carryAttackRecords: async (from, to) => { events.push('carried'); if (carry) throw new Error(carry); return carryAttackRecords(from, to); } } });
+    return { list, events, timers };
+  };
+  const ok = make();
+  await ok.list.start(); await ok.list.afterReady({ fingerprint: pin(1) });
+  await ok.list.becomeSaved();
+  assert.deepEqual(ok.events.slice(0, 3), ['light closed', 'carried', 'memory closed']);
+  await ok.list.stop();
+  const failing = make({ carry: 'disk full' });
+  await failing.list.start(); await failing.list.afterReady({ fingerprint: pin(1) });
+  await failing.list.becomeSaved();
+  assert.deepEqual(failing.events, ['light closed', 'carried', 'device closed'], 'the memory store stays open');
+  assert.equal(failing.timers.length, 1, 'and the next round is planned');
+  await failing.list.check({ force: true });
+  assert.equal(FakeLight.instances.at(-1).opts.saved, false, 'on the memory store again');
+  await failing.list.stop();
+  const ended = make({ onDevice: list => list.stop() });
+  await ended.list.start(); await ended.list.afterReady({ fingerprint: pin(1) });
+  await ended.list.becomeSaved();
+  assert.ok(ended.events.includes('device closed'), 'the wallet ended while the device store was opening');
+  assert.equal(FakeLight.instances.length, 1, 'no new light client');
+});
+
+test('12: carryAttackRecords carries only the records that are not cleared, each after the last one of the device store', async () => {
+  const { openLightStore, carryAttackRecords } = await import('../src/nodus/light-store.js');
+  const make = () => openLightStore({ chainId: built.chainId, saved: false, buildClearNumber: 0 });
+  const from = await make(), to = await make();
+  await from.putRecord(1, new Uint8Array([7]));
+  await from.clearRecords(1);                                   // cleared: not carried
+  await from.putRecord(2, new Uint8Array([8]));
+  await to.putRecord(5, new Uint8Array([6]));
+  assert.equal(await carryAttackRecords(from, to), 1);
+  assert.deepEqual((await to.load()).records.map(r => [r.seq, [...r.bytes], r.cleared]), [[5, [6], false], [6, [8], false]]);
+  assert.equal(await carryAttackRecords(await make(), to), 0);
 });

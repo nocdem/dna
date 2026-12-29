@@ -70,6 +70,10 @@ test('the light checkpoint and the installer carry the same chain id and every k
   }
 });
 
+test('the client port of the light checkpoint is a constant of its own: 4001', () => {
+  assert.match(read(FILES.checkpoint), /^#define NODUS_LIGHT_DEFAULT_PORT 4001u$/m);
+});
+
 test('negative control: one changed key makes each of the three files differ', () => {
   const changed = structuredClone(net);
   changed.entries[2].pin = `${'0'.repeat(128)}`;

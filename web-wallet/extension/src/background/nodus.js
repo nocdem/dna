@@ -5,7 +5,7 @@ import { debugLog, errorFields, stopwatch } from '../../../src/debug-log.js';
 import { createChainHistory } from './chain-history.js';
 import { createSharedVaults } from './shared-vaults.js';
 import { nodusSendModuleFactory } from '../../../src/nodus/send-module.js';
-import { createNodeList, deleteNodeStore } from '../../../src/nodus/node-book.js';
+import { createNodeList, deleteNodeStore, sendingWaits, NODE_TEXTS } from '../../../src/nodus/node-book.js';
 import { deriveNodusAddress } from '../../../src/nodus/derive.js';
 import * as adapter from '../../../src/adapters/nodus.js';
 import { readCpunk } from '../../../src/adapters/cpunk.js';
@@ -31,7 +31,7 @@ import { SWAP_PAYMENT_APPROVAL } from '../constants/swap.js';
 
 // Approved plan §3.5 holder 3 / §5.4–5.5: the web-wallet client and its one
 // module queue live in the background. No secret or signed envelope enters UI state.
-export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged }) {
+export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddresses, factory = nodusSendModuleFactory, approvals, getPermittedAccounts, onLock, getWords, onClient, onIdentified, onClientClosing, onSent, onStateChanged, onActivityChanged, createList = createNodeList }) {
   let session, nextReview = 0, writes = Promise.resolve();
   const log = createSessionLog();
   const closedClients = new WeakSet();
@@ -72,6 +72,15 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
   lockCoordinator.register('nodus', { lock });
   function current(s) {
     if (session !== s || s.abort.signal.aborted) throw new Error('Wallet is locked.');
+  }
+  // Case 5 of the node list (no starting block): sending waits. Every confirm that spends NODUS refuses with the text of
+  // the case: confirmSend (a payment, a stake, a delegation, a name, a contract, an HF-6 role), sendHeld (a transfer a
+  // site asked for) and confirmSharedVault. The reviews that are open when the case begins are closed (closeOpenReviews).
+  function assertSendingMayGo(s) {
+    if (s && sendingWaits(s.nodeList?.status())) throw new Error(NODE_TEXTS.noStartingBlock);
+  }
+  function closeOpenReviews(s) {
+    for (const [id, review] of [...s.reviews]) if (!review.held) { try { review.cancel(); } catch { /* the review is gone */ } s.reviews.delete(id); }
   }
   // The chain name of this wallet's own account, kept only when the reverse lookup (nameOf, adapter ownChainName)
   // confirmed it for this exact address. It lives on the session, so a lock drops it. The signature window reads it
@@ -251,11 +260,13 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     // light store live on the device. The book is read in the background; the first connection takes whatever it
     // holds (built-in nodes alone until it is read) and never waits for it. Two signed histories found: a
     // connection that is, or may be redialled, at a learned node is closed and made again with entry nodes only.
-    s.nodeList = createNodeList({
+    s.nodeList = createList({
       saved: true,
       serverFingerprint: () => s.client?.serverFingerprint() ?? '',
       log: (line, options) => log.log('net', line, options),
-      onChange: () => changed(s),
+      // case 5 (no starting block: sending waits) closes every open review of a NODUS payment; the screens redraw
+      // from the state this publishes
+      onChange: () => { if (sendingWaits(s.nodeList?.status())) closeOpenReviews(s); changed(s); },
       onLocked: ({ recycle }) => { if (recycle && session === s && s.client) s.client.lock(); },
     });
     void s.nodeList.start();
@@ -555,7 +566,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     assertVault(value) { const s = active(); assertActivity(s); if (s.vault !== value) throw new Error('Lock and unlock the saved wallet before changing its password.'); },
     readSharedVault: (method, fields) => sharedVaults.read(method, fields),
     prepareSharedVault: (method, fields) => sharedVaults.prepare(method, fields),
-    confirmSharedVault: id => sharedVaults.confirm(id),
+    async confirmSharedVault(id) { assertSendingMayGo(session); return sharedVaults.confirm(id); },
     cancelSharedVault: id => sharedVaults.cancel(id),
     async contractOperation(method, fields = {}) {
       const s = active(), account = contract(s); let value;
@@ -844,6 +855,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     // Sends the held transfer, after the same check; used only once the signed request reached the bot.
     async sendHeld(origin, holdId) {
       const s = active();
+      assertSendingMayGo(s);
       // One user flow for the check, the record and the submission: no background call starts between them.
       return s.client.userFlow(async () => {
         const held = await this.checkHold(origin, holdId);
@@ -947,6 +959,7 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
     cancelSend(id) { const s = active(); s.reviews.get(id)?.cancel(); s.reviews.delete(id); },
     async confirmSend(id) {
       const s = active();
+      assertSendingMayGo(s);
       // A held transfer was just checked by checkHold; any other confirm releases expired holds first, while the
       // review is still in the map (its inputs stay reserved during the read).
       // The read is a user flow of its own, ended before the review's confirm: stake, name and contract reviews submit

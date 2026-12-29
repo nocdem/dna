@@ -26,7 +26,7 @@ function event() {
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 let backgroundModule;
-async function setup(t, moduleAdditions = {}, makeModule = module => module) {
+async function setup(t, moduleAdditions = {}, makeModule = module => module, nodusExtra = {}) {
   const values = {}, notificationValues = {}, notifications = [], calls = [], state = { busy: false, mismatch: false, historyBad: false, failSave: false }, memory = new Uint8Array(256).fill(7);
   const fixture = {
     runtime: { id: 'nodus-test', onConnect: event(), getManifest: () => ({ version: '0.1.132' }), getURL: path => `chrome-extension://nodus-test/${path}` },
@@ -108,7 +108,7 @@ async function setup(t, moduleAdditions = {}, makeModule = module => module) {
     try { backgroundModule = await import('../src/background/index.js'); await (await backgroundModule.background).destroy(); }
     finally { if (saved) Object.defineProperty(globalThis, 'chrome', saved); else delete globalThis.chrome; }
   }
-  const background = await backgroundModule.createBackground({ ...fixture, nodusOptions: { factory: async () => makeModule(module) } });
+  const background = await backgroundModule.createBackground({ ...fixture, nodusOptions: { factory: async () => makeModule(module), ...nodusExtra } });
   t.after(() => background.destroy());
   await background.vaultStore.create(password, phrase);
   return { background, fixture, values, calls, state, memory, notifications };
@@ -1042,3 +1042,27 @@ test('a NODUS page saved with an unknown kind or for another address is not show
   await assert.rejects(background.nodus.getHistory(), /invalid account history/);
 });
 
+
+// Case 5 of the node list (docs/plans/approved/2026-12-29-wallet-node-list.md 4.1: no starting block, sending waits), through
+// the real functions of the background. BEFORE: confirmSend, sendHeld and confirmSharedVault did not look at the node list
+// and an open review stayed open and could be confirmed.
+test('case 5 of the node list: an open review is closed, and every confirm that spends NODUS refuses with the text of the case', async t => {
+  let network = 'ok', changed;
+  const list = { start() { return Promise.resolve(); }, stop() { return Promise.resolve(); }, afterReady() {}, watch() {}, forgetDevice() { return Promise.resolve(); }, status: () => ({ network }) };
+  const { background } = await setup(t, {}, undefined, { createList: options => { changed = options.onChange; return list; } });
+  await unlockConnected(background);
+  const text = /none of the nodes it came with answers\. Sending waits until one does/;
+  const open = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });
+  network = 'no-starting-block'; changed();                       // case 5 begins while the review is open
+  await assert.rejects(background.nodus.confirmSend(open.id), text);
+  await assert.rejects(background.nodus.sendHeld('https://site.example', '1'), text);
+  await assert.rejects(background.nodus.confirmSharedVault('1'), text);
+  network = 'ok';
+  await assert.rejects(background.nodus.confirmSend(open.id), /already closed/, 'the review that was open was closed when case 5 began');
+  // a review made while case 5 holds is refused at the confirm
+  network = 'no-starting-block';
+  const another = await background.nodus.prepareSend({ to: recipient, amount: '1', tokenId: NODUS_TOKEN_ID });
+  await assert.rejects(background.nodus.confirmSend(another.id), text);
+  network = 'ok';
+  await background.nodus.confirmSend(another.id);                 // case 5 over: it goes through
+});

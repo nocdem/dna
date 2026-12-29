@@ -52,7 +52,7 @@ import { createNodusClient, NODUS_CONNECT_BOUND_MS, isNodusBusy } from './nodus/
 import { nodusHistoryRow, nodusHistoryStatus, NODUS_HISTORY_LIMIT } from './nodus/history.js';
 import { parseNameOf } from './nodus/names.js';
 import { keepBusyEnvelope, canResubmit, dropSettledEnvelope, resubmitKept, busyReadyText } from './nodus/resubmit.js';
-import { updateNoticeOf, createUpdateNotice, updateNoticeOfNodeList, createNetworkNotice } from './nodus/update-notice.js';
+import { updateNoticeOf, createUpdateNotice, updateNoticeOfNodeList, createNetworkNotice, NODE_TEXTS } from './nodus/update-notice.js';
 import { createNodeList, networkNotice, sendingWaits, mountNodesBox, deleteNodeStore } from './nodus/node-book.js';
 import { parseRulesetCompat, pinnedTokens, faucetAvailable, claimTestnetCoins } from './adapters/nodus.js';
 import { netLevelFor, netStatusView } from './net-status.js';
@@ -1331,8 +1331,15 @@ function renderNodeList() {
   if (panel && nodusSendModuleFactory) { nodesBox ??= mountNodesBox({ root: panel }); nodesBox.update(status); }
   // case 5: sending waits (the send fields close with the text of the case)
   const hold = status ? sendingWaits(status) : false;
-  if (hold !== nodesHeld) { nodesHeld = hold; if (nodusClient?.state === 'ready') setNodusReady(true, { keepRead: true }); }
+  if (hold !== nodesHeld) {
+    nodesHeld = hold;
+    if (nodusClient?.state === 'ready') setNodusReady(true, { keepRead: true });
+    // case 5 closes an open review of a NODUS payment too
+    if (hold && nodusSpends(pending) && !busy) closeReview();
+  }
 }
+// a review that spends NODUS (a payment, a stake, a delegation, a name): what case 5 stops; a claim spends nothing
+function nodusSpends(transfer) { return !!transfer && transfer.chain === NODUS_ASSET.chain && transfer.kind !== 'claim'; }
 function ensureNodeList(source) {
   if (nodeList && nodeListFor === source) return;
   void nodeList?.stop();
@@ -2856,6 +2863,9 @@ $('cancel-send').onclick = closeReview;
 $('review-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); else closeReview(); });
 $('confirm-send').onclick = async () => {
   if (!pending || busy) return;
+  // Case 5 of the node list (no starting block, sending waits): a review of a NODUS payment that is open when it begins
+  // is not confirmed; it says why
+  if (nodusSpends(pending) && nodeList && sendingWaits(nodeList.status())) { $('review-error').textContent = NODE_TEXTS.noStartingBlock; return; }
   busy = true; const transfer = pending, current = revision; pending = undefined; let record, submissionProof;
   // The action's name in the status line, now and once its record resolves
   // (followSubmission); the ID label is null where an explorer link is shown.
@@ -3264,6 +3274,8 @@ async function saveVault(change) {
       return;
     }
     updateVaultUI();
+    // The node list and its lock live on the device from now on (the connection is not cut).
+    void nodeList?.becomeSaved();
     await persistActivity();
     // Balances read before the save are kept from now on as well.
     if (latestKept) persistBalances(latestKept);
@@ -3330,7 +3342,8 @@ $('vault-delete').onclick = async () => {
     // The open wallet's own light client lets go of it first; a store held by another tab is deleted when that
     // tab lets go, as the message history is.
     const ending = nodeList; endNodeList();
-    await (ending ? ending.forgetDevice() : deleteNodeStore()).catch(() => {});
+    // always, also when the open session is a temporary one; a deletion that another tab blocks goes to the session log
+    await (ending ? ending.forgetDevice() : deleteNodeStore()).catch(error => sessionLog.log('net', `The light store of this site could not be deleted now (${error?.message || error}); it goes when the other tab lets go.`, { error: true }));
     const messages = await withActivityLock(async () => {
       if (localStorage.getItem(VAULT_KEY) !== previous) throw new Error('Saved wallet changed before deletion.');
       localStorage.removeItem(VAULT_KEY); localStorage.removeItem(ACTIVITY_KEY); localStorage.removeItem(BALANCES_KEY); localStorage.removeItem(HISTORY_KEY); localStorage.removeItem(ADDRESS_BOOK_KEY); localStorage.removeItem(IDENTITY_KEY); localStorage.removeItem(SESSION_OWNER_KEY);

@@ -51,7 +51,8 @@ test('the same node under two addresses counts once at the first start', opts, a
   const same = { ...ENTRIES[0], label: 'entry-1b', host: '203.0.9.10' };
   {
     const { light } = await makeLight({ entries: [ENTRIES[0], same] }, { tip: { '*': 20 } });
-    assert.equal((await light.open()).state, 'no-starting-block');
+    // one node answered (under two addresses) and two that agree could not be had: not case 5, the wallet works as today
+    assert.equal((await light.open()).state, 'could-not-check');
     await light.close();
   }
   {

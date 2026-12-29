@@ -103,6 +103,9 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     page.append(back, panel); $('wallet-open').append(page);
   }
   const message = text => { status.textContent = text; status.className = 'result'; sessionLog.log('wallet', text); };
+  // What the form of the selected network depends on: when it changes the form is drawn again and an open review is
+  // closed. The hold of the node list (case 5: sending waits) is part of it, as a lost connection is.
+  const networkIdentity = state => JSON.stringify([selected, state.networks?.[selected], selected === 'nodus' ? [state.nodus?.state, sendingWaits(state.nodus?.nodes)] : null]);
   const networkDefinitions = () => ({ nodus: nodusNetworkFor(ui.state.nodus?.state === 'ready', { module: true, tokens: ui.state.nodus?.tokens, holdSending: sendingWaits(ui.state.nodus?.nodes) }), ...CHAINS, cellframe: CELLFRAME,
     // Ethereum and BNB Smart Chain on a test network: that network's coin, chain id, endpoint and explorer, no tokens.
     ...Object.fromEntries(EVM_FAMILIES.map(chain => {
@@ -312,7 +315,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     if (shownPage === 'wallet-activity') void loadHistory();
     updateContractAvailability();
     book?.update(); earn?.update(); names?.update();
-    previousNetwork = JSON.stringify([selected, state.networks?.[selected], selected === 'nodus' ? state.nodus?.state : null]);
+    previousNetwork = networkIdentity(state);
     previousTokens = JSON.stringify(selected === 'nodus' ? state.nodus?.tokens : null); previousAddress = address;
   }
   setNetworkSelectOptions($('chain'), Object.entries(networks));
@@ -552,7 +555,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     const activityError = state.nodus?.activityError || (state.nodus?.quarantinedCount ? `${state.nodus.quarantinedCount} saved records could not be read; their coins stay held.` : '');
     $('vault-status').textContent = activityError; $('discard-activity').hidden = !activityError;
     const tokens = JSON.stringify(selected === 'nodus' ? state.nodus?.tokens : null), address = publicAddresses()[selected];
-    const identity = JSON.stringify([selected, state.networks?.[selected], selected === 'nodus' ? state.nodus?.state : null]);
+    const identity = networkIdentity(state);
     if (identity !== previousNetwork || tokens !== previousTokens || address !== previousAddress) {
       if (previousNetwork && identity !== previousNetwork) { readGeneration++; cancelReview(); }
       previousNetwork = identity; previousTokens = tokens; previousAddress = address; selectChain();

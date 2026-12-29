@@ -320,6 +320,17 @@ export async function readStoredLock({ chainId, indexedDB: idb = globalThis.inde
   }
 }
 
+// carryAttackRecords(from, to): a wallet that was open without being saved is saved now (plan 6.3): its attack
+// records that are NOT cleared are written to the device store `to` before the memory store `from` is dropped, each at
+// a sequence number after the last one of `to` (nothing there is overwritten). Resolves with how many were written.
+export async function carryAttackRecords(from, to) {
+  const rows = (await from.load()).records.filter(r => r.cleared !== true);
+  if (rows.length === 0) return 0;
+  let seq = (await to.load()).records.reduce((most, r) => Math.max(most, r.seq), 0) + 1;
+  for (const r of rows) await to.putRecord(seq++, r.bytes);
+  return rows.length;
+}
+
 // deleteLightStore({ chainId, indexedDB }): the saved wallet is deleted, so is
 // its store (plan 6.3). Resolves when the database is gone.
 export function deleteLightStore({ chainId, indexedDB: idb = globalThis.indexedDB } = {}) {
