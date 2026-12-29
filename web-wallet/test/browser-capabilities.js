@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 // Production DOM, real recovery WASM, synthetic accounts, intercepted providers.
 // Proves, per surface, which network pages (Send, Activity, Earn, Vaults,
 // contracts) are offered, zero-balance hiding, stale-state clearing on network
@@ -30,7 +29,7 @@ import { assertNetworkGroups } from './browser-network-groups.js';
 import { walletPageSupported } from '../src/pq/wallet-capabilities.js';
 import { extensionPageSupported } from '../extension/src/constants/capabilities.js';
 const evidence=resolve(process.env.CAPABILITY_SCREENSHOT_DIR||'../evidence/navigation-stage2');await mkdir(evidence,{recursive:true});
-const password='Aa9!'+randomBytes(24).toString('hex');
+const password='Aa9!b7e1c4d09f2a63588e5dc0f7142b96e3';
 for(const mode of (process.env.CAPABILITY_BROWSER_MODE||'web,connect,extension').split(',')){
  let run;
  try{

@@ -18,7 +18,6 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
 import { chromium } from 'playwright';
 import { bech32m } from '@scure/base';
 import { pastePhrase } from './browser-phrase.js';
@@ -26,7 +25,7 @@ import { ckbNetwork } from '../src/pq/ckb.js';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const dist = join(root, 'dist'), distConnect = join(root, 'dist-connect'), extension = join(root, 'dist-extension/unpacked');
 const fixture = JSON.parse(await readFile(new URL('./fixtures/pq-receive.json', import.meta.url), 'utf8')).vectors[0];
-const password = 'Aa9!' + randomBytes(24).toString('hex');
+const password = 'Aa9!b7e1c4d09f2a63588e5dc0f7142b96e3';
 let served = dist;
 const server = createServer(async (req, res) => {
   if (/^https?:/.test(req.url)) { res.writeHead(403); res.end(); return; }

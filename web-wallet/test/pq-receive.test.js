@@ -12,7 +12,7 @@
 // not the number edited; the fixture is only as independent as test/receive-reference/prepare_fixtures.py.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes, pbkdf2Sync } from 'node:crypto';
+import { pbkdf2Sync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ed25519 } from '@noble/curves/ed25519';
 import { derivePqAddresses, pqAddressFromPublicKeys, pqChainSeed, soqucoinSigningSeed } from '../src/pq/receive.js';
@@ -141,7 +141,8 @@ test('missing/corrupt module never falls back or publishes a synthetic address',
 });
 
 test('existing encrypted vault recovers all addresses without new vault schema or key storage', async () => {
-  const password=`Aa9!${randomBytes(32).toString('hex')}`;
+  // a fixed password: the vault's rule against repeated groups refuses about 1 in 500 random hexadecimal ones
+  const password='Aa9!b7e1c4d09f2a63588e5dc0f7142b96e3';
   const encrypted=await encryptVault(phrase,password),saved=JSON.parse(encrypted);
   assert.equal(saved.version,1);assert.ok(!encrypted.includes(phrase));
   assert.deepEqual(Object.keys(saved).sort(),['cipher','ciphertext','id','iterations','iv','kdf','salt','version']);

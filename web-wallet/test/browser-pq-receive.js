@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 // Parent browser gate. Requires web + extension production builds. Runs real
 // shipped WASM, restore/save/unlock, all 13 receive variants and decoded QR.
 // No outside traffic: HTTP proxy denies external origins before worker start.
@@ -36,7 +35,7 @@ import { PQ_NETWORKS, PQ_NATIVE_WORD_CHAINS } from '../src/pq/networks.js';
 const jsQR=createRequire(import.meta.url)('jsqr');
 const app=fileURLToPath(new URL('..',import.meta.url)),web=join(app,'dist'),extension=join(app,'dist-extension/unpacked');
 const fixture=JSON.parse(await readFile(new URL('./fixtures/pq-receive.json',import.meta.url),'utf8')).vectors[0];
-const password='Aa9!'+randomBytes(24).toString('hex'),outside=[],errors=[];
+const password='Aa9!b7e1c4d09f2a63588e5dc0f7142b96e3',outside=[],errors=[];
 const manifest=JSON.parse(await readFile(join(extension,'manifest.json'),'utf8'));
 assert.deepEqual(await readFile(join(extension,'wasm/receive-keygen.wasm')),await readFile(join(app,'src/pq/receive-keygen.wasm')));
 const server=createServer(async(req,res)=>{
