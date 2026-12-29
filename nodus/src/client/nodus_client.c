@@ -5382,7 +5382,10 @@ int nodus_dnac_state_proof_decode(const uint8_t *raw, size_t raw_len,
             it.count = nn;
             out->nodes = calloc(it.count + 1, sizeof(*out->nodes));
             out->node_lens = calloc(it.count + 1, sizeof(*out->node_lens));
-            if (!out->nodes || !out->node_lens) goto bad;
+            if (!out->nodes || !out->node_lens) {
+                nodus_dnac_state_proof_free(out);
+                return -2;                    /* ours, not the answer's */
+            }
             for (size_t m = 0; m < it.count; m++) {
                 cbor_item_t b;
                 if (v3d_next(&dec, &b) != 0 || b.type != CBOR_ITEM_BSTR ||
@@ -5488,10 +5491,12 @@ int nodus_client_dnac_state_proof_raw(nodus_client_t *client, int leg,
     /* a private copy of the reply, handed out whole: what a decoder points
      * into, and what a judge of the proof reads when this build's decoder
      * refuses it */
-    uint8_t *copy = malloc(req->raw_response_len ? req->raw_response_len : 1);
+    /* a frame that was received is never empty: 0 bytes here mean that the
+     * reader had no memory to keep it, so there is nothing to hand out */
+    if (req->raw_response_len == 0) { free_pending(client, req); return -1; }
+    uint8_t *copy = malloc(req->raw_response_len);
     if (!copy) { free_pending(client, req); return -1; }
-    if (req->raw_response_len)
-        memcpy(copy, req->raw_response, req->raw_response_len);
+    memcpy(copy, req->raw_response, req->raw_response_len);
     size_t clen = req->raw_response_len;
     free_pending(client, req);
     *raw_out = copy;

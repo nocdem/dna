@@ -79,7 +79,7 @@ int evm_trie_proof_path_of_key(const uint8_t *key, size_t key_len,
 /** Add the proof nodes of `path` under `root` to `set` (duplicates across
  *  paths are removed by evm_trie_proof_set_finish). Every node loaded from
  *  the store is checked (digest, evm_trie_node_check). An absent key is a
- *  valid proof (0). @return 0, -1, -2. */
+ *  valid proof (0). @return 0, -1, -2, -3 (as evm_trie_node_check). */
 int evm_trie_prove_path(const evm_trie_store_t *store,
                         const uint8_t root[EVM_TRIE_DIGEST_LEN],
                         const uint8_t path[EVM_TRIE_PATH_LEN],
@@ -91,7 +91,7 @@ int evm_trie_proof_set_finish(evm_trie_proof_set_t *s);
 /** The per-node function of Kurultay 55 F-25: SHA3-512(rlp) must equal
  *  `digest` (the digest the node was indexed under), then
  *  evm_trie_node_check on that one node. No other node is loaded.
- *  @return 0, -1, -2. */
+ *  @return 0, -1, -2, -3 (as evm_trie_node_check). */
 int evm_trie_proof_check_node(const uint8_t digest[EVM_TRIE_DIGEST_LEN],
                               const uint8_t *rlp, size_t len, size_t depth,
                               int expect_branch, int size_class,
@@ -109,7 +109,8 @@ typedef struct {
  *  EVM_TRIE_PROOF_NODE_MAX_BYTES, at most EVM_TRIE_PROOF_MAX_NODES, strictly
  *  ascending by their SHA3-512 digest). `res` receives one result per path,
  *  in order. For the empty root the bundle must be empty and every result is
- *  absent. @return 0, -1 (bounds, duplicates), -2 (the proof fails). */
+ *  absent. @return 0, -1 (bounds, duplicates), -2 (the proof fails), -3 (no
+ *  memory or no hash on this machine: it says nothing about the proof). */
 int evm_trie_proof_verify_batch(const uint8_t root[EVM_TRIE_DIGEST_LEN],
                                 const uint8_t *const *nodes,
                                 const size_t *node_lens, size_t n_nodes,

@@ -121,6 +121,11 @@ extern "C" {
  *  (plan 9.3; the distance at which a node is left, 5.1). */
 #define NODUS_SC_MAX_AGE_BLOCKS 30u
 
+/** The most bytes of one list, all its pages joined, that are judged (the
+ *  bound of the light storage program for the same lists,
+ *  NLSC_LIST_MAX_BYTES): a longer one is ROWS_SHAPE. */
+#define NODUS_SC_LIST_MAX_BYTES (16u * 1024u * 1024u)
+
 typedef enum {
     NODUS_SC_RIGHT = 0,
     NODUS_SC_BAD_NODE,

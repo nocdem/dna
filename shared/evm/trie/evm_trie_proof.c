@@ -41,10 +41,11 @@ int evm_trie_proof_check_node(const uint8_t digest[EVM_TRIE_DIGEST_LEN],
 {
     uint8_t d[EVM_TRIE_DIGEST_LEN];
     if (!digest || !rlp || len == 0 || !out) return -1;
-    if (h512(rlp, len, d) != 0 || memcmp(d, digest, sizeof(d)) != 0)
-        return -2;
-    return evm_trie_node_check(rlp, len, depth, expect_branch, size_class,
-                               out) == 0 ? 0 : -2;
+    if (h512(rlp, len, d) != 0) return -3;
+    if (memcmp(d, digest, sizeof(d)) != 0) return -2;
+    int rc = evm_trie_node_check(rlp, len, depth, expect_branch, size_class,
+                                 out);
+    return rc == 0 || rc == -3 ? rc : -2;
 }
 
 /* ── the walker ─────────────────────────────────────────────────────── */
@@ -72,7 +73,7 @@ static int walk(fetch_fn fetch, void *ctx, const uint8_t root[64],
     int size_class = EVM_TRIE_NODE_ROOT, eb = 0, embedded = 0;
 
     memset(res, 0, sizeof(*res));
-    if (evm_trie_empty_root(empty) != 0) return -2;
+    if (evm_trie_empty_root(empty) != 0) return -3;
     if (memcmp(root, empty, 64) == 0) return 0;      /* empty leg: absent */
     path_nibbles(path, nibs);
     memcpy(dig, root, 64);
@@ -82,8 +83,9 @@ static int walk(fetch_fn fetch, void *ctx, const uint8_t root[64],
         int ci;
         if (!embedded && fetch(ctx, dig, &cur, &clen) != 0)
             return -2;             /* a node the path needs is missing */
-        if (evm_trie_node_check(cur, clen, depth, eb, size_class, &v) != 0)
-            return -2;
+        const int crc = evm_trie_node_check(cur, clen, depth, eb, size_class,
+                                            &v);
+        if (crc != 0) return crc == -3 ? -3 : -2;
         if (v.kind == EVM_TRIE_NODE_LEAF) {
             if (memcmp(v.nib, nibs + depth, v.nlen) == 0) {
                 res->found = 1;
@@ -254,7 +256,7 @@ int evm_trie_proof_verify_batch(const uint8_t root[EVM_TRIE_DIGEST_LEN],
                 return -1;                       /* a duplicate key */
 
     uint8_t empty[64];
-    if (evm_trie_empty_root(empty) != 0) return -2;
+    if (evm_trie_empty_root(empty) != 0) return -3;
     if (memcmp(root, empty, 64) == 0) {
         if (n_nodes != 0) return -2;             /* empty leg: empty bundle */
         for (size_t i = 0; i < n_keys; i++) memset(&res[i], 0, sizeof(res[i]));
@@ -266,10 +268,10 @@ int evm_trie_proof_verify_batch(const uint8_t root[EVM_TRIE_DIGEST_LEN],
     b.lens = node_lens;
     b.n = n_nodes;
     b.dig = n_nodes ? malloc(n_nodes * sizeof(*b.dig)) : NULL;
-    if (n_nodes && !b.dig) return -2;
+    if (n_nodes && !b.dig) return -3;            /* ours, not the proof's */
     int rc = 0;
     for (size_t i = 0; i < n_nodes && rc == 0; i++) {
-        if (h512(nodes[i], node_lens[i], b.dig[i]) != 0) rc = -2;
+        if (h512(nodes[i], node_lens[i], b.dig[i]) != 0) rc = -3;
         /* strictly ascending by the verifier's digest: unique and ordered */
         else if (i > 0 && memcmp(b.dig[i - 1], b.dig[i], 64) >= 0) rc = -2;
     }

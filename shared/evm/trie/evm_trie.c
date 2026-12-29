@@ -417,11 +417,12 @@ int evm_trie_node_check(const uint8_t *rlp, size_t len, size_t depth,
     tnode *dec = NULL;
     evm_trie_rlp_buf re = {0};
     int rc = -2;
-    if (decode_node(rlp, len, depth, expect_branch, &dec) != 0 || !dec)
-        goto done;
-    if (node_encode(NULL, dec, &re, 0) != 0 || re.len != len ||
-        memcmp(re.p, rlp, len) != 0)
-        goto done;
+    int drc = decode_node(rlp, len, depth, expect_branch, &dec);
+    if (drc == -2) { rc = -3; goto done; }        /* its allocation code */
+    if (drc != 0 || !dec) goto done;
+    /* a node that was decoded always encodes: a failure here is ours */
+    if (node_encode(NULL, dec, &re, 0) != 0) { rc = -3; goto done; }
+    if (re.len != len || memcmp(re.p, rlp, len) != 0) goto done;
 
     /* the item view of the same bytes: children as hash / embedded */
     evm_trie_rlp_item top, it[17];

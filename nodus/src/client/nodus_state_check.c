@@ -146,6 +146,7 @@ nodus_sc_class_t nodus_sc_proof_read(const uint8_t *raw, size_t raw_len,
 {
     nodus_sc_proof_t *p;
     nodus_sc_class_t  fault;
+    int               rc;
 
     if (why) *why = NODUS_SC_WHY_NONE;
     if (out) *out = NULL;
@@ -161,8 +162,11 @@ nodus_sc_class_t nodus_sc_proof_read(const uint8_t *raw, size_t raw_len,
     p->generation_known = node_generation == NODUS_SA_RULESET_GEN;
     p->n_keys = n_keys;
     fault = node_fault(p);
-    if (nodus_dnac_state_proof_decode(raw, raw_len, n_keys, &p->sp) != 0) {
+    rc = nodus_dnac_state_proof_decode(raw, raw_len, n_keys, &p->sp);
+    if (rc != 0) {
         free(p);
+        /* no memory here is never the node's fault */
+        if (rc == -2) return ret(why, NODUS_SC_WHY_NO_MEMORY, NODUS_SC_CALLER);
         return ret(why, NODUS_SC_WHY_DECODE, fault);
     }
     if (p->sp.height > U63_MAX) {
@@ -306,10 +310,12 @@ nodus_sc_class_t nodus_sc_proof_verify(nodus_sc_proof_t *p, int leg,
         if (evm_trie_proof_path_of_key(keys[i], key_lens[i], paths[i]) != 0) {
             w = NODUS_SC_WHY_NO_MEMORY; cls = NODUS_SC_CALLER; goto out;
         }
-    if (evm_trie_proof_verify_batch(p->sp.lr, p->sp.nodes, p->sp.node_lens,
-                                    p->sp.n_nodes,
-                                    (const uint8_t (*)[EVM_TRIE_PATH_LEN])paths,
-                                    n, res) != 0) {
+    rc = evm_trie_proof_verify_batch(p->sp.lr, p->sp.nodes, p->sp.node_lens,
+                                     p->sp.n_nodes,
+                                     (const uint8_t (*)[EVM_TRIE_PATH_LEN])paths,
+                                     n, res);
+    if (rc == -3) { w = NODUS_SC_WHY_NO_MEMORY; cls = NODUS_SC_CALLER; goto out; }
+    if (rc != 0) {
         w = NODUS_SC_WHY_TRIE_PROOF; cls = node_fault(p); goto out;
     }
     for (size_t i = 0; i < n; i++) {
@@ -768,8 +774,8 @@ nodus_sc_class_t nodus_sc_proof_settings(const nodus_sc_proof_t *p,
     if (!out) return ret(why, NODUS_SC_WHY_ARGUMENT, NODUS_SC_CALLER);
     rc = rows_count(rows, NODUS_SA_CHAINCFG_ROW_LEN, &n);
     if (rc == -1) return ret(why, NODUS_SC_WHY_ARGUMENT, NODUS_SC_CALLER);
-    /* the whole table is one page at most (the answer's own bound) */
-    if (rc == -2 || rows->len > NODUS_DNAC_STORAGE_ROWS_MAX_BYTES)
+    /* every page of the table, joined by the caller */
+    if (rc == -2 || rows->len > NODUS_SC_LIST_MAX_BYTES)
         return ret(why, NODUS_SC_WHY_ROWS_SHAPE, node_fault(p));
 
     if (n > 0) {

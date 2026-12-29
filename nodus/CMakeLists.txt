@@ -5635,6 +5635,9 @@ if(NODUS_EVM_ENABLED AND JSONC_FOUND)
     target_compile_definitions(test_state_check PRIVATE
         HF9_KAT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/hf9_kat.json")
     target_compile_options(test_state_check PRIVATE -Wall -Wextra)
+    # group I: every allocation fails once
+    target_link_options(test_state_check PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
 endif()
 
 # Wallet node-list plan 12.1 (package L1): the three pure decisions of the

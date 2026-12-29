@@ -41,8 +41,8 @@
  *     refusal for the id cannot hide behind the leaf).
  *  B. names and owner: OWNED for the oracle's owner and registration
  *     height, FREE for the absent name, OTHER for another owner / another
- *     height / a name of another case, CALLER for a name that is not the
- *     key and an owner that is not 128 lowercase hex.
+ *     height, CALLER for a name that is not the key (also the key's name in
+ *     another case) and an owner that is not 128 lowercase hex.
  *  C. the proof itself, one bit at a time: the node bundle, the leg root,
  *     each composition step, the header's app hash, the per-key results of
  *     the body: each is BAD_NODE with the reason it must have (checked, so
@@ -79,7 +79,14 @@
  *  H. settings as a whole: the testnet's 17 rows hash to the root the
  *     chain committed; the price (parameter 5) read from them; one bit in
  *     any row, a row dropped, two rows swapped: refused (never a partial
- *     list); the same rows labelled with another height are accepted.
+ *     list); the same rows labelled with another height are accepted; a
+ *     list longer than one page of an answer is judged by its root, one
+ *     above NODUS_SC_LIST_MAX_BYTES is refused for its size.
+ *  I. no memory: every allocation of the module and of the library under it
+ *     (malloc, calloc and realloc, wrapped at link time) fails once, one after the
+ *     other, while an honest answer is read, verified and asked for its
+ *     registry rows, members and settings: always CALLER / NO_MEMORY, never
+ *     a class that marks the node.
  *
  * ── HOW IT CAN PASS FALSELY ─────────────────────────────────────────────
  *  - The leg-5 composition, the member and set roots are the library's own
@@ -1984,12 +1991,17 @@ static int group_settings(void) {
         uint8_t *p = f.cc + i * NODUS_SA_CHAINCFG_ROW_LEN;
         snprintf(g_ctx, sizeof(g_ctx), "H.row %zu one bit", i);
         p[12] ^= 0x01;                       /* inside the effective block */
-        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) != NODUS_SC_RIGHT,
+        /* the changed block number may also break the ascending order */
+        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) ==
+                  NODUS_SC_BAD_NODE &&
+              (why == NODUS_SC_WHY_ROOT_SETTINGS ||
+               why == NODUS_SC_WHY_ROWS_ORDER),
               "a row with one bit changed is refused");
         CHECK(s.rows == NULL && s.n == 0, "and nothing is left behind");
         p[12] ^= 0x01;
         p[2] ^= 0x01;                        /* inside the value           */
-        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) != NODUS_SC_RIGHT,
+        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) ==
+                  NODUS_SC_BAD_NODE && why == NODUS_SC_WHY_ROOT_SETTINGS,
               "a value with one bit changed is refused");
         p[2] ^= 0x01;
     }
@@ -2043,6 +2055,28 @@ static int group_settings(void) {
     nodus_sc_settings_free(&s);
     CHECK(nodus_sc_proof_settings(r.p, NULL, &s, &why) == NODUS_SC_CALLER,
           "NULL rows");
+    {   /* a list of more than one page: judged by its root, not by its size;
+         * and one above the module's own bound, refused before it is read */
+        const size_t L = NODUS_SA_CHAINCFG_ROW_LEN;
+        const size_t n2 = NODUS_DNAC_STORAGE_ROWS_MAX_BYTES / L + 1;
+        const size_t n3 = NODUS_SC_LIST_MAX_BYTES / L + 1;
+        uint8_t *big = calloc(n3, L);
+        CHECK(big != NULL, "alloc");
+        for (size_t i = 0; i < n3; i++) {
+            big[i * L] = 5;                              /* the parameter   */
+            put_be64(1, big + i * L + 1);                /* its value       */
+            put_be64((uint64_t)i + 1, big + i * L + 9);  /* ascending       */
+        }
+        rows = (nodus_sc_rows_t){ big, n2 * L, LEG5_H };
+        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) ==
+                  NODUS_SC_BAD_NODE && why == NODUS_SC_WHY_ROOT_SETTINGS,
+              "a list longer than one page is judged by its root");
+        rows.len = n3 * L;
+        CHECK(nodus_sc_proof_settings(r.p, &rows, &s, &why) ==
+                  NODUS_SC_BAD_NODE && why == NODUS_SC_WHY_ROWS_SHAPE,
+              "a list above the bound is refused for its size");
+        free(big);
+    }
     run_free(&r);
 
     /* the registry proof of leg 5 gives no verdict when the proof is leg 1's */
@@ -2052,6 +2086,94 @@ static int group_settings(void) {
 }
 
 /* ═══════════════ main ═══════════════════════════════════════════════════ */
+
+/* ═══════════════ I. no memory ═══════════════════════════════════════════ */
+
+/* The link wraps malloc, calloc and realloc of every object of this program and of the
+ * static libraries under it (CMakeLists.txt): allocation number g_fail_at
+ * fails, once. -1 = none fails. */
+void *__real_malloc(size_t n);
+void *__real_calloc(size_t n, size_t s);
+void *__real_realloc(void *p, size_t n);
+void *__wrap_malloc(size_t n);
+void *__wrap_calloc(size_t n, size_t s);
+void *__wrap_realloc(void *p, size_t n);
+static long g_fail_at = -1, g_allocs = 0;
+
+static int fails_now(void) {
+    return g_fail_at >= 0 && g_allocs++ == g_fail_at;
+}
+void *__wrap_malloc(size_t n) { return fails_now() ? NULL : __real_malloc(n); }
+void *__wrap_calloc(size_t n, size_t s) {
+    return fails_now() ? NULL : __real_calloc(n, s);
+}
+void *__wrap_realloc(void *p, size_t n) {
+    return fails_now() ? NULL : __real_realloc(p, n);
+}
+
+static int group_memory(void) {
+    spec5_t sp;
+    fx5_t f;
+    run_t r;
+    long k, failed = 0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "I.no memory");
+    spec5_default(&sp);
+    CHECK(fx5_make(&f, &sp) == 0, "fixture builds");
+    CHECK(fx5_verify(&f, &r, 8) == 0, "run");
+    EXPECT_VERIFY(&r, NODUS_SC_RIGHT, NODUS_SC_WHY_NONE);
+    for (k = 0; k < 10000; k++) {
+        nodus_sc_proof_t *p = NULL;
+        nodus_sc_reg_t reg[3];
+        nodus_sc_members_t m;
+        nodus_sc_settings_t s;
+        nodus_sc_why_t why = NODUS_SC_WHY_NONE;
+        const nodus_sc_rows_t rr = { f.reg, f.reg_len, LEG5_H };
+        const nodus_sc_rows_t mr = { f.members, f.members_len, LEG5_H };
+        const nodus_sc_rows_t sr = { f.sets, f.sets_len, LEG5_H };
+        const nodus_sc_rows_t cr = { f.cc, f.cc_len, LEG5_H };
+        nodus_sc_class_t c;
+        long used;
+
+        memset(&m, 0, sizeof(m));
+        memset(&s, 0, sizeof(s));
+        g_allocs = 0;
+        g_fail_at = k;
+        c = nodus_sc_proof_read(r.raw, r.raw_len, 3, 8, &p, &why);
+        if (c == NODUS_SC_RIGHT)
+            c = nodus_sc_proof_verify(p, 5, (const uint8_t *const *)f.asked_p,
+                                      f.asked_l, &f.an, &why);
+        if (c == NODUS_SC_RIGHT)
+            c = nodus_sc_proof_registry(p, &rr, reg, 3, &why);
+        if (c == NODUS_SC_RIGHT)
+            c = nodus_sc_proof_members(p, &mr, &sr, &m, &why);
+        if (c == NODUS_SC_RIGHT)
+            c = nodus_sc_proof_settings(p, &cr, &s, &why);
+        g_fail_at = -1;
+        used = g_allocs;
+        nodus_sc_members_free(&m);
+        nodus_sc_settings_free(&s);
+        nodus_sc_proof_free(p);
+        if (used <= k) {                    /* number k was never reached   */
+            CHECK(c == NODUS_SC_RIGHT, "with every allocation: right");
+            break;
+        }
+        snprintf(g_ctx, sizeof(g_ctx), "I.allocation %ld fails", k);
+        if (c != NODUS_SC_CALLER || why != NODUS_SC_WHY_NO_MEMORY)
+            say("no memory", c, why);
+        CHECK(c == NODUS_SC_CALLER && why == NODUS_SC_WHY_NO_MEMORY,
+              "a failed allocation is ours, never the node's");
+        failed++;
+    }
+    /* the ones that can be counted in the source: the proof object, the two
+     * lists of the decoder, the steps, the paths, the results, the digests;
+     * the members' and the settings' lists */
+    CHECK(failed >= 12, "the wrapped allocator was really in use");
+    run_free(&r);
+    fx5_free(&f);
+    printf("  I. no memory (%ld allocations, each failed once)  OK\n", failed);
+    return 0;
+}
 
 int main(void) {
     char hex[65];
@@ -2151,6 +2273,7 @@ int main(void) {
     rc = rc ? rc : group_registry();
     rc = rc ? rc : group_members();
     rc = rc ? rc : group_settings();
+    rc = rc ? rc : group_memory();
     chain_free(&c1);
     chain_free(&c4);
     json_object_put(root);

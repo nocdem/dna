@@ -889,10 +889,13 @@ static int build_into(const nodus_sa_in_t *in, nodus_sa_ctx_t *c,
     for (size_t i = 0; i < in->n_asked; i++)
         if (evm_trie_proof_path_of_key(in->asked[i], 64, paths[i]) != 0)
             return fail(why, NODUS_SA_NO_MEMORY, NODUS_SA_CLASS_CALLER);
-    if (evm_trie_proof_verify_batch(c->roots.registry, in->nodes,
-                                    in->node_lens, in->n_nodes,
-                                    (const uint8_t (*)[64])paths,
-                                    in->n_asked, res) != 0)
+    const int vrc = evm_trie_proof_verify_batch(c->roots.registry, in->nodes,
+                                                in->node_lens, in->n_nodes,
+                                                (const uint8_t (*)[64])paths,
+                                                in->n_asked, res);
+    if (vrc == -3)                 /* no memory here: not the node's fault */
+        return fail(why, NODUS_SA_NO_MEMORY, NODUS_SA_CLASS_CALLER);
+    if (vrc != 0)
         return fail(why, NODUS_SA_TRIE_PROOF, NODUS_SA_CLASS_BAD_NODE);
     for (size_t i = 0; i < in->n_asked; i++)
         if (res[i].found && res[i].val_len != 64)

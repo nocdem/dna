@@ -215,7 +215,8 @@ typedef struct {
     } child[16];                         /* EXT uses child[0]                */
 } evm_trie_node_view_t;
 
-/** @return 0 ok; -1 invalid argument; -2 the node fails a check. */
+/** @return 0 ok; -1 invalid argument; -2 the node fails a check; -3 no memory
+ *  (or no hash) here: nothing is said about the node. */
 int evm_trie_node_check(const uint8_t *rlp, size_t len, size_t depth,
                         int expect_branch, int size_class,
                         evm_trie_node_view_t *out);

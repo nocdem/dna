@@ -2123,7 +2123,8 @@ int nodus_dnac_state_proof_request_encode(uint32_t txn,
  *  node of 0 or more than 1,060 bytes is refused; the nodes' digest order is
  *  the verifier's to check (it hashes them); unknown keys are skipped. The
  *  node bytes point INTO `raw`. Free with nodus_dnac_state_proof_free.
- *  @return 0; -1 malformed (`out` zeroed). */
+ *  @return 0; -1 malformed; -2 no memory here, which says nothing about the
+ *  answer (`out` zeroed in both cases). */
 int nodus_dnac_state_proof_decode(const uint8_t *raw, size_t raw_len,
                                   size_t expect_keys,
                                   nodus_dnac_state_proof_t *out);
