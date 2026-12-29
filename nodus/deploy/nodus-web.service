@@ -1,0 +1,56 @@
+# nodus-web — the browser entry of a node (plan
+# docs/plans/approved/2026-12-29-wallet-node-list.md section 8, decision
+# docs/plans/decisions/2026-09-25-web-wallet-nodus-send-transport.md):
+# Caddy as a reverse proxy only. It holds a short-lived Let's Encrypt
+# certificate for the node's IP address, answers wss on TCP 443 and forwards to
+# the node's own WebSocket entry on 127.0.0.1:4005 (ws_port in /etc/nodus.conf).
+# Installed by website/install-node.sh (it is read from the downloaded source;
+# it is not part of the dist package), together with the program from the Caddy
+# project's package source and /etc/nodus-web/Caddyfile. Never edited by hand:
+# install-node.sh --remove-web takes it away.
+#
+# This service replaces the package's own service "caddy", which the script
+# blocks (masked) before the package is installed. The program
+# is the package's /usr/bin/caddy; the settings are /etc/nodus-web/Caddyfile
+# (written by the script, with the node's address in it); the certificates and
+# Caddy's other data live in /var/lib/nodus-web (XDG_DATA_HOME points there;
+# Caddy's own autosaved copy of the settings goes to its "config" folder),
+# which no update and no removal deletes. The Caddyfile has no
+# trusted_proxies setting, so Caddy writes the last X-Forwarded-For value that
+# the node reads (nodus/docs/DEPLOY_RUNBOOK.md section 2.4).
+[Unit]
+Description=Nodus browser entry (Caddy: wss on 443 to 127.0.0.1:4005)
+Documentation=https://github.com/nocdem/dna
+After=network-online.target nodus-core.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=nodus-web
+Group=nodus-web
+ExecStart=/usr/bin/caddy run --config /etc/nodus-web/Caddyfile --adapter caddyfile
+Environment=XDG_DATA_HOME=/var/lib/nodus-web
+Environment=XDG_CONFIG_HOME=/var/lib/nodus-web/config
+# /var/lib/nodus-web, owned by the service user, created by systemd.
+StateDirectory=nodus-web
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5s
+
+# Port 443 is below 1024: the one capability a non-root user needs to bind it.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nodus-web
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

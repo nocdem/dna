@@ -31,6 +31,47 @@
 # storage node" / "Become a witness" and runs the one command shown there
 # (sudo nodus-cli consent <code>).
 #
+# Browser entry (plan docs/plans/approved/2026-12-29-wallet-node-list.md,
+# section 8). A new node also gets a browser entry on TCP 443, so that wallets
+# in a browser can reach it: the node's own WebSocket entry on 127.0.0.1:4005
+# ("ws_port": 4005 in /etc/nodus.conf) behind a Caddy reverse proxy that holds
+# a short-lived Let's Encrypt certificate for the node's IP address (service
+# nodus-web, settings in /etc/nodus-web/, certificates in /var/lib/nodus-web/).
+# A node that already runs gets it ONLY when the owner says yes (the question,
+# or --web). Nothing foreign is touched: a Caddy that is already there, any
+# program on port 443 or 4005, an apt source other than ours, a firewall rule
+# nobody agreed to. Options: --web, --no-web, --remove-web (see --help).
+#
+# For trials only: the environment variable NODUS_WEB_ACME_CA, set by the one
+# who runs the script and never by the script itself, names another ACME
+# directory (for example Let's Encrypt's test service,
+# https://acme-staging-v02.api.letsencrypt.org/directory) that Caddy then asks
+# for the certificate instead of the real one:
+#   sudo NODUS_WEB_ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory bash install-node.sh
+# Certificates of a test service are not trusted by any browser.
+#
+# What the browser entry step adds, and how a run that is cut off at ANY line
+# and started again ends in one of two states: the node as before, or the node
+# with the entry. A journal, /var/lib/nodus/web-install.record, is written
+# BEFORE each thing is added ("added <item>"), and its first line says how far
+# the run got: "state pending-new" / "state pending-existing" while the setup
+# runs, "state done" as the very last write, "state undo-setup" /
+# "state undo-remove" while a way back (a failed setup, --remove-web) runs. The
+# node counts as having the entry only with "state done". At the
+# start of every real run (before anything else, after the host lock) a record
+# that is not "done" is taken back (web_undo): the settings go back (the copy
+# /etc/nodus.conf.bak-web of an existing node, or the line this script wrote
+# taken out again), the node's core service is restarted, and every recorded
+# item is removed, each removal being safe to repeat. So:
+#   - cut off before the journal is written: nothing was changed;
+#   - cut off anywhere after it, before "done": the next run takes everything
+#     back first (the node as before) and then goes on as asked (the entry is
+#     tried again only when --web is given or the owner answers yes again);
+#   - cut off after "done": the node has the entry.
+# The certificate folder /var/lib/nodus-web is never deleted, not by an update,
+# not by a way back, not by --remove-web (Let's Encrypt allows only 5 equal
+# certificates in 7 days).
+#
 # Spec: docs/plans/decisions/2026-10-14-node-install-script.md (local) and the
 # manual steps it automates, nodus/docs/STORAGE_NODE.md.
 #
@@ -79,6 +120,52 @@ APT_PACKAGES=(git cmake build-essential pkg-config libssl-dev libsqlite3-dev
 NEEDED_COMMANDS=(git cmake make gcc g++ pkg-config m4 xz xxd curl tar sha256sum)
 UNITS_ALL=(nodus nodus-core nodus-storage nodus-witness)
 SPLIT_UNITS=(nodus-core nodus-storage nodus-witness)
+
+# Browser entry (see the header). Every path is a plain variable so that the
+# tests can point it into a scratch folder.
+WEB_PORT=4005                              # nodus listens here, 127.0.0.1 only
+WEB_USER="nodus-web"
+WEB_UNIT_FILE="/etc/systemd/system/nodus-web.service"
+WEB_ETC_DIR="/etc/nodus-web"
+WEB_CADDYFILE="$WEB_ETC_DIR/Caddyfile"
+WEB_STATE_DIR="/var/lib/nodus-web"         # certificates; never deleted
+WEB_RECORD="$VAR_DIR/web-install.record"   # the journal described in the header
+WEB_CONF_BAK="$ETC_CONF.bak-web"
+WEB_PROC="/proc"
+WEB_APT_DIR="/etc/apt"
+WEB_CADDY_ETC="/etc/caddy"                 # a Caddy that is already here
+# The package's purge deletes these as well (Caddy project, dist/scripts/
+# postremove.sh, read 2026-12-29: userdel -r caddy; rm -rf /var/lib/caddy
+# /var/log/caddy /etc/caddy), and its postinstall makes the user only when
+# there is none. So each of them counts as "a Caddy is already here": our way
+# back must never delete something the owner left.
+WEB_CADDY_LIB="/var/lib/caddy"
+WEB_CADDY_LOG="/var/log/caddy"
+WEB_CADDY_USER="caddy"
+# Our own file names: removal can never delete somebody else's Caddy source.
+WEB_KEYRING="/usr/share/keyrings/nodus-web-caddy-archive-keyring.gpg"
+WEB_APT_LIST="$WEB_APT_DIR/sources.list.d/nodus-web-caddy.list"
+WEB_APT_PIN="$WEB_APT_DIR/preferences.d/nodus-web-caddy"
+# The Caddy project's own signed package source for Debian and Ubuntu
+# (https://caddyserver.com/docs/install, "Debian, Ubuntu, Raspbian", read
+# 2026-12-29). Key: Caddy Web Server <contact@caddyserver.com>, rsa4096; its
+# 40-character fingerprint is checked before the key is used.
+WEB_KEY_URL="https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
+WEB_KEY_FPR="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
+WEB_REPO_URL="https://dl.cloudsmith.io/public/caddy/stable/deb/debian"
+# The source's own Release file names Origin "cloudsmith/caddy/stable"; the pin
+# uses that, not the host name (the host serves many other projects).
+WEB_PIN_RELEASE="o=cloudsmith/caddy/stable"
+WEB_CADDY_MIN="2.11.2"                     # first version proven with an IP certificate
+WEB_START_WAIT=60                          # seconds: core service up, 127.0.0.1:4005 open
+WEB_CERT_WAIT=180                          # seconds: wait for the certificate
+# Filled in by main():
+WEB_MODE=""          # "" nothing to do | new | existing | ours
+WEB_BLOCK_TEXT=""    # why the entry is left out (8.2 text), printed at the end
+WEB_FW_OPEN=0        # 1: the owner agreed to open TCP 443 in ufw
+WEB_SRC_DIR=""       # the source folder (the unit file is read from it)
+WEB_IP=""            # this node's public IPv4 address
+WEB_ERR=""           # why a step failed (plain words for the owner)
 
 say()  { printf '%s: %s\n' "$PROG" "$*"; }
 warn() { printf '%s: WARNING: %s\n' "$PROG" "$*" >&2; }
@@ -166,8 +253,9 @@ ensure_clock_sync() {
 }
 
 # Host firewall check for the ports the node needs (read-only; used only when
-# ufw is not in use). fw_blockers prints one line per firewall that, for a new
-# incoming TCP connection to the witness port 4004, drops it by a rule or by
+# ufw is not in use). fw_blockers [PORT] (default 4004, the witness port; 443
+# for the browser entry) prints one line per firewall that, for a new
+# incoming TCP connection to PORT, drops it by a rule or by
 # the default policy; it prints nothing when the tools are missing, need more
 # rights than this run has, or find nothing. It always returns 0 (set -e safe)
 # and never changes a rule.
@@ -269,11 +357,11 @@ function ipt_rule(line, p,   n, t, i, tk, proto, hasport, port, verdict) {
 }
 '
 fw_blockers() {
-    local rules=""
+    local port=${1:-4004} rules=""
     if command -v nft >/dev/null 2>&1; then
         rules=$(nft list ruleset 2>/dev/null || true)
         if [ -n "$rules" ]; then
-            printf '%s\n' "$rules" | awk -v p=4004 "$FW_PORT_AWK"'
+            printf '%s\n' "$rules" | awk -v p="$port" "$FW_PORT_AWK"'
                 { gsub(/"[^"]*"/, "\"\"") }
                 /^[ \t]*table / { tbl = $2 " " $3 }
                 /^[ \t]*chain / { inch = 1; hook = 0; drop = 0; dec = ""; name = $2; next }
@@ -289,7 +377,7 @@ fw_blockers() {
     if command -v iptables >/dev/null 2>&1; then
         rules=$(iptables -S INPUT 2>/dev/null || true)
         if [ -n "$rules" ]; then
-            printf '%s\n' "$rules" | awk -v p=4004 "$FW_PORT_AWK"'
+            printf '%s\n' "$rules" | awk -v p="$port" "$FW_PORT_AWK"'
                 { gsub(/"[^"]*"/, "\"\"") }
                 /^-P INPUT / { pol = $3 }
                 /^-A INPUT / && dec == "" { dec = ipt_rule($0, p) }
@@ -312,7 +400,13 @@ Options:
   --ip <IPv4>       this server's public IPv4 address (otherwise you are asked)
   --yes             do not ask questions; use the suggested answers
                     (the firewall is left unchanged unless --open-firewall)
-  --open-firewall   if ufw is active, allow TCP 4004 (the witness port)
+  --open-firewall   if ufw is active, allow TCP 4004 (the witness port) and,
+                    when the browser entry is set up, TCP 443
+  --web             set up the browser entry on a node that already runs
+                    (otherwise you are asked); a new node gets it by itself
+  --no-web          do not set up the browser entry, and do not ask about it
+  --remove-web      take away what this script added for the browser entry
+                    (the certificates in /var/lib/nodus-web are kept) and exit
   --build-only      download, build and package only; install nothing and
                     write nothing under /etc (may run as a normal user,
                     together with --src-dir)
@@ -323,7 +417,9 @@ Options:
 
 On a machine that already runs a Nodus node installed with this script
 (/etc/nodus.conf and nodus-core.service enabled) it updates that node and
-keeps its key, its settings and its chain data.
+keeps its key, its settings and its chain data. The browser entry (wallets in
+a browser reach the node on TCP 443) is added to such a node only when you say
+yes; an update changes no setting and no firewall rule by itself.
 
 Before the build it makes sure a time service (NTP) keeps the clock
 synchronized: it starts an installed one, or installs systemd-timesyncd and
@@ -430,8 +526,735 @@ conf_identity_path() {
         sed -n 's/.*"identity_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
+# conf_string KEY — the string value of KEY in /etc/nodus.conf (empty when
+# absent).
+conf_string() {
+    tr '\r\n' '  ' <"$ETC_CONF" |
+        sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+# ---------------------------------------------------------------------------
+# Browser entry (header: journal, way back, trial variable)
+# ---------------------------------------------------------------------------
+
+# --- the node's settings ----------------------------------------------------
+# The line this script adds is always the LAST key of /etc/nodus.conf, in this
+# exact form, so that it can be taken out again byte for byte:
+#   ...<last key>,\n  "ws_port": 4005\n}
+conf_has_ws() {
+    grep -q '"ws_port"' "$ETC_CONF" 2>/dev/null
+}
+
+# conf_add_ws — adds the ws_port line (the file is rewritten whole and moved
+# into place: it is the old file or the new one, never half). Returns 1, and
+# changes nothing, when the file does not end in "}".
+conf_add_ws() {
+    local body tmp comma=","
+    body=$(cat "$ETC_CONF") || return 1
+    body=${body%"${body##*[![:space:]]}"}
+    [ "${body: -1}" = "}" ] || return 1
+    body=${body%\}}
+    body=${body%"${body##*[![:space:]]}"}
+    [ -n "$body" ] || return 1
+    case "$body" in
+        *"{") comma="" ;;
+    esac
+    # One fixed name for the temporary file: a run killed before the move
+    # leaves it, and web_recover (or the next edit) removes it.
+    tmp="$ETC_CONF.web-tmp"
+    rm -f "${tmp:?}"
+    ( umask 077; printf '%s%s\n  "ws_port": %s\n}\n' "$body" "$comma" "$WEB_PORT" >"$tmp" ) || return 1
+    chmod --reference="$ETC_CONF" "$tmp"
+    mv -f "$tmp" "$ETC_CONF"
+}
+
+# conf_strip_ws — takes the line out again, only in the exact form written
+# above. Returns 1, and changes nothing, when the file does not end that way
+# (the owner changed it since).
+conf_strip_ws() {
+    local body tail1 tail2 tmp
+    body=$(cat "$ETC_CONF") || return 1
+    tail1=$',\n  "ws_port": '"$WEB_PORT"$'\n}'
+    tail2=$'{\n  "ws_port": '"$WEB_PORT"$'\n}'
+    if [ "$body" = "$tail2" ]; then
+        body="{"
+    elif [ "${body%"$tail1"}" != "$body" ]; then
+        body=${body%"$tail1"}
+    else
+        return 1
+    fi
+    tmp="$ETC_CONF.web-tmp"
+    rm -f "${tmp:?}"
+    ( umask 077; printf '%s\n}\n' "$body" >"$tmp" ) || return 1
+    chmod --reference="$ETC_CONF" "$tmp"
+    mv -f "$tmp" "$ETC_CONF"
+}
+
+# --- the journal -----------------------------------------------------------
+# web_rec_state — the first line's value: pending-new, pending-existing,
+# done, undo-setup, undo-remove (empty: no journal).
+web_rec_state() {
+    [ -f "$WEB_RECORD" ] || return 0
+    sed -n '/^state /{s/^state //p;q;}' "$WEB_RECORD"
+}
+web_rec_has() {
+    [ -f "$WEB_RECORD" ] && grep -qxF "added $1" "$WEB_RECORD"
+}
+# web_rec_write STATE — new first line, the "added" lines kept; the file is
+# replaced whole by a move, so it is never half written.
+web_rec_write() {
+    local tmp
+    [ -d "$VAR_DIR" ] || install -d -m 0700 "$VAR_DIR"
+    tmp="$WEB_RECORD.tmp"          # fixed name, see conf_add_ws
+    {
+        printf 'state %s\n' "$1"
+        if [ -f "$WEB_RECORD" ]; then grep '^added ' "$WEB_RECORD" || true; fi
+    } >"$tmp" || return 1
+    mv -f "$tmp" "$WEB_RECORD"
+}
+# web_rec_add ITEM — written BEFORE the item is added.
+web_rec_add() {
+    web_rec_has "$1" || printf 'added %s\n' "$1" >>"$WEB_RECORD"
+}
+
+# --- looking before touching ------------------------------------------------
+# web_port_user PORT — prints the program that listens on TCP PORT (on any
+# address) and returns 0; returns 1 when nothing listens.
+web_port_user() {
+    local line name
+    line=$(ss -ltnpH 2>/dev/null |
+        awk -v p="$1" '{ n = split($4, a, ":"); if (a[n] == p && !found) { print; found = 1 } }') || true
+    [ -n "$line" ] || return 1
+    name=$(printf '%s\n' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+    printf '%s\n' "${name:-another program}"
+}
+
+# web_caddy_present — 0 when a Caddy is on this machine: the program, its
+# package, its service, its folders /etc/caddy, /var/lib/caddy and
+# /var/log/caddy, a user or group caddy, or a package source of the
+# Caddy project. That one is somebody else's; the script never gets here for a
+# Caddy it installed itself (a journal with "state done" is checked first).
+web_caddy_present() {
+    command -v caddy >/dev/null 2>&1 && return 0
+    [ -e "$WEB_CADDY_ETC" ] && return 0
+    [ -e "$WEB_CADDY_LIB" ] && return 0
+    [ -e "$WEB_CADDY_LOG" ] && return 0
+    getent passwd "$WEB_CADDY_USER" >/dev/null 2>&1 && return 0
+    getent group "$WEB_CADDY_USER" >/dev/null 2>&1 && return 0
+    unit_installed caddy && return 0
+    dpkg-query -W -f='${Status}' caddy 2>/dev/null | grep -q ' installed$' && return 0
+    grep -rqs 'dl\.cloudsmith\.io/public/caddy' "$WEB_APT_DIR/sources.list" "$WEB_APT_DIR/sources.list.d" && return 0
+    return 1
+}
+
+# web_check_free — step 1 of 8.1: who is on 443 and on 4005, and is there a
+# Caddy. Sets WEB_BLOCK_TEXT (the 8.2 text) when something is in the way.
+# Changes nothing.
+web_check_free() {
+    local port prog
+    WEB_BLOCK_TEXT=""
+    if web_caddy_present; then
+        WEB_BLOCK_TEXT="Caddy is already installed here, so wallets in a browser cannot reach this node. Everything else works: the node is complete and earns the same. Nothing of Caddy was changed."
+        return 0
+    fi
+    if ! command -v ss >/dev/null 2>&1; then
+        WEB_BLOCK_TEXT="This server has no tool that shows which programs use port 443 (ss), so the browser entry was not set up. Everything else works: the node is complete and earns the same. Nothing was changed for it."
+        return 0
+    fi
+    for port in 443 "$WEB_PORT"; do
+        if prog=$(web_port_user "$port"); then
+            WEB_BLOCK_TEXT="$prog is already on this server and uses port $port, so wallets in a browser cannot reach this node. Everything else works: the node is complete and earns the same. Nothing of $prog was changed."
+            return 0
+        fi
+    done
+    return 0
+}
+
+# web_private_text IP — a certificate for a private address cannot be had.
+web_private_text() {
+    printf 'Wallets in a browser need a public address, and %s is a private one, so the browser entry was not set up. Everything else works: the node is complete and earns the same.' "$1"
+}
+
+# --- ufw ------------------------------------------------------------------
+ufw_is_active() {
+    command -v ufw >/dev/null 2>&1 && LANGUAGE='' LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'
+}
+# ufw_allows PORT — 0 when ufw already has an allow rule for TCP PORT.
+ufw_allows() {
+    local out
+    out=$(LANGUAGE='' LC_ALL=C ufw status 2>/dev/null || true)
+    printf '%s\n' "$out" | grep -Eq "^$1(/tcp)?[[:space:]]+ALLOW"
+}
+
+# web_fw_hint_443 — ufw is not in use: say what is needed and look (read-only)
+# for another host firewall that drops 443. Changes nothing.
+web_fw_hint_443() {
+    local fw_found fw_line
+    say "Firewall: TCP 443 must be reachable from the internet for wallets in a browser. If your provider has a firewall (a cloud security group, for example), open TCP 443 there."
+    fw_found=$(fw_blockers 443)
+    if [ -n "$fw_found" ]; then
+        while IFS= read -r fw_line; do
+            warn "host firewall found: $fw_line. It does not appear to allow TCP 443, the port wallets in a browser use to reach this node. This script does not change nftables or iptables rules. Add an accepting rule yourself, for example for nftables: nft add rule inet filter input tcp dport 443 accept (and make it permanent in /etc/nftables.conf), or for iptables: iptables -I INPUT -p tcp --dport 443 -j ACCEPT."
+        done <<<"$fw_found"
+    fi
+}
+
+# web_fw_decide_existing OPEN_FW YES — an existing node after a yes: the
+# question names 443 only. Nothing is opened here; WEB_FW_OPEN says whether the
+# owner agreed (the rule is added later, after the settings are changed).
+# Without a terminal, or with --yes, nothing is asked and nothing is opened
+# unless --open-firewall is given.
+web_fw_decide_existing() {
+    WEB_FW_OPEN=0
+    if ufw_is_active; then
+        ufw_allows 443 && return 0
+        if [ "$1" -eq 1 ]; then
+            WEB_FW_OPEN=1
+        elif [ "$2" -eq 0 ] && have_tty &&
+             ask_yes_no "The ufw firewall is on. Allow TCP 443 (wallets in a browser)?"; then
+            WEB_FW_OPEN=1
+        else
+            say "Firewall: left unchanged. TCP 443 must be reachable from the internet for wallets in a browser: sudo ufw allow 443/tcp"
+        fi
+    else
+        web_fw_hint_443
+    fi
+    return 0
+}
+
+# --- waiting ----------------------------------------------------------------
+# web_wait SECONDS CMD... — runs CMD every 2 s until it succeeds (return 0) or
+# SECONDS have passed (return 1). Only used for conditions that arrive by
+# themselves (a service starting, a certificate being issued).
+web_wait() {
+    local max=$1 waited=0
+    shift
+    while :; do
+        if "$@"; then return 0; fi
+        [ "$waited" -lt "$max" ] || return 1
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+web_core_up() {
+    systemctl is-active --quiet nodus-core.service </dev/null
+}
+# web_listening — 127.0.0.1:WEB_PORT is open.
+web_listening() {
+    ss -ltnH 2>/dev/null | awk -v a="127.0.0.1:$WEB_PORT" '$4 == a { f = 1 } END { exit !f }'
+}
+web_entry_open() {
+    web_core_up && web_listening
+}
+
+# --- what the service runs ----------------------------------------------------
+# web_unit_text — the unit file at the commit that was downloaded (git show:
+# the early "already up to date" stop has fetched but not checked out).
+web_unit_text() {
+    git -C "$WEB_SRC_DIR" show FETCH_HEAD:nodus/deploy/nodus-web.service
+}
+
+# web_caddyfile_text IP — the settings of nodus/docs/DEPLOY_RUNBOOK.md section
+# 2.4 (proven on six nodes) plus: HTTP/1.1 only (the browser entry is a
+# WebSocket upgrade), no admin listener, and no redirect from port 80 (the
+# certificate is asked over 443 only, and a server of somebody else may use
+# 80). NO trusted_proxies setting: Caddy then ignores any X-Forwarded-For sent
+# by the client and writes the last value itself, which is the one the node
+# reads (runbook, "nodus takes the LAST X-Forwarded-For value").
+# NODUS_WEB_ACME_CA, when the person who runs the script set it (trials), names
+# the certificate service; the script never sets it.
+web_caddyfile_text() {
+    local ca=${NODUS_WEB_ACME_CA:-} dir_line=""
+    if [ -n "$ca" ]; then dir_line="            dir $ca"$'\n'; fi
+    cat <<EOF
+{
+    default_sni $1
+    admin off
+    auto_https disable_redirects
+    servers {
+        protocols h1
+    }
+}
+
+https://$1 {
+    tls {
+        issuer acme {
+${dir_line}            profile shortlived
+            disable_http_challenge
+        }
+    }
+    reverse_proxy 127.0.0.1:$WEB_PORT
+}
+EOF
+}
+
+# --- the certificate and the answer ------------------------------------------
+# web_cert_ok IP [STAMP] — a certificate for the address that has not expired
+# is in the storage folder (Caddy: certificates/<service>/<IP>/<IP>.crt). With
+# STAMP (a file made just before nodus-web was started in this run) only a
+# certificate file NEWER than the stamp counts: that one was given by the
+# certificate service after this start, so port 443 was reached from outside.
+# A valid older one (the folder is kept on purpose) proves nothing about 443.
+web_cert_ok() {
+    local f
+    local -a newer=()
+    [ -z "${2:-}" ] || newer=(-newer "$2")
+    while IFS= read -r f; do
+        if command -v openssl >/dev/null 2>&1; then
+            openssl x509 -noout -checkend 0 -in "$f" >/dev/null 2>&1 && return 0
+        else
+            return 0
+        fi
+    done < <(find "$WEB_STATE_DIR" -type f "${newer[@]}" -path "*/certificates/*/$1/$1.crt" 2>/dev/null)
+    return 1
+}
+# web_cert_step IP STAMP — the wait ends when a new certificate is there, or
+# when the service is dead (waiting longer would show nothing).
+web_cert_step() {
+    web_cert_ok "$1" "$2" && return 0
+    case "$(systemctl is-active nodus-web.service 2>/dev/null || true)" in
+        failed|inactive) return 0 ;;
+    esac
+    return 1
+}
+# web_limit_time — the time the certificate service named when it refused for
+# the rate limit ("retry after 2026-12-30 05:21:07 UTC" in its answer, which
+# Caddy writes to the journal); empty when it did not.
+web_limit_time() {
+    journalctl -u nodus-web.service --no-pager -o cat -n 400 2>/dev/null |
+        grep -i 'ratelimited\|rate limit' |
+        sed -n 's/.*retry after \([0-9][0-9-]* [0-9:]* UTC\).*/\1/p' | tail -n 1 || true
+}
+# web_local_check IP — a browser-style WebSocket connection to this machine's
+# port 443 must be answered by the node (HTTP 101 and the accept key of the
+# RFC 6455 example key). It says nothing about the port being open to the
+# internet. A few tries: the service may just have taken its certificate.
+# curl -k: the certificate names the public address, not 127.0.0.1, and this
+# check is about the node's answer, not about the certificate (a certificate
+# that does not exist yet would fail the connection itself).
+web_local_check() {
+    local out try
+    for try in 1 2 3 4 5; do
+        out=$(curl -sk --http1.1 -i -N --max-time 3 -H "Host: $1" \
+            -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' \
+            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            -H 'Origin: https://wallet.nodusnetwork.io' \
+            "https://127.0.0.1:443/" </dev/null 2>/dev/null || true)
+        if printf '%s\n' "$out" | grep -q '^HTTP/1.1 101' &&
+           printf '%s\n' "$out" | grep -qi '^Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo='; then
+            return 0
+        fi
+        [ "$try" -eq 5 ] || sleep 2
+    done
+    return 1
+}
+
+# --- the proxy program -----------------------------------------------------
+# web_fetch_key DIR — leaves DIR/key.gpg: the package source's key, as a
+# binary keyring that holds exactly ONE key whose 40-character fingerprint is
+# WEB_KEY_FPR. The file checked here is the file that is installed.
+web_fetch_key() {
+    local d=$1 out pubs fpr
+    mkdir -m 0700 "$d/gnupg" || { WEB_ERR="A scratch folder for the package source's key could not be made."; return 1; }
+    curl -fsSL --max-time 60 "$WEB_KEY_URL" -o "$d/key.asc" </dev/null ||
+        { WEB_ERR="The key of the Caddy package source could not be downloaded, so nothing was installed from it."; return 1; }
+    gpg --homedir "$d/gnupg" --batch --no-tty --dearmor --output "$d/key.gpg" "$d/key.asc" </dev/null >/dev/null 2>&1 ||
+        { WEB_ERR="The key of the Caddy package source could not be read, so nothing was installed from it."; return 1; }
+    out=$(gpg --homedir "$d/gnupg" --batch --no-tty --show-keys --with-colons "$d/key.gpg" </dev/null 2>/dev/null) ||
+        { WEB_ERR="The key of the Caddy package source could not be read, so nothing was installed from it."; return 1; }
+    pubs=$(printf '%s\n' "$out" | grep -c '^pub:' || true)
+    fpr=$(printf '%s\n' "$out" | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" && f == "" { f = $10 } END { print f }')
+    if [ "$pubs" != "1" ] || [ "$fpr" != "$WEB_KEY_FPR" ]; then
+        WEB_ERR="The key of the Caddy package source is not the expected one (fingerprint $WEB_KEY_FPR), so nothing was installed from it."
+        return 1
+    fi
+    return 0
+}
+
+# web_install_caddy — adds our apt source (key, source line, a rule that lets
+# this source deliver the package caddy only), blocks the package's own
+# service BEFORE the installation (masked: it never starts, so it never opens
+# a port), installs the package caddy, reads its version. On failure WEB_ERR
+# says why and 1 is returned; the caller takes everything back.
+web_install_caddy() {
+    local tmp ver
+    if ! command -v gpg >/dev/null 2>&1; then
+        if ! { DEBIAN_FRONTEND=noninteractive apt-get update </dev/null &&
+               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg </dev/null; }; then
+            WEB_ERR="The tool gpg, which checks the key of the Caddy package source, could not be installed."
+            return 1
+        fi
+    fi
+    tmp=$(mktemp -d) || { WEB_ERR="A scratch folder could not be made."; return 1; }
+    if ! web_fetch_key "$tmp"; then
+        rm -rf "${tmp:?}"
+        return 1
+    fi
+    web_rec_add apt_key
+    install -D -m 0644 "$tmp/key.gpg" "$WEB_KEYRING" || { rm -rf "${tmp:?}"; WEB_ERR="The key could not be installed."; return 1; }
+    rm -rf "${tmp:?}"
+    web_rec_add apt_source
+    printf '# Added by install-node.sh for the browser entry; removed by install-node.sh --remove-web.\ndeb [arch=amd64 signed-by=%s] %s any-version main\n' \
+        "$WEB_KEYRING" "$WEB_REPO_URL" >"$WEB_APT_LIST" ||
+        { WEB_ERR="The package source could not be written."; return 1; }
+    web_rec_add apt_pin
+    printf '# Added by install-node.sh: this source may deliver the package caddy and nothing else.\nPackage: caddy\nPin: release %s\nPin-Priority: 600\n\nPackage: *\nPin: release %s\nPin-Priority: -1\n' \
+        "$WEB_PIN_RELEASE" "$WEB_PIN_RELEASE" >"$WEB_APT_PIN" ||
+        { WEB_ERR="The package rule could not be written."; return 1; }
+    # Only our source is refreshed: a broken source of the owner's cannot stop this.
+    DEBIAN_FRONTEND=noninteractive apt-get update \
+        -o Dir::Etc::sourcelist="$WEB_APT_LIST" -o Dir::Etc::sourceparts=- \
+        -o APT::Get::List-Cleanup=0 </dev/null ||
+        { WEB_ERR="The Caddy package source could not be read (apt-get update failed)."; return 1; }
+    # The package's postinstall script starts and enables its service caddy
+    # (Caddy project, dist/scripts/postinstall.sh: deb-systemd-helper enable,
+    # deb-systemd-invoke start, both with "|| true"); a masked unit does
+    # neither. We do not use that service: nodus-web runs the program.
+    web_rec_add caddy_masked
+    systemctl mask caddy.service </dev/null >/dev/null 2>&1 ||
+        { WEB_ERR="The service of the Caddy package could not be blocked before the installation."; return 1; }
+    web_rec_add caddy_package
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends caddy </dev/null ||
+        { WEB_ERR="The package caddy could not be installed."; return 1; }
+    if systemctl is-active --quiet caddy.service 2>/dev/null; then
+        warn "the service of the Caddy package was running in spite of the block; stopping it."
+        systemctl disable --now caddy.service </dev/null >/dev/null 2>&1 || true
+    fi
+    ver=$(caddy version 2>/dev/null || true)
+    ver=${ver%%$'\n'*}
+    ver=${ver%% *}
+    ver=${ver#v}
+    ver=${ver%%[!0-9.]*}
+    if [[ ! $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+       [ "$(printf '%s\n%s\n' "$WEB_CADDY_MIN" "$ver" | sort -V | head -n 1)" != "$WEB_CADDY_MIN" ]; then
+        WEB_ERR="The Caddy version that was installed (${ver:-unknown}) is older than $WEB_CADDY_MIN, the first one proven to get a certificate for an IP address, so the browser entry was not set up."
+        return 1
+    fi
+    return 0
+}
+
+# web_write_service IP UNIT_TEXT — our own service nodus-web: its user, its
+# settings folder, the unit file; then enabled and started.
+web_write_service() {
+    local ip=$1 unit_text=$2
+    if ! getent passwd "$WEB_USER" >/dev/null 2>&1; then
+        web_rec_add user
+        useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$WEB_USER" </dev/null ||
+            { WEB_ERR="The user $WEB_USER could not be made."; return 1; }
+    fi
+    web_rec_add nodus_web
+    install -d -m 0755 "$WEB_ETC_DIR" || { WEB_ERR="$WEB_ETC_DIR could not be made."; return 1; }
+    web_caddyfile_text "$ip" >"$WEB_CADDYFILE" || { WEB_ERR="The settings of nodus-web could not be written."; return 1; }
+    chmod 0644 "$WEB_CADDYFILE"
+    printf '%s\n' "$unit_text" >"$WEB_UNIT_FILE" || { WEB_ERR="The service file could not be written."; return 1; }
+    chmod 0644 "$WEB_UNIT_FILE"
+    systemctl daemon-reload </dev/null || { WEB_ERR="systemctl daemon-reload failed."; return 1; }
+    systemctl enable --now nodus-web.service </dev/null >/dev/null 2>&1 ||
+        { WEB_ERR="The service nodus-web could not be started."; return 1; }
+    return 0
+}
+
+# --- the way back --------------------------------------------------------------
+# web_undo MODE — takes back every item the journal lists, in the opposite
+# order of adding. MODE setup (a setup that failed or was cut off) also closes
+# the ufw rule this script opened; MODE remove (--remove-web) leaves it and says
+# how to close it. Every step checks what is there first, so a run that is cut
+# off here is finished by the next one. The certificate folder is not touched.
+# Returns 1, journal kept, when something could not be removed.
+web_undo() {
+    local mode=$1 failed=0 changed=0
+    [ -f "$WEB_RECORD" ] || return 0
+    web_rec_write "undo-$mode"
+
+    # The node's settings first: the node stops announcing an entry that goes.
+    if [ -f "$WEB_CONF_BAK" ]; then
+        if [ -f "$ETC_CONF" ] && cmp -s "$WEB_CONF_BAK" "$ETC_CONF"; then
+            rm -f "${WEB_CONF_BAK:?}"
+        elif mv -f "$WEB_CONF_BAK" "$ETC_CONF"; then
+            changed=1
+        else
+            failed=1
+        fi
+    elif [ -f "$ETC_CONF" ] && web_rec_has ws_port && conf_has_ws; then
+        if conf_strip_ws; then
+            changed=1
+        else
+            warn "the ws_port line in $ETC_CONF was changed after this script wrote it, so it was left. If you do not want the browser entry, take the line \"ws_port\" out of $ETC_CONF yourself and restart nodus-core."
+        fi
+    fi
+    if [ "$changed" -eq 1 ] && unit_enabled nodus-core; then
+        systemctl restart nodus-core.service </dev/null || true
+        web_wait "$WEB_START_WAIT" web_core_up ||
+            warn "nodus-core did not come up again after the settings were put back — see: journalctl -u nodus-core -n 50"
+    fi
+
+    if web_rec_has nodus_web; then
+        if [ -e "$WEB_UNIT_FILE" ] || unit_installed nodus-web; then
+            systemctl disable --now nodus-web.service </dev/null >/dev/null 2>&1 || true
+        fi
+        if [ -e "$WEB_UNIT_FILE" ]; then
+            rm -f "${WEB_UNIT_FILE:?}"
+            systemctl daemon-reload </dev/null || true
+        fi
+        rm -f "${WEB_CADDYFILE:?}"
+        rmdir "${WEB_ETC_DIR:?}" 2>/dev/null || true
+    fi
+    if web_rec_has caddy_package && dpkg-query -W caddy >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y caddy </dev/null || failed=1
+    fi
+    if web_rec_has caddy_masked; then
+        systemctl unmask caddy.service </dev/null >/dev/null 2>&1 || failed=1
+    fi
+    if web_rec_has apt_pin; then rm -f "${WEB_APT_PIN:?}"; fi
+    if web_rec_has apt_source; then rm -f "${WEB_APT_LIST:?}"; fi
+    if web_rec_has apt_key; then rm -f "${WEB_KEYRING:?}"; fi
+    if web_rec_has user && getent passwd "$WEB_USER" >/dev/null 2>&1; then
+        userdel "$WEB_USER" </dev/null || failed=1
+    fi
+    if web_rec_has ufw443; then
+        if [ "$mode" = setup ]; then
+            ufw --force delete allow 443/tcp </dev/null >/dev/null 2>&1 || failed=1
+        else
+            say "TCP 443 stays open in ufw. If you do not need it any more: sudo ufw delete allow 443/tcp"
+        fi
+    fi
+
+    if [ "$failed" -eq 1 ]; then
+        warn "not everything could be taken back (see above). The journal $WEB_RECORD was kept; run this script again to finish."
+        return 1
+    fi
+    rm -f "${WEB_RECORD:?}"
+    return 0
+}
+
+# web_fail MESSAGE — a step of the setup failed: say why, take everything
+# back, say that the node itself works.
+web_fail() {
+    say "$1"
+    web_undo setup || true
+    WEB_MODE=""
+    say "The node itself works. It runs without a browser entry."
+}
+
+# web_recover — a journal that is not "done" means an earlier run was cut off
+# (or failed half way): take it back before anything else.
+web_recover() {
+    local mode
+    # Temporary files of a run that was killed between writing and moving.
+    rm -f "${ETC_CONF:?}.web-tmp" "${WEB_CONF_BAK:?}.tmp" "${WEB_RECORD:?}.tmp"
+    case "$(web_rec_state)" in
+        pending-new|pending-existing|undo-setup) mode=setup ;;
+        undo-remove) mode=remove ;;
+        *) return 0 ;;
+    esac
+    if [ "$mode" = remove ]; then
+        say "An earlier removal of the browser entry was cut off. Finishing it..."
+    else
+        say "An earlier run that was setting up the browser entry was cut off. Taking back what it added, so that the node is as it was before..."
+    fi
+    web_undo "$mode" ||
+        die "the earlier browser entry setup could not be taken back completely (see above). Nothing else was done."
+    say "Done."
+}
+
+# web_remove — --remove-web: takes away what the journal lists (setup done),
+# keeps the certificates' folder.
+web_remove() {
+    case "$(web_rec_state)" in
+        "") say "Nothing to remove: this script did not set up a browser entry on this machine."; return 0 ;;
+        pending-new|pending-existing|undo-setup) web_recover; return 0 ;;
+    esac
+    say "Removing the browser entry that this script set up..."
+    web_undo remove || return 1
+    say "Removed. The certificates in $WEB_STATE_DIR were kept."
+}
+
+# --- deciding (before the long build) -----------------------------------------
+# web_decide_new OPT_WEB — a new install: the entry comes with it unless
+# --no-web, or something is in the way (step 1). Asks nothing.
+web_decide_new() {
+    WEB_MODE=""
+    WEB_BLOCK_TEXT=""
+    [ "$1" != "no" ] || return 0
+    web_check_free
+    [ -n "$WEB_BLOCK_TEXT" ] || WEB_MODE=new
+}
+
+# web_decide_existing OPT_WEB YES — an existing node. A node whose entry this
+# script set up (journal "done") is only looked after (step 8). A node that
+# already has a ws_port setting is not ours: nothing is touched, nothing is
+# asked. Otherwise the owner is asked once (step 5): --web means yes, --no-web
+# no; without a terminal, or with --yes, the answer is no. Settings and
+# firewall are not changed here, whatever the answer.
+web_decide_existing() {
+    WEB_MODE=""
+    WEB_BLOCK_TEXT=""
+    if [ "$(web_rec_state)" = "done" ]; then
+        WEB_MODE=ours
+        return 0
+    fi
+    if conf_has_ws; then return 0; fi
+    case "$1" in
+        no) return 0 ;;
+        yes) ;;
+        *)
+            if [ "$2" -eq 0 ] && have_tty; then
+                ask_yes_no "Wallets in a browser cannot reach this node. Set that up? It changes the node's settings and needs port 443." || return 0
+            else
+                say "Wallets in a browser cannot reach this node. To set that up, run this script again with --web."
+                return 0
+            fi ;;
+    esac
+    web_check_free
+    [ -z "$WEB_BLOCK_TEXT" ] || return 0
+    WEB_IP=$(conf_string external_ip)
+    if ! valid_ipv4 "$WEB_IP" || private_ipv4 "$WEB_IP"; then
+        WEB_BLOCK_TEXT=$(web_private_text "${WEB_IP:-unknown}")
+        return 0
+    fi
+    WEB_MODE=existing
+}
+
+# --- the setup ------------------------------------------------------------
+# web_setup KIND — KIND new: the node was just installed with the ws_port line
+# in its settings (the journal was started before install.sh ran). KIND
+# existing: the owner said yes; the settings are changed here, after a copy.
+# Always returns 0: the node must not be reported as failed because the
+# browser entry did not work.
+web_setup() {
+    local kind=$1 ip=$WEB_IP unit_text tmp
+    WEB_ERR=""
+    unit_text=$(web_unit_text 2>/dev/null) || unit_text=""
+    if [ -z "$unit_text" ]; then
+        web_fail "The file for the browser entry service (nodus-web.service) is not in the downloaded source, so the browser entry was not set up."
+        return 0
+    fi
+    if [ -n "${NODUS_WEB_ACME_CA:-}" ]; then
+        say "Trial setting: the certificate is asked from ${NODUS_WEB_ACME_CA}, not from Let's Encrypt. No browser trusts such a certificate."
+    fi
+
+    if [ "$kind" = existing ]; then
+        # The journal first, then the copy, then the line: a run cut off after
+        # any of the three is taken back by web_recover (the copy goes back).
+        web_rec_write pending-existing
+        web_rec_add conf_backup
+        tmp="$WEB_CONF_BAK.tmp"        # fixed name: web_recover removes a leftover
+        rm -f "${tmp:?}"
+        if ! cp -p "$ETC_CONF" "$tmp" || ! mv -f "$tmp" "$WEB_CONF_BAK"; then
+            rm -f "${tmp:?}"
+            web_fail "A copy of the node's settings could not be made."
+            return 0
+        fi
+        web_rec_add ws_port
+        conf_add_ws || { web_fail "The node's settings could not be changed."; return 0; }
+        say "Restarting nodus-core with the browser entry switched on..."
+        systemctl restart nodus-core.service </dev/null || true
+    fi
+    if ! web_wait "$WEB_START_WAIT" web_entry_open; then
+        web_fail "The node did not start with the browser entry switched on (nodus-core must run and 127.0.0.1:$WEB_PORT must be open within $WEB_START_WAIT seconds). Its old settings were put back."
+        return 0
+    fi
+    # The copy is no longer needed once the node runs with the line; from here
+    # on the way back takes the line out by itself.
+    rm -f "${WEB_CONF_BAK:?}"
+
+    if [ "$WEB_FW_OPEN" -eq 1 ]; then
+        web_rec_add ufw443
+        if ufw allow 443/tcp </dev/null >/dev/null; then
+            say "Firewall: TCP 443 is allowed in ufw."
+        else
+            web_fail "ufw could not allow TCP 443."
+            return 0
+        fi
+    fi
+
+    say "Installing Caddy from the Caddy project's package source and setting up the service nodus-web..."
+    web_install_caddy || { web_fail "$WEB_ERR"; return 0; }
+    # A valid certificate from an earlier setup may be in the folder that is
+    # kept on purpose. Only a certificate that arrives after nodus-web was
+    # started in THIS run (newer than the stamp) shows that port 443 is open
+    # to the internet; an older one is reported as such.
+    local old_cert=0 fresh_cert=0 stamp
+    if web_cert_ok "$ip"; then old_cert=1; fi
+    stamp=$(mktemp) || { web_fail "A scratch file could not be made."; return 0; }
+    web_write_service "$ip" "$unit_text" || { rm -f "${stamp:?}"; web_fail "$WEB_ERR"; return 0; }
+
+    if [ "$old_cert" -eq 0 ]; then
+        say "Waiting up to $((WEB_CERT_WAIT / 60)) minutes for the certificate for $ip (the certificate service connects to port 443 of this address)..."
+        web_wait "$WEB_CERT_WAIT" web_cert_step "$ip" "$stamp" || true
+    fi
+    if web_cert_ok "$ip" "$stamp"; then fresh_cert=1; fi
+    rm -f "${stamp:?}"
+    if [ "$fresh_cert" -eq 1 ] || [ "$old_cert" -eq 1 ]; then
+        if [ "$fresh_cert" -eq 1 ]; then
+            say "Certificate: received, port 443 is open to the internet."
+        else
+            say "Certificate: still valid from an earlier setup. Whether port 443 is open to the internet was not tested this time."
+            say "If your provider has a firewall page, open TCP 443 there. At home, forward port 443 in the router."
+        fi
+        if web_local_check "$ip"; then
+            say "Entry: the node answers. Wallets in a browser can now reach it."
+        else
+            say "Entry: the node does not answer behind the certificate. Wallets in a browser cannot use it yet. The node itself works."
+            say "Where to look: journalctl -u nodus-core -n 50 and journalctl -u nodus-web -n 50"
+        fi
+    else
+        case "$(systemctl is-active nodus-web.service 2>/dev/null || true)" in
+            failed|inactive)
+                web_fail "The browser entry service (nodus-web) stopped (see: journalctl -u nodus-web -n 50), so the browser entry was not set up."
+                return 0 ;;
+        esac
+        tmp=$(web_limit_time)
+        if [ -n "$tmp" ]; then
+            say "Let's Encrypt gives no certificate for this address before $tmp. It is tried again by itself."
+        else
+            say "There is no certificate for $ip yet. The usual reason: port 443 cannot be reached from the internet. The node works; only wallets in a browser cannot reach it yet. If your provider has a firewall page, open TCP 443 there. At home, forward port 443 in the router. Nothing else to do: it is tried again by itself."
+        fi
+    fi
+    # "done" is the very last write: only now does the node count as having
+    # the entry (a certificate that still comes is not a reason to take it back).
+    web_rec_write 'done'
+    return 0
+}
+
+# web_update_ours — step 8: the entry was set up by this script; an update
+# looks at nodus-web and restarts it when its program on disk is newer than the
+# running one (a package update replaces the file; the running process then
+# points to a deleted file). Nothing else.
+web_update_ours() {
+    local pid exe
+    systemctl is-active --quiet nodus-web.service </dev/null 2>/dev/null || return 0
+    pid=$(systemctl show -p MainPID --value nodus-web.service 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+    exe=$(readlink "$WEB_PROC/$pid/exe" 2>/dev/null || true)
+    case "$exe" in
+        *" (deleted)")
+            say "nodus-web: its program was updated on disk; restarting it..."
+            systemctl restart nodus-web.service </dev/null || warn "nodus-web did not restart — see: journalctl -u nodus-web -n 50" ;;
+    esac
+    return 0
+}
+
+# web_finish — the browser entry part of a run, after the node itself is
+# installed or updated (or found up to date): the reason it is left out, or the
+# setup, or step 8.
+web_finish() {
+    if [ -n "$WEB_BLOCK_TEXT" ]; then
+        say "$WEB_BLOCK_TEXT"
+        return 0
+    fi
+    case "$WEB_MODE" in
+        new|existing) web_setup "$WEB_MODE" ;;
+        ours) web_update_ours ;;
+    esac
+    return 0
+}
+
 main() {
     local opt_ip="" opt_yes=0 opt_open_fw=0 opt_build_only=0 opt_force=0
+    local opt_web="" opt_remove_web=0   # opt_web: "" (ask / by itself), yes, no
     local src_dir="/opt/nodus-src"
 
     while [ $# -gt 0 ]; do
@@ -448,6 +1271,13 @@ main() {
                 src_dir=$2; shift ;;
             --src-dir=*) src_dir=${1#--src-dir=} ;;
             --force) opt_force=1 ;;
+            --web)
+                [ "$opt_web" != "no" ] || { printf '%s: --web and --no-web together make no sense.\n' "$PROG" >&2; exit 2; }
+                opt_web=yes ;;
+            --no-web)
+                [ "$opt_web" != "yes" ] || { printf '%s: --web and --no-web together make no sense.\n' "$PROG" >&2; exit 2; }
+                opt_web=no ;;
+            --remove-web) opt_remove_web=1 ;;
             -h|--help) usage; exit 0 ;;
             *)
                 printf '%s: unknown option %s\n\n' "$PROG" "$1" >&2
@@ -462,6 +1292,19 @@ main() {
     esac
     src_dir=${src_dir%/}
     [ -n "$src_dir" ] || die "--src-dir / is not allowed"
+    if [ "$opt_remove_web" -eq 1 ] && { [ -n "$opt_web" ] || [ "$opt_build_only" -eq 1 ]; }; then
+        printf '%s: --remove-web cannot be combined with --web, --no-web or --build-only.\n' "$PROG" >&2
+        exit 2
+    fi
+    if [ "$opt_web" = "yes" ] && [ "$opt_build_only" -eq 1 ]; then
+        printf '%s: --web cannot be combined with --build-only (nothing is installed then).\n' "$PROG" >&2
+        exit 2
+    fi
+    # The trial variable ends up inside the settings of the proxy: only a plain
+    # https address is accepted.
+    if [ -n "${NODUS_WEB_ACME_CA:-}" ] && [[ ! ${NODUS_WEB_ACME_CA} =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+        die "NODUS_WEB_ACME_CA must be a plain https:// address (for example https://acme-staging-v02.api.letsencrypt.org/directory). Nothing was changed."
+    fi
 
     say "Nodus node installer (testnet)."
     if [ "$opt_build_only" -eq 0 ]; then
@@ -500,6 +1343,13 @@ main() {
     if [ "$opt_build_only" -eq 0 ]; then
         command -v systemctl >/dev/null 2>&1 || die "systemctl not found — the node runs as systemd services."
         take_admin_lock
+        # A browser entry setup that an earlier run left half done is taken
+        # back first (header). --remove-web does its work here and ends.
+        if [ "$opt_remove_web" -eq 1 ]; then
+            web_remove || exit 1
+            exit 0
+        fi
+        web_recover
         [ ! -e "$ETC_CONF" ] || seen+=("$ETC_CONF exists")
         for u in "${UNITS_ALL[@]}"; do
             if unit_enabled "$u"; then seen+=("$u.service is enabled"); fi
@@ -544,10 +1394,27 @@ main() {
     # Questions come from /dev/tty. Find out now, before the long build,
     # whether they can be asked at all.
     if [ "$mode" = "install" ] && [ "$opt_build_only" -eq 0 ] && [ "$opt_yes" -eq 0 ] && ! have_tty; then
-        die "no terminal to ask questions on. Run it again with the answers as options: --ip <public IPv4> and --yes (add --open-firewall to open TCP 4004 in ufw)."
+        die "no terminal to ask questions on. Run it again with the answers as options: --ip <public IPv4> and --yes (add --open-firewall to open TCP 4004, and TCP 443 for the browser entry, in ufw)."
     fi
     if [ -n "$opt_ip" ] && ! valid_ipv4 "$opt_ip"; then
         die "--ip '$opt_ip' is not an IPv4 address like 203.0.113.10."
+    fi
+
+    # --- browser entry: decided before the long build -----------------------
+    # Looks and asks; changes nothing. A new node gets the entry unless
+    # --no-web or something is in the way; an existing node only after a yes
+    # (the question, or --web). Whatever is in the way is told at the end
+    # (web_finish).
+    WEB_SRC_DIR=$src_dir
+    if [ "$opt_build_only" -eq 0 ]; then
+        if [ "$mode" = "install" ]; then
+            web_decide_new "$opt_web"
+        else
+            web_decide_existing "$opt_web" "$opt_yes"
+            if [ "$WEB_MODE" = "existing" ]; then
+                web_fw_decide_existing "$opt_open_fw" "$opt_yes"
+            fi
+        fi
     fi
 
     # --- 2. packages ---------------------------------------------------------
@@ -624,6 +1491,9 @@ main() {
         [[ $old_commit =~ ^[0-9a-f]{40}$ ]] || old_commit=""
         if [ "$old_commit" = "$new_commit" ] && [ "$opt_force" -eq 0 ]; then
             say "Already up to date ($new_commit). Nothing to do (use --force to rebuild anyway)."
+            # The browser entry is not part of the source being up to date: the
+            # owner's yes (step 5 of 8.1) is honoured here too.
+            web_finish
             exit 0
         fi
     fi
@@ -716,6 +1586,12 @@ main() {
             fi
         fi
         say "Public address: $ip"
+        # A certificate cannot be had for a private address: no browser entry.
+        WEB_IP=$ip
+        if [ "$WEB_MODE" = "new" ] && private_ipv4 "$ip"; then
+            WEB_MODE=""
+            WEB_BLOCK_TEXT=$(web_private_text "$ip")
+        fi
 
         # --- 7. configuration ------------------------------------------------
         if [ -e "$NETWORK_FILE" ]; then
@@ -748,6 +1624,12 @@ main() {
         # refusal there leaves no /etc/nodus.conf behind to block a rerun.
         say "Preparing the node settings (installed as $ETC_CONF, only readable by root)..."
         new_conf="$dist_dir/nodus.conf"
+        # The browser entry line is the last key, in the exact form that
+        # conf_strip_ws takes out again.
+        local ws_tail=""
+        if [ "$WEB_MODE" = "new" ]; then
+            ws_tail=$',\n  "ws_port": '"$WEB_PORT"
+        fi
         ( umask 077 && : >"$new_conf" )
         chmod 0600 "$new_conf"
         cat >"$new_conf" <<EOF
@@ -760,11 +1642,18 @@ main() {
   "witness_port": 4004,
   "identity_path": "$IDENTITY_DIR",
   "data_path": "$DATA_DIR",
-  "network_file": "$NETWORK_FILE"
+  "network_file": "$NETWORK_FILE"$ws_tail
 }
 EOF
         if [ ! -d "$VAR_DIR" ]; then
             install -d -m 0700 -o root -g root "$VAR_DIR"
+        fi
+        # The journal of the browser entry, written BEFORE install.sh can
+        # install the settings that contain the line: a run cut off from here
+        # on is taken back by the next one (header).
+        if [ "$WEB_MODE" = "new" ]; then
+            web_rec_write pending-new
+            web_rec_add ws_port
         fi
     else
         identity_dir=$(conf_identity_path)
@@ -780,13 +1669,27 @@ EOF
             ufw_active=1
         fi
         if [ "$ufw_active" -eq 1 ]; then
+            # One question for both ports when the browser entry comes with
+            # the node (and 443 is not allowed yet); otherwise the question
+            # about 4004 alone, as before. Port 443 is opened later, by
+            # web_setup, before the certificate is asked for.
+            local fw_ask_443=0
+            if [ "$WEB_MODE" = "new" ] && ! ufw_allows 443; then fw_ask_443=1; fi
             if [ "$opt_open_fw" -eq 1 ]; then
                 say "Firewall: allowing TCP 4004 in ufw..."
                 ufw allow 4004/tcp </dev/null
-            elif [ "$opt_yes" -eq 0 ] && ask_yes_no "The ufw firewall is on. Allow TCP 4004 (the port the witnesses use to reach this node)?"; then
+                WEB_FW_OPEN=$fw_ask_443
+            elif [ "$fw_ask_443" -eq 1 ] && [ "$opt_yes" -eq 0 ] &&
+                 ask_yes_no "The ufw firewall is on. Allow TCP 4004 (other nodes) and TCP 443 (wallets in a browser)?"; then
+                ufw allow 4004/tcp </dev/null
+                WEB_FW_OPEN=1
+            elif [ "$fw_ask_443" -eq 0 ] && [ "$opt_yes" -eq 0 ] && ask_yes_no "The ufw firewall is on. Allow TCP 4004 (the port the witnesses use to reach this node)?"; then
                 ufw allow 4004/tcp </dev/null
             else
                 say "Firewall: left unchanged. TCP 4004 must be reachable from the internet: sudo ufw allow 4004/tcp"
+                if [ "$fw_ask_443" -eq 1 ]; then
+                    say "Firewall: TCP 443 must be reachable from the internet for wallets in a browser: sudo ufw allow 443/tcp"
+                fi
             fi
         else
             say "Firewall: TCP 4004 must be reachable from the internet. If your provider has a firewall (a cloud security group, for example), open TCP 4004 there."
@@ -799,6 +1702,8 @@ EOF
                     warn "host firewall found: $fw_line. It does not appear to allow TCP 4004, the port the witnesses use to reach this node; the node's other ports in its config (UDP 4000, TCP 4001 and 4002) were not checked and may need the same. This script does not change nftables or iptables rules. Add accepting rules yourself, for example for nftables: nft add rule inet filter input tcp dport 4004 accept (and make it permanent in /etc/nftables.conf), or for iptables: iptables -I INPUT -p tcp --dport 4004 -j ACCEPT."
                 done <<<"$fw_found"
             fi
+            # The same look for 443 when the browser entry comes with the node.
+            if [ "$WEB_MODE" = "new" ]; then web_fw_hint_443; fi
         fi
     fi
 
@@ -838,6 +1743,12 @@ EOF
             say "  $u: $(unit_state "$u")"
         fi
     done
+
+    # --- 11b. browser entry ---------------------------------------------------
+    # After the node itself: its setup (new node: Caddy, nodus-web, the
+    # certificate; existing node after a yes: the settings too), or the reason
+    # it was left out, or a look at nodus-web (step 8). Never fails the run.
+    web_finish
 
     # --- 12. what next -------------------------------------------------------
     echo
