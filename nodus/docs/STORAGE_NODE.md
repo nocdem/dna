@@ -266,18 +266,18 @@ sudo nodus-cli -i /var/lib/nodus/identity -s 127.0.0.1 storage status
 
 ### 7.1 A node that is switched off — the rule of chain setting 28
 
-**Status: built into the node program, not in force.** The rule below applies from the first
-height at which a row of chain setting 28 (`STORAGE_FAIL_LIMIT`) with a value from 3 to 72 is in
-effect. No vote on setting 28 has been held and no height is chosen; the value and the height are
-the operator's decisions ([`DEPLOY_RUNBOOK.md` §2.2](DEPLOY_RUNBOOK.md) "Setting 28
+**Status: voted on the testnet, in force there from block 1556480.** The rule below applies from the
+first height at which a row of chain setting 28 (`STORAGE_FAIL_LIMIT`) with a value from 3 to 72 is in
+effect. On the testnet the row was counted in block 1522926: value 24, in effect from block 1556480
+([`DEPLOY_RUNBOOK.md` §2.2](DEPLOY_RUNBOOK.md) "Live hard forks" and "Setting 28
 `STORAGE_FAIL_LIMIT`"). Until a row is in effect, and on a chain that never gets one, every
 statement in this page about "3 failed epochs", about twelve epochs of waiting and about a node in
 grace earning nothing is exactly how the chain behaves. A row whose value lies outside 3 to 72 has
 no effect at all. A row with the value 3 is the new rule with the limit 3, not the old rule.
 Governing records: `docs/plans/decisions/2026-12-25-storage-offline-rule.md` (with its "Added
 2026-12-28"), `2026-12-25-storage-offline-limit-24.md` and
-`2026-12-25-kurultay-62-storage-offline-summary.md`. The operator named 24 as the value to put to
-the vote; the number that counts is the one in the chain's row, and it is never compiled into the
+`2026-12-25-kurultay-62-storage-offline-summary.md`. The testnet voted 24;
+the number that counts is the one in the chain's row, and it is never compiled into the
 program. In what follows **L** is that number and one **epoch** is 720 blocks.
 
 **What changes, in four points.**

@@ -1,6 +1,6 @@
 # Nodus — Architecture Documentation
 
-**Version:** 0.27.5 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
+**Version:** 0.27.6 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
 > **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 
@@ -6811,7 +6811,7 @@ decisions `docs/plans/decisions/2026-12-25-storage-offline-rule.md` with "Added 
 `docs/plans/2026-12-25-storage-offline-build-conditions.md`; the node-operator view is `STORAGE_NODE.md` 7.1, the vote is
 `DEPLOY_RUNBOOK.md` §2.2 "Setting 28").** It changes four sentences of the storage decision (K2, K5, K5a, K9 above) **only from
 the first height at which a row of setting 28 with a value L in 3..72 is in effect; until then, and on a chain that never gets
-such a row, every sentence above this paragraph is the code's behaviour, byte for byte.** No vote has been cast; no height is set.
+such a row, every sentence above this paragraph is the code's behaviour, byte for byte.** On the testnet the row was voted on 2026-12-29 (value 24, in effect from block 1556480; `DEPLOY_RUNBOOK.md` "Live hard forks").
 - **The rule is a pure function of one committed fact.** `nodus_witness_storage_rule_at(w, X, &rule)`
   (`nodus_witness_v2_storage.c`) reads the latest row of param 28 with `effective_block <= X` through
   `nodus_chain_config_get_u64` (0 found / 1 none / -1 fault; a fault is a node fault, never a default) and hands it to
