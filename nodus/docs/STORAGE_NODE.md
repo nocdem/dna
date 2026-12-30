@@ -198,8 +198,9 @@ latest block, `network height` the highest block of the first three witnesses in
 less. `chain id check` must say `[OK]`. The same screen shows the services, the disk, the clock
 (NTP) and the storage role; a value it cannot read is printed as `unknown (<reason>)`.
 
-Or by hand: `nodus-cli -s 127.0.0.1 ruleset-info` (first line: `tip=<height> generation=<n> (governs tip+1)`) and
-the latest block on [scan.nodusnetwork.io](https://scan.nodusnetwork.io). Register only when
+Or by hand: `nodus-cli -s 127.0.0.1 --pin "$(sudo cat /var/lib/nodus/identity/nodus.fp)" ruleset-info` (first line:
+`tip=<height> generation=<n> (governs tip+1)`; without `--pin` the tool talks only to the nodes it has built in and
+ends with "client connect failed") and the latest block on [scan.nodusnetwork.io](https://scan.nodusnetwork.io). Register only when
 the two are close (a few blocks apart).
 
 ## 6. Register the node (Nodus Connect)
@@ -243,8 +244,11 @@ eligible for; under **Resources** the number of complete segments (`seg-<k>.ok`)
 full row, with the eligible segment numbers, is also printed by
 
 ```bash
-sudo nodus-cli -i /var/lib/nodus/identity -s 127.0.0.1 storage status
+FP=$(sudo cat /var/lib/nodus/identity/nodus.fp)
+nodus-cli -s 127.0.0.1 --pin "$FP" storage status --fp "$FP"
 ```
+
+(Not with `-i /var/lib/nodus/identity`: a node refuses a session that is opened with its own key.)
 
 - **The first epoch boundary.** The node joins the storage set at the next epoch boundary
   (every 720 blocks: about an hour while a block comes every 4.7 s, many hours on a quiet chain).
@@ -492,15 +496,20 @@ helps wallets to try such nodes first. How it works and what is checked:
   copies the settings to `/etc/nodus.conf.bak-web`, adds the line, restarts `nodus-core` and
   waits up to 60 seconds until the node runs and `127.0.0.1:4005` is open. If that fails, or
   the script is cut off and run again, the copy goes back and the script says the node runs
-  as before. A node whose settings already name a `ws_port` that this script did not write is
-  not touched and not asked.
+  as before. Its own restarts do not count against the limit of `nodus-core.service` (3 starts in
+  5 minutes): the script clears that counter before each of them. A node whose settings already
+  name a `ws_port` that this script did not write is not touched and not asked.
 - **Nothing foreign is touched.** If Caddy, its package, its service or `/etc/caddy` is already
   on the server, or any program uses port 443 or 4005, or a file the script would write exists
   and is not its own, the entry is left out, the script says why and that the node works and
   earns the same, and nothing of the other program is changed. The address must be a public
   IPv4 address; for a private one no certificate can be had and the entry is left out.
 - **A run that is cut off** ends in one of two states: the node as before, or the node with the
-  entry. The script keeps a journal, `/var/lib/nodus/web-install.record`, of what it added.
+  entry. The script keeps a journal, `/var/lib/nodus/web-install.record`, of what it added. A run
+  that was killed while the package `caddy` was being installed is taken back too: `dpkg` does
+  the removal, because `apt-get` refuses to work in that state, and a package that was cut in the
+  middle of its files is finished first. If that fails (the package manager is busy, say), the
+  journal, the package's source and the block of its service stay, and the next run tries again.
 - **Two lines at the end** tell the result: "Certificate: received, port 443 is open to the
   internet." and "Entry: the node answers. Wallets in a browser can now reach it." The first
   comes from Let's Encrypt itself: it connects to port 443 of the address, so a certificate
@@ -510,6 +519,12 @@ helps wallets to try such nodes first. How it works and what is checked:
   internet, to open TCP 443 on the provider's firewall page or, at home, forward 443 in the
   router, and that it is tried again by itself. When Let's Encrypt's limit (5 equal
   certificates in 7 days) is reached, the script names the time of the next try.
+  If the node has not reached the network yet when the script looks, it says "Entry: not tested
+  yet": until the node knows its chain it answers no client at all, and the entry works as soon as
+  it does. When that lasts, another Nodus node usually already runs behind the same internet
+  address (every node accepts only one connection from an address on TCP 4004, so a second node
+  behind the same address is refused by each node the first one is connected to), or the server
+  may not open connections to TCP 4004.
 - **Removal:** `sudo bash install-node.sh --remove-web` takes away exactly what the script
   added for the entry and takes the `ws_port` line out of the settings, if it is still the
   line the script wrote (a line that was changed afterwards is left and the script says so;

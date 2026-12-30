@@ -3,7 +3,7 @@
 // and for an existing node only when its owner says yes.
 //
 // What it proves, with stand-ins for ss, systemctl, apt-get, ufw, gpg, curl, dpkg-query, journalctl, useradd,
-// userdel and getent on PATH (the script's functions are loaded by sourcing it without its last line, as in
+// userdel, groupdel and getent on PATH (the script's functions are loaded by sourcing it without its last line, as in
 // install-node-clock.test.mjs; `sleep` is a no-op; every path the functions use points into a scratch folder):
 //  - the 8.2 texts are the plan's, by equality: works (two lines), the node does not answer behind the
 //    certificate, port 443 / port 4005 in use, a Caddy that is already there (program, folder, package,
@@ -14,6 +14,14 @@
 //    own file names are used, the source may deliver the package caddy only;
 //  - a key whose fingerprint (or number of keys) is not the expected one stops the step before anything is
 //    installed from it; a Caddy older than 2.11.2 takes everything back;
+//  - the entry tried several times within minutes never leaves nodus-core switched off by systemd's limit on its
+//    starts (the stand-in of systemctl refuses the fourth start without a reset-failed, as real systems did on
+//    2026-12-30); a node that has not reached the network yet is told so instead of "The node itself works";
+//  - a run killed while the package was being unpacked leaves dpkg interrupted, and apt-get then refuses everything
+//    (stand-ins as seen on Debian 12 and 13 on 2026-12-30): the way back still removes the package, also one that
+//    was cut in the middle of its files, which is finished first (while that fails, the journal, the package's
+//    source and the block of its service stay), and the group caddy that a run cut between the package's group and
+//    its user leaves; no other package is configured on the way;
 //  - an existing node without an answer, with "no", with --yes, with --no-web: settings and firewall are byte for
 //    byte as before and nothing was called but looking; "yes" and --web set the entry up, the settings gain
 //    exactly one line, a node that does not start with it gets its old settings back;
@@ -70,6 +78,8 @@ const IP = '203.0.113.10';
 const T_CERT = 'Certificate: received, port 443 is open to the internet.';
 const T_WORKS = 'Entry: the node answers. Wallets in a browser can now reach it.';
 const T_NO_ANSWER = 'Entry: the node does not answer behind the certificate. Wallets in a browser cannot use it yet. The node itself works.';
+const T_NOT_JOINED = 'Entry: not tested yet. The node has not reached the network yet, and until then it cannot answer wallets. It keeps trying by itself.';
+const T_NOT_JOINED_WHY = "If 'sudo nodus-cli status' still shows no height for this node after 10 minutes, there are two usual reasons: another Nodus node already runs behind the same internet address (every node takes only one connection from an address), or this server is not allowed to open connections to TCP 4004.";
 const T_CADDY = 'Caddy is already installed here, so wallets in a browser cannot reach this node. Everything else works: the node is complete and earns the same. Nothing of Caddy was changed.';
 const inUse = (prog, port) => `${prog} is already on this server and uses port ${port}, so wallets in a browser cannot reach this node. Everything else works: the node is complete and earns the same. Nothing of ${prog} was changed.`;
 const T_NO_CERT = `There is no certificate for ${IP} yet. The usual reason: port 443 cannot be reached from the internet. The node works; only wallets in a browser cannot reach it yet. If your provider has a firewall page, open TCP 443 there. At home, forward port 443 in the router. Nothing else to do: it is tried again by itself.`;
@@ -156,8 +166,16 @@ case "$cmd" in
     u=$(unit "$(last "$@")")
     if [ -f "$STATE/installed.$u" ]; then echo "$u.service disabled enabled"; fi
     exit 0 ;;
+  reset-failed) echo 0 > "$STATE/starts.$(unit "$(last "$@")")"; exit 0 ;;
   restart)
     u=$(unit "$(last "$@")")
+    if [ "$u" = nodus-core ]; then
+      # systemd's limit of nodus-core.service: the fourth start within 5 minutes is refused and the unit stays
+      # down, unless reset-failed was called in between (no run of this test takes 5 minutes)
+      n=$(( $(cat "$STATE/starts.$u" 2>/dev/null || echo 0) + 1 ))
+      echo "$n" > "$STATE/starts.$u"
+      if [ "$n" -gt 3 ]; then echo failed > "$STATE/unit.$u"; exit 1; fi
+    fi
     if [ -f "$STATE/restart_fail.$u" ]; then exit 1; fi
     echo active > "$STATE/unit.$u"
     if [ "$u" = nodus-core ]; then
@@ -194,11 +212,24 @@ if [ -f "$STATE/ss_4005" ]; then echo "LISTEN 0 4096 127.0.0.1:4005 0.0.0.0:*"; 
 exit 0
 `,
   'apt-get': HEAD('apt-get') + String.raw`
+if [ "$1" != update ] && [ -f "$STATE/dpkg_interrupted" ]; then
+  echo "E: dpkg was interrupted, you must manually run 'sudo dpkg --configure -a' to correct the problem."
+  exit 100
+fi
 case "$1" in
   update) if [ -f "$STATE/apt_update_fail" ]; then exit 100; fi; exit 0 ;;
   install)
     if [ "$(last "$@")" = caddy ]; then
       if [ -f "$STATE/apt_install_fail" ]; then exit 100; fi
+      # --reinstall finishes the files, from the copy that belongs to our source
+      case "$*" in
+        *--reinstall*)
+          if [ ! -f "$ROOT/etc/apt/sources.list.d/nodus-web-caddy.list" ]; then
+            echo "E: The package caddy needs to be reinstalled, but I can't find an archive for it."; exit 100
+          fi ;;
+      esac
+      if [ -f "$STATE/dpkg_status" ]; then unlink "$STATE/dpkg_status"; fi
+      if [ ! -f "$STATE/masked.caddy" ]; then touch "$STATE/caddy_service_was_started"; fi
       touch "$STATE/pkg_caddy" "$STATE/user.caddy" "$STATE/group.caddy"
       mkdir -p "$ROOT/etc/caddy" "$ROOT/var/lib/caddy" "$ROOT/var/log/caddy"
       printf '#!/bin/bash\necho "v%s h1:abc"\n' "$(cat "$STATE/caddy_version")" > "$BIN2/caddy"
@@ -209,17 +240,35 @@ case "$1" in
       chmod +x "$BIN2/gpg"
     fi
     exit 0 ;;
-  purge)
-    # what the package's postremove.sh does on purge: userdel -r caddy; rm -rf /var/lib/caddy /var/log/caddy /etc/caddy
-    rm -f "$STATE/pkg_caddy" "$BIN2/caddy" "$STATE/user.caddy" "$STATE/group.caddy"
-    test -n "$ROOT" && rm -rf "$ROOT/etc/caddy" "$ROOT/var/lib/caddy" "$ROOT/var/log/caddy"
-    exit 0 ;;
 esac
 exit 0
 `,
+  dpkg: HEAD('dpkg') + String.raw`
+case "$1" in
+  --purge)
+    # a package that was cut in the middle of its files is not removed (dpkg: "you should reinstall it")
+    if grep -q reinstreq "$STATE/dpkg_status" 2>/dev/null; then exit 1; fi
+    # what the package's postremove.sh does on purge: userdel -r caddy; rm -rf /var/lib/caddy /var/log/caddy /etc/caddy
+    # (userdel takes the group along, and only when there is a user)
+    if [ -f "$STATE/user.caddy" ]; then rm -f "$STATE/user.caddy" "$STATE/group.caddy"; fi
+    rm -f "$STATE/pkg_caddy" "$BIN2/caddy" "$STATE/dpkg_status"
+    test -n "$ROOT" && rm -rf "$ROOT/etc/caddy" "$ROOT/var/lib/caddy" "$ROOT/var/log/caddy"
+    if [ -f "$STATE/dpkg_interrupted" ]; then unlink "$STATE/dpkg_interrupted"; fi
+    exit 0 ;;
+  --configure)
+    # reads in what a killed dpkg had noted; a package without all its files is refused after that
+    if [ -f "$STATE/dpkg_interrupted" ]; then unlink "$STATE/dpkg_interrupted"; fi
+    if grep -q reinstreq "$STATE/dpkg_status" 2>/dev/null; then exit 1; fi
+    exit 0 ;;
+esac
+exit 1
+`,
   'dpkg-query': HEAD('dpkg-query') + String.raw`
 case "$*" in
-  *-f=*) if [ -f "$STATE/pkg_caddy" ]; then echo "install ok installed"; exit 0; fi; exit 1 ;;
+  *-f=*)
+    if [ -f "$STATE/dpkg_status" ]; then cat "$STATE/dpkg_status"; exit 0; fi
+    if [ -f "$STATE/pkg_caddy" ]; then echo "install ok installed"; exit 0; fi
+    exit 1 ;;
   *) [ -f "$STATE/pkg_caddy" ] ;;
 esac
 `,
@@ -252,7 +301,13 @@ case "$*" in
     done
     echo "-----FAKE ARMORED KEY-----" > "$out"
     exit 0 ;;
-  *127.0.0.1*) cat "$STATE/ws_answer" 2>/dev/null; exit 0 ;;
+  *127.0.0.1*)
+    cat "$STATE/ws_answer" 2>/dev/null
+    if [ -f "$STATE/chain_comes" ]; then       # the node learns its chain while it is being asked
+      n=$(( $(cat "$STATE/chain_comes") - 1 )); echo "$n" > "$STATE/chain_comes"
+      if [ "$n" = 0 ]; then touch "$ROOT/var/lib/nodus/data/witness_a48d.db"; cat "$STATE/ws_answer_then" > "$STATE/ws_answer"; fi
+    fi
+    exit 0 ;;
 esac
 exit 0
 `,
@@ -265,6 +320,10 @@ exit 2
 `,
   useradd: HEAD('useradd') + String.raw`
 touch "$STATE/user.$(last "$@")"
+exit 0
+`,
+  groupdel: HEAD('groupdel') + String.raw`
+rm -f "$STATE/group.$(last "$@")"
 exit 0
 `,
   userdel: HEAD('userdel') + String.raw`
@@ -307,7 +366,7 @@ exit 0
 };
 const realOf = name => spawnSync('/bin/bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
 const TOOLS = ['cat', 'grep', 'sed', 'awk', 'tr', 'head', 'tail', 'sort', 'find', 'cmp', 'readlink', 'install',
-  'mktemp', 'cp', 'mv', 'rm', 'rmdir', 'chmod', 'mkdir', 'touch', 'cut'];
+  'mktemp', 'cp', 'mv', 'rm', 'rmdir', 'chmod', 'mkdir', 'touch', 'cut', 'unlink'];
 
 // The driver's first lines: load the functions (the script without its last line, main "$@"), then point every
 // path into the scratch world.
@@ -315,6 +374,7 @@ const PREAMBLE = String.raw`
 source "$LIB"
 ETC_CONF="$ROOT/etc/nodus.conf"
 VAR_DIR="$ROOT/var/lib/nodus"
+DATA_DIR="$VAR_DIR/data"
 WEB_UNIT_FILE="$ROOT/etc/systemd/system/nodus-web.service"
 WEB_ETC_DIR="$ROOT/etc/nodus-web"
 WEB_CADDYFILE="$WEB_ETC_DIR/Caddyfile"
@@ -359,13 +419,13 @@ function copyWorld(w, box) {
 }
 const dropWorld = w => rmSync(w.dir, { recursive: true, force: true });
 
-function makeWorld(t, { conf = CONF, state = {}, noGpg = false } = {}) {
+function makeWorld(t, { conf = CONF, state = {}, noGpg = false, chain = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'install-node-web-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = worldAt(dir);
   for (const d of [w.root, w.state, w.bin, w.bin2, w.tools, w.tmp,
     join(w.root, 'etc/systemd/system'), join(w.root, 'etc/apt/sources.list.d'), join(w.root, 'etc/apt/preferences.d'),
-    join(w.root, 'usr/share/keyrings'), join(w.root, 'var/lib/nodus'), join(w.root, 'var/log'), join(w.root, 'proc')]) {
+    join(w.root, 'usr/share/keyrings'), join(w.root, 'var/lib/nodus/data'), join(w.root, 'var/log'), join(w.root, 'proc')]) {
     mkdirSync(d, { recursive: true });
   }
   // foreign files that must survive every run untouched
@@ -373,6 +433,7 @@ function makeWorld(t, { conf = CONF, state = {}, noGpg = false } = {}) {
   writeFileSync(join(w.root, 'etc/apt/sources.list.d/other.list'), 'deb http://other.example.org/ stable main\n');
   writeFileSync(join(w.root, 'etc/apt/preferences.d/other'), 'Package: foo\nPin: release o=Other\nPin-Priority: 100\n');
   writeFileSync(join(w.root, 'usr/share/keyrings/other.gpg'), 'OTHER-KEY');
+  if (chain) writeFileSync(join(w.root, 'var/lib/nodus/data/witness_a48d.db'), 'DB');   // the node knows its chain
   writeFileSync(join(w.root, 'etc/nodus.conf'), conf, { mode: 0o600 });
   chmodSync(join(w.root, 'etc/nodus.conf'), 0o600);
   const defaults = {
@@ -470,7 +531,7 @@ const callLines = r => r.calls.split('\n').filter(Boolean);
 // back (the removal test checks that it stays).
 function snapshot(w) {
   const snap = {};
-  const skip = new Set(['calls', 'cutcount', 'cutlog', 'asked']);
+  const skip = new Set(['calls', 'cutcount', 'cutlog', 'asked', 'starts.nodus-core']);
   const walk = (base, top, dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, e.name);
@@ -642,6 +703,22 @@ test('a certificate but the node does not answer behind it: the 8.2 text, entry 
   assert.ok(out.includes('STATE=done'));
 });
 
+test('a certificate, but the node has not reached the network yet: said so, not "the node itself works"; asked once more when the chain comes meanwhile', t => {
+  const w = makeWorld(t, { chain: false, state: { cert_on_start: '', ws_answer: '' } });
+  const r = run(w, NEW_FLOW);
+  assert.equal(r.status, 0, r.out);
+  const out = lines(r.out);
+  assert.ok(out.includes(S(T_CERT)), r.out);
+  assert.ok(out.includes(S(T_NOT_JOINED)) && out.includes(S(T_NOT_JOINED_WHY)), r.out);
+  assert.doesNotMatch(r.out, /The node itself works|does not answer behind/);
+  assert.ok(out.includes('STATE=done'), 'the entry stays: it answers as soon as the node knows its chain');
+  // the chain comes with the last of the five tries: that round failed, the next one answers
+  const w2 = makeWorld(t, { chain: false, state: { cert_on_start: '', ws_answer: '', chain_comes: '5', ws_answer_then: WS_101 } });
+  const r2 = run(w2, NEW_FLOW);
+  assert.ok(lines(r2.out).includes(S(T_WORKS)), r2.out);
+  assert.doesNotMatch(r2.out, /not tested yet|does not answer behind/);
+});
+
 test('an expired certificate file is not a received certificate', t => {
   const w = makeWorld(t, { state: { cert_on_start: '', cert_expired: '', cert_expired_fake: '1' } });
   const r = run(w, NEW_FLOW);
@@ -689,7 +766,7 @@ test('a Caddy older than 2.11.2 (or one that prints nothing): everything is take
     const r = run(w, NEW_FLOW);
     assert.equal(r.status, 0, `${ver}: ${r.out}`);
     assert.match(r.out, /is older than 2\.11\.2/, ver);
-    assert.match(r.calls, /apt-get purge -y caddy/, ver);
+    assert.match(r.calls, /^dpkg --purge caddy$/m, ver);
     assert.match(r.calls, /systemctl unmask caddy\.service/, ver);
     assert.deepEqual(snapshot(w), before, `${ver}: as before`);
   }
@@ -765,6 +842,18 @@ test('existing node that does not start with ws_port: the old settings come back
   assert.equal(callLines(r).filter(c => c === 'systemctl restart nodus-core.service').length, 2);
   assert.doesNotMatch(r.calls, /apt-get|useradd|mask/);
   assert.deepEqual(snapshot(w), before);
+});
+
+test('the entry tried four times in a row, each time in vain: nodus-core is never left switched off by the limit on its starts', t => {
+  const w = makeWorld(t, { state: { die_after_start: '' } });
+  const before = snapshot(w);
+  for (let i = 1; i <= 4; i++) {
+    const r = run(w, EXISTING_FLOW);          // two restarts each: with the entry, and the way back
+    assert.equal(r.status, 0, `${i}: ${r.out}`);
+    assert.ok(lines(r.out).includes(S(T_AS_BEFORE)), `${i}: ${r.out}`);
+    assert.equal(readFileSync(join(w.state, 'unit.nodus-core'), 'utf8'), 'active\n', `${i}`);
+    assert.deepEqual(snapshot(w), before, `${i}: as before`);
+  }
 });
 
 test('existing node, ufw: the question names 443 only; nothing is opened by the question; --open-firewall agrees', t => {
@@ -1096,7 +1185,7 @@ test('the script still has the properties of `curl | sudo bash`: one function ca
   let checked = 0;
   for (const l of web.split('\n')) {
     if (/^\s*#/.test(l) || /^\s*(say|warn)\b/.test(l) || /WEB_ERR=|web_fail /.test(l)) continue;
-    if (/\b(apt-get (update|install|purge)|systemctl (restart|enable|disable|mask|unmask|daemon-reload)|useradd|userdel|ufw (allow|--force))\b/.test(l)) {
+    if (/\b(apt-get (update|install|purge)|dpkg --(purge|configure)|systemctl (restart|enable|disable|mask|unmask|daemon-reload)|useradd|userdel|groupdel|ufw (allow|--force))\b/.test(l)) {
       assert.match(l, /<\/dev\/null/, `reads the script's stdin?  ${l}`);
       checked++;
     }
@@ -1142,8 +1231,51 @@ test('a restart that is owed (journal item core_restart) is carried out by the n
   assert.ok(!has(w, 'var/lib/nodus/web-install.record'), 'the duty left the journal when nodus-core ran again');
 });
 
+test('a run killed while the package caddy was being installed or removed: the next run takes everything back', t => {
+  // the states a killed dpkg leaves: its status, and what of the package's user and group is there then
+  const CUTS = [
+    ['cut in the middle of its files', 'install reinstreq half-installed', []],
+    ['the same, all files there', 'install reinstreq unpacked', []],
+    ['unpacked, its own script did not run yet', 'install ok unpacked', []],
+    ['its own script made the group, not yet the user', 'install ok half-configured', ['group.caddy']],
+    ['its own script made both', 'install ok half-configured', ['group.caddy', 'user.caddy']],
+    ['the removal deleted the user, not yet the group', 'purge ok config-files', ['group.caddy']],
+    ['the package is gone, the group is not', '', ['group.caddy']],
+  ];
+  for (const [name, status, there] of CUTS) {
+    const w = makeWorld(t);
+    const before = snapshot(w);
+    // the setup as far as the package, then the state a killed dpkg leaves
+    const r1 = run(w, `web_rec_write pending-existing
+web_rec_add conf_backup; web_rec_add ws_port; conf_add_ws; web_restart_core
+web_install_caddy; echo "INSTALLED=$?"`);
+    assert.ok(lines(r1.out).includes('INSTALLED=0'), `${name}: ${r1.out}`);
+    for (const f of ['user.caddy', 'group.caddy']) if (!there.includes(f)) rmSync(join(w.state, f));
+    writeFileSync(join(w.state, 'dpkg_interrupted'), '');
+    writeFileSync(join(w.state, 'dpkg_status'), status || 'purge ok config-files');
+    if (!status) assert.equal(run(w, 'dpkg --purge caddy').status, 0);
+    if (status.includes('reinstreq')) {
+      // The package manager does not work this time: said so, nothing is half removed, and what the next try needs
+      // (the journal, the package's source, the block of its service) stays.
+      writeFileSync(join(w.state, 'apt_install_fail'), '');
+      const r0 = run(w, 'web_recover\necho NOT-REACHED');
+      assert.equal(r0.status, 1, r0.out);
+      assert.match(r0.out, /run this script again to finish/);
+      assert.ok(sf(w, 'pkg_caddy') && has(w, 'var/lib/nodus/web-install.record'), r0.out);
+      assert.ok(has(w, 'etc/apt/sources.list.d/nodus-web-caddy.list') && has(w, 'etc/apt/preferences.d/nodus-web-caddy') &&
+        existsSync(KEYRING(w)) && sf(w, 'masked.caddy'), `${name}: ${r0.out}`);
+      rmSync(join(w.state, 'apt_install_fail'));
+    }
+    const r = run(w, 'web_recover\necho RECOVERED');
+    assert.equal(r.status, 0, `${name}: ${r.out}`);
+    assert.ok(lines(r.out).includes('RECOVERED') && lines(r.out).includes(S('Done.')), `${name}: ${r.out}`);
+    assert.deepEqual(snapshot(w), before, `${name}: as before, and the package manager works again`);
+    assert.doesNotMatch(r.calls, /dpkg --configure (-a|--pending)/, `${name}: no other package is configured`);
+  }
+});
+
 test('nodus-core that does not come up after the way back: said plainly, the journal keeps only the restart, later runs go on', t => {
-  const CORE_DOWN = "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again updates the node and starts its services again.";
+  const CORE_DOWN = "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again with --force builds the node again and starts its services.";
   // a setup that was cut off after the settings were changed; nodus-core then fails to start
   const mk = () => {
     const w = makeWorld(t, { conf: CONF_WS, state: { core_wont_start_after_restart: '' } });

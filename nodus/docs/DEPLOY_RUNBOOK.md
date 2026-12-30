@@ -2474,8 +2474,10 @@ paste it back into Connect. `--yes` skips the question. The commands below are u
 
 ```bash
 # on the storage node — its fingerprint (the registry key) and its consent
+# (-s names ANOTHER node, one of the tool's built-in list or one given with --pin: a node refuses a session that is
+# opened with its own key; `consent <code>` above needs no other node, it asks the node's own witness)
 nodus-cli -i /var/lib/nodus/identity whoami
-nodus-cli -s 127.0.0.1 -p 4001 -i /var/lib/nodus/identity storage consent \
+nodus-cli -s <another node> -p 4001 -i /var/lib/nodus/identity storage consent \
     --owner <owner fp, 128 hex> --expiry <height> --out storage-consent.txt
 # hand storage-consent.txt to the owner (it carries no secret)
 
@@ -2485,8 +2487,10 @@ nodus-cli -s <node> -p 4001 storage register --keys <owner key dir> \
 nodus-cli -s <node> -p 4001 storage register --keys <owner key dir> \
     --consent storage-consent.txt --submit <node>:4001
 
-# what the chain says about a node (its own -i, or any node with --fp <hex128>)
-nodus-cli -s 127.0.0.1 -p 4001 -i /var/lib/nodus/identity storage status
+# what the chain says about a node, asked of the node itself (--pin: it is not in the tool's built-in list;
+# no -i /var/lib/nodus/identity: the node refuses its own key)
+FP=$(cat /var/lib/nodus/identity/nodus.fp)
+nodus-cli -s 127.0.0.1 -p 4001 --pin "$FP" storage status --fp "$FP"
 
 # the owner takes the node out
 nodus-cli -s <node> -p 4001 storage exit --keys <owner key dir> --node-fp <node fp> --dry-run
@@ -2504,7 +2508,7 @@ least bond + fee); the chain checks every input.
 
 ```bash
 # on the storage node — the consent names the multisig ADDRESS as owner
-nodus-cli -s 127.0.0.1 -p 4001 -i /var/lib/nodus/identity storage consent \
+nodus-cli -s <another node> -p 4001 -i /var/lib/nodus/identity storage consent \
     --msig owner.desc --expiry <height> --out storage-consent.txt
 
 # anyone with the descriptor: the UNSIGNED v2 export (--keys only opens the session, signs nothing;

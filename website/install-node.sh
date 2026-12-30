@@ -788,6 +788,26 @@ web_listening() {
 web_entry_open() {
     web_core_up && web_listening
 }
+# web_restart_core — restarts nodus-core on purpose. systemd counts every start
+# of the unit, also those somebody asked for, and refuses the fourth within 5
+# minutes (nodus-core.service: StartLimitBurst=3, StartLimitIntervalSec=300,
+# meant for a program that keeps crashing). Each setup and each way back is one
+# start, so an owner who tries the browser entry twice in a row would end with a
+# node that is switched off ("start-limit-hit", seen on real systems on
+# 2026-12-30). reset-failed sets that counter back to zero.
+web_restart_core() {
+    systemctl reset-failed nodus-core.service </dev/null >/dev/null 2>&1 || true
+    systemctl restart nodus-core.service </dev/null || true
+}
+# web_chain_known — the node has the database of its chain. Until then (a new
+# node that has not reached the network yet) nodus-core knows no chain id and
+# closes every client session at its start, so the browser entry cannot answer
+# (nodus/src/server/nodus_inter_session.c, nodus_inter_session_start).
+web_chain_known() {
+    local dir
+    dir=$(conf_string data_path)
+    compgen -G "${dir:-$DATA_DIR}/witness_*.db" >/dev/null
+}
 
 # --- what the service runs ----------------------------------------------------
 # web_unit_text — the unit file at the commit that was downloaded (git show:
@@ -1002,6 +1022,25 @@ web_write_service() {
 }
 
 # --- the way back --------------------------------------------------------------
+# web_purge_caddy — removes the package caddy, whatever state a killed run (a
+# power cut) left it in (seen on real systems on 2026-12-30). dpkg does it and
+# not apt-get, which refuses everything while dpkg is "interrupted".
+# A package that was cut in the middle of its files ("reinstreq") is refused by
+# dpkg too: it does not know yet which files are there. That one is installed
+# again first, from the copy apt had already downloaded. The dpkg --configure
+# before it is meant to fail: it only makes dpkg read in what the killed one had
+# noted, which ends the "interrupted" state; it names caddy, so that no other
+# package of the owner is touched. Returns 1 when caddy could not be removed.
+web_purge_caddy() {
+    case "$(dpkg-query -W -f='${Status}' caddy 2>/dev/null || true)" in
+        *reinstreq*)
+            say "The package caddy was cut off in the middle of its installation. Finishing it, so that it can be removed completely..."
+            DEBIAN_FRONTEND=noninteractive dpkg --configure caddy </dev/null >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends caddy </dev/null || return 1 ;;
+    esac
+    DEBIAN_FRONTEND=noninteractive dpkg --purge caddy </dev/null
+}
+
 # web_undo MODE — takes back every item the journal lists, in the opposite
 # order of adding. MODE setup (a setup that failed or was cut off) also closes
 # the ufw rule this script opened; MODE remove (--remove-web) leaves it and says
@@ -1009,7 +1048,7 @@ web_write_service() {
 # off here is finished by the next one. The certificate folder is not touched.
 # Returns 1, journal kept, when something could not be removed.
 web_undo() {
-    local mode=$1 failed=0 had_owed=0
+    local mode=$1 failed=0 had_owed=0 caddy_left=0
     WEB_CORE_DOWN=0
     [ -f "$WEB_RECORD" ] || return 0
     web_rec_write "undo-$mode"
@@ -1036,7 +1075,7 @@ web_undo() {
     fi
     if web_rec_has core_restart; then
         if unit_enabled nodus-core; then
-            systemctl restart nodus-core.service </dev/null || true
+            web_restart_core
             if web_wait "$WEB_START_WAIT" web_core_up; then
                 web_rec_del core_restart
             else
@@ -1059,15 +1098,30 @@ web_undo() {
         rm -f "${WEB_CADDYFILE:?}"
         rmdir "${WEB_ETC_DIR:?}" 2>/dev/null || true
     fi
-    if web_rec_has caddy_package && dpkg-query -W caddy >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get purge -y caddy </dev/null || failed=1
+    if web_rec_has caddy_package; then
+        if dpkg-query -W caddy >/dev/null 2>&1; then
+            web_purge_caddy || { failed=1; caddy_left=1; }
+        fi
+        # The package makes its group first and its user second, and its purge
+        # deletes the group only together with the user. A run cut between the
+        # two leaves the group alone, and the next setup would take it for
+        # somebody else's Caddy. There was none before (web_caddy_present).
+        if [ "$caddy_left" -eq 0 ] && getent group "$WEB_CADDY_USER" >/dev/null 2>&1 &&
+           ! getent passwd "$WEB_CADDY_USER" >/dev/null 2>&1; then
+            groupdel "$WEB_CADDY_USER" </dev/null || failed=1
+        fi
     fi
-    if web_rec_has caddy_masked; then
-        systemctl unmask caddy.service </dev/null >/dev/null 2>&1 || failed=1
+    # A package that could not be removed keeps what the next try needs: the
+    # source it is finished from (without it apt-get would also refuse every
+    # other installation of the owner) and the block of its service.
+    if [ "$caddy_left" -eq 0 ]; then
+        if web_rec_has caddy_masked; then
+            systemctl unmask caddy.service </dev/null >/dev/null 2>&1 || failed=1
+        fi
+        if web_rec_has apt_pin; then rm -f "${WEB_APT_PIN:?}"; fi
+        if web_rec_has apt_source; then rm -f "${WEB_APT_LIST:?}"; fi
+        if web_rec_has apt_key; then rm -f "${WEB_KEYRING:?}"; fi
     fi
-    if web_rec_has apt_pin; then rm -f "${WEB_APT_PIN:?}"; fi
-    if web_rec_has apt_source; then rm -f "${WEB_APT_LIST:?}"; fi
-    if web_rec_has apt_key; then rm -f "${WEB_KEYRING:?}"; fi
     if web_rec_has user && getent passwd "$WEB_USER" >/dev/null 2>&1; then
         # The certificate folder is kept, with the private key of the
         # certificate and of its account. Its files belong to the user that is
@@ -1110,7 +1164,7 @@ web_undo() {
 # web_core_down_text — said instead of "the node works" when nodus-core is not
 # running after a way back.
 web_core_down_text() {
-    printf "%s" "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again updates the node and starts its services again."
+    printf "%s" "The node's service (nodus-core) is not running. Look at: journalctl -u nodus-core -n 50. Running this script again with --force builds the node again and starts its services."
 }
 
 # web_fail MESSAGE — a step of the setup failed: say why, take everything
@@ -1247,7 +1301,7 @@ web_setup() {
         web_rec_add ws_port
         conf_add_ws || { web_fail "The node's settings could not be changed."; return 0; }
         say "Restarting nodus-core with the browser entry switched on..."
-        systemctl restart nodus-core.service </dev/null || true
+        web_restart_core
     fi
     if ! web_wait "$WEB_START_WAIT" web_entry_open; then
         web_fail "The node did not start with the browser entry switched on (nodus-core must run and 127.0.0.1:$WEB_PORT must be open within $WEB_START_WAIT seconds). Its old settings were put back."
@@ -1273,7 +1327,7 @@ web_setup() {
     # kept on purpose. Only a certificate that arrives after nodus-web was
     # started in THIS run (newer than the stamp) shows that port 443 is open
     # to the internet; an older one is reported as such.
-    local old_cert=0 fresh_cert=0 stamp started
+    local old_cert=0 fresh_cert=0 known=0 answers=0 stamp started
     if web_cert_ok "$ip"; then old_cert=1; fi
     stamp=$(mktemp) || { web_fail "A scratch file could not be made."; return 0; }
     printf -v started '%(%s)T' -1
@@ -1292,8 +1346,20 @@ web_setup() {
             say "Certificate: still valid from an earlier setup. Whether port 443 is open to the internet was not tested this time."
             say "If your provider has a firewall page, open TCP 443 there. At home, forward port 443 in the router."
         fi
+        # A new node may learn its chain while the check runs: then it is asked
+        # once more. What is said below rests on what was known when it was asked.
+        if web_chain_known; then known=1; fi
         if web_local_check "$ip"; then
+            answers=1
+        elif [ "$known" -eq 0 ] && web_chain_known; then
+            known=1
+            if web_local_check "$ip"; then answers=1; fi
+        fi
+        if [ "$answers" -eq 1 ]; then
             say "Entry: the node answers. Wallets in a browser can now reach it."
+        elif [ "$known" -eq 0 ]; then
+            say "Entry: not tested yet. The node has not reached the network yet, and until then it cannot answer wallets. It keeps trying by itself."
+            say "If 'sudo nodus-cli status' still shows no height for this node after 10 minutes, there are two usual reasons: another Nodus node already runs behind the same internet address (every node takes only one connection from an address), or this server is not allowed to open connections to TCP 4004."
         else
             say "Entry: the node does not answer behind the certificate. Wallets in a browser cannot use it yet. The node itself works."
             say "Where to look: journalctl -u nodus-core -n 50 and journalctl -u nodus-web -n 50"
@@ -1864,11 +1930,8 @@ It now downloads the whole chain. This takes a while. To watch it:
   sudo nodus-cli status
 It shows the whole node on one screen; under "Chain", "behind by" is how
 many blocks it still lacks against the network (OK at 2 or less).
-Or compare the first line of
-  nodus-cli -s 127.0.0.1 ruleset-info     (tip=<height>)
-with the latest block on https://scan.nodusnetwork.io
 
-When the two are close, register the node:
+When it says OK there, register the node:
   1. Open https://connect.nodusnetwork.io with the wallet that will own it.
   2. Go to More -> Nodus -> "Become a storage node" (bond 100,000 NODUS)
      or "Become a witness" (bond 2,000,000 NODUS or more).
