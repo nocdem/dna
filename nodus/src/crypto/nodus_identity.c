@@ -11,7 +11,9 @@
 #include "crypto/sign/qgp_dilithium.h"
 #include "crypto/enc/qgp_kyber.h"
 #include "crypto/enc/qgp_mlkem.h"
+#ifndef QGP_NO_KYBER_R3
 #include "crypto/enc/kyber_r3_legacy.h"
+#endif
 #include "crypto/enc/kem/fips202.h"   /* D10 (N1 delta 1): shake256() for the
                                         * ML-KEM identity seed, same shape as
                                         * seed_derivation.c:86-102 */
@@ -23,6 +25,10 @@
 #include <stdlib.h>
 
 #define LOG_TAG "NODUS_IDENTITY"
+
+/* QGP_NO_KYBER_R3 (the wallet modules): this file makes, loads and saves no
+ * round-3 Kyber key. has_kyber stays false and kyber_pk / kyber_sk stay zero.
+ * Without the switch the file behaves as it always did. */
 
 #ifdef _WIN32
 #include <io.h>
@@ -221,6 +227,7 @@ int nodus_identity_from_seed(const uint8_t *seed, nodus_identity_t *id_out) {
     if (rc != 0)
         return -1;
 
+#ifndef QGP_NO_KYBER_R3
     /* Derive Kyber1024 keypair from seed via HKDF */
     uint8_t kyber_seed[64];
     static const uint8_t hkdf_salt[] = "nodus-kyber-v1";
@@ -238,6 +245,7 @@ int nodus_identity_from_seed(const uint8_t *seed, nodus_identity_t *id_out) {
         return -1;
 
     id_out->has_kyber = true;
+#endif
 
     /* Faz 1 KEM migration (docs/plans/decisions/2026-09-23-kem-mlkem-
      * migration.md, K3 — amended 2026-09-23, N1 delta 1 D10, operator
@@ -285,12 +293,14 @@ int nodus_identity_generate(nodus_identity_t *id_out) {
     if (rc != 0)
         return -1;
 
+#ifndef QGP_NO_KYBER_R3
     /* Random Kyber round-3 keypair (legacy — backward compat) */
     rc = qgp_kem1024_keypair(id_out->kyber_pk, id_out->kyber_sk);
     if (rc != 0)
         return -1;
 
     id_out->has_kyber = true;
+#endif
 
     /* Faz 1 KEM migration: random ML-KEM-1024 keypair (no seed involved —
      * unrelated to the SHAKE256 seed derivation in
@@ -342,6 +352,7 @@ int nodus_identity_save(const nodus_identity_t *id, const char *path) {
     fprintf(f, "%s\n", id->fingerprint);
     fclose(f);
 
+#ifndef QGP_NO_KYBER_R3
     /* Write Kyber keypair (if available) */
     if (id->has_kyber) {
         snprintf(filepath, sizeof(filepath), "%s/nodus.kyber_pk", path);
@@ -358,6 +369,7 @@ int nodus_identity_save(const nodus_identity_t *id, const char *path) {
                                        NODUS_KYBER_SK_BYTES, 0600) != 0)
             return -1;
     }
+#endif /* QGP_NO_KYBER_R3 */
 
     /* Write ML-KEM-1024 keypair (Faz 1 KEM migration, if available) */
     if (id->has_mlkem) {
@@ -418,6 +430,7 @@ int nodus_identity_load(const char *path, nodus_identity_t *id_out) {
     if (rc != 0)
         goto fail;
 
+#ifndef QGP_NO_KYBER_R3
     /* Load Kyber keypair, or auto-generate if missing (migration from pre-Kyber identity) */
     snprintf(filepath, sizeof(filepath), "%s/nodus.kyber_pk", path);
     f = fopen(filepath, "rb");
@@ -443,6 +456,7 @@ int nodus_identity_load(const char *path, nodus_identity_t *id_out) {
             nodus_identity_save(id_out, path);
         }
     }
+#endif /* QGP_NO_KYBER_R3 */
 
     /* Load ML-KEM-1024 keypair (Faz 1 KEM migration), or auto-generate if
      * missing (migration from a pre-Faz-1 identity — same pattern as the
@@ -607,12 +621,14 @@ int nodus_identity_load_readonly(const char *path, nodus_identity_t *id_out) {
         goto fail;
     }
 
+#ifndef QGP_NO_KYBER_R3
     if (identity_read_file_exact(path, "nodus.kyber_pk", id_out->kyber_pk,
                                  NODUS_KYBER_PK_BYTES) != 0 ||
         identity_read_file_exact(path, "nodus.kyber_sk", id_out->kyber_sk,
                                  NODUS_KYBER_SK_BYTES) != 0)
         goto fail;
     id_out->has_kyber = true;
+#endif
 
     if (identity_read_file_exact(path, "nodus.mlkem_pk", id_out->mlkem_pk,
                                  NODUS_MLKEM_PK_BYTES) != 0 ||

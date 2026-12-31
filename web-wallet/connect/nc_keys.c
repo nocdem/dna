@@ -11,7 +11,6 @@
 #include "nc_core.h"
 
 #include "crypto/key/bip39/bip39.h"
-#include "crypto/enc/kyber_r3_legacy.h"
 #include "crypto/utils/qgp_log.h"
 #include "crypto/nodus_identity.h"
 
@@ -41,9 +40,8 @@ int nc_keys_from_words(const char *words, nc_keys_t *out) {
     if (nodus_identity_from_seed(signing_seed, &out->id) != 0) goto done;
     memcpy(out->fp, out->id.fingerprint, NC_FP_HEX_LEN);
     out->fp[NC_FP_HEX_LEN] = '\0';
-    /* round-3 Kyber1024 from the encryption seed (keygen.c:217). */
-    if (kyber_r3_keypair_derand(out->kyber_pk, out->kyber_sk,
-                                encryption_seed) != 0) goto done;
+    /* The round-3 Kyber1024 key the app derives from the encryption seed
+     * (keygen.c:217) is not made: Nodus Connect has no round-3 path. */
     /* ML-KEM-1024 from the master seed (keygen.c:288-289). */
     if (qgp_derive_mlkem1024_coins(master_seed, mlkem_coins) != 0) goto done;
     if (qgp_mlkem1024_keypair_derand(out->mlkem_pk, out->mlkem_sk,

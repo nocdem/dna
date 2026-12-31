@@ -67,8 +67,6 @@ extern "C" {
 
 #define NC_FP_HEX_LEN     128
 #define NC_SALT_LEN       32
-#define NC_KYBER_PK_LEN   1568
-#define NC_KYBER_SK_LEN   3168
 
 /* The literal the frozen app sends as the message of a reciprocal request
  * and auto-approves on (messenger/src/api/engine/dna_engine_contacts.c
@@ -82,21 +80,20 @@ typedef struct {
     nodus_identity_t id;                          /* ML-DSA-87 = messaging
                                                    * identity = session key */
     char     fp[NC_FP_HEX_LEN + 1];               /* SHA3-512(pk), hex     */
-    uint8_t  kyber_pk[NC_KYBER_PK_LEN];           /* round-3 Kyber1024     */
-    uint8_t  kyber_sk[NC_KYBER_SK_LEN];
     uint8_t  mlkem_pk[QGP_MLKEM1024_PUBLICKEYBYTES];
     uint8_t  mlkem_sk[QGP_MLKEM1024_SECRETKEYBYTES];
 } nc_keys_t;
 
 /**
- * 24 (or 12..24) BIP39 words -> every key the frozen app derives, byte for
- * byte: qgp_derive_seeds_with_master(words, "") (passphrase "" as
- * messenger/messenger/init.c:122 and cli_commands.c:382), then
- * nodus_identity_from_seed(signing seed) (init.c:120-134 ->
- * nodus_identity.c:195), kyber_r3_keypair_derand(encryption seed)
- * (keygen.c:217), qgp_derive_mlkem1024_coins(master) +
- * qgp_mlkem1024_keypair_derand (keygen.c:288-289). Every intermediate seed
- * is wiped. 0 / -1.
+ * 24 (or 12..24) BIP39 words -> the keys Nodus Connect uses, byte for byte
+ * the same as the frozen app derives them: qgp_derive_seeds_with_master(words,
+ * "") (passphrase "" as messenger/messenger/init.c:122 and
+ * cli_commands.c:382), then nodus_identity_from_seed(signing seed)
+ * (init.c:120-134 -> nodus_identity.c:195), qgp_derive_mlkem1024_coins(master)
+ * + qgp_mlkem1024_keypair_derand (keygen.c:288-289). The round-3 Kyber1024
+ * key of the app (from the encryption seed) is not derived: Nodus Connect has
+ * no round-3 path (decision 2026-12-31-connect-mlkem-only.md). Every
+ * intermediate seed is wiped. 0 / -1.
  */
 int  nc_keys_from_words(const char *words, nc_keys_t *out);
 void nc_keys_wipe(nc_keys_t *k);
@@ -475,7 +472,6 @@ int nc_fp_parse(const char *hex, nodus_key_t *out);
 typedef struct {
     char    fp[NC_FP_HEX_LEN + 1];
     uint8_t dsa_pk[QGP_DSA87_PUBLICKEYBYTES];
-    uint8_t kyber_pk[NC_KYBER_PK_LEN];
     uint8_t mlkem_pk[QGP_MLKEM1024_PUBLICKEYBYTES];
     bool    has_mlkem;
 } nc_peer_t;
@@ -638,6 +634,12 @@ int nc_request_test_seal_plain(const nc_keys_t *keys, const char *recipient_fp,
  * The three request calls below return NC_OK for every decided status and
  * say what happened in nc_req_result_t. */
 #define NC_ERR_NOT_STORED  -5
+
+/* nc_outbox_build / nc_outbox_publish: the person has no usable ML-KEM-1024
+ * key in the verified profile held for them. Nothing is built or sent;
+ * Nodus Connect has no round-3 Kyber path (decision
+ * 2026-12-31-connect-mlkem-only.md). */
+#define NC_ERR_NO_KEY      -6
 
 /* What a request call did (plan 4.2, 4.4). */
 typedef enum {
@@ -937,6 +939,11 @@ typedef struct {
     uint64_t      timestamp;   /* the list's JSON timestamp                 */
     uint64_t      seq;         /* the record's sequence number (FOUND)      */
     uint64_t      end;         /* the record's end time (FOUND), 0 = none   */
+    bool          old_format;  /* FOUND: the record is valid and its Seal says
+                                * method 2 (round-3 Kyber). Recognised, never
+                                * opened: no items, count 0. nc_contactlist_add
+                                * then writes the contacts it is given in the
+                                * new format                                 */
 } nc_contactlist_t;
 
 void nc_contactlist_clear(nc_contactlist_t *l);
@@ -944,19 +951,21 @@ void nc_contactlist_clear(nc_contactlist_t *l);
 /**
  * Read the own list: one dget of the OWNED record (nc_addr_contactlist), then
  * what dht_contactlist_fetch does: dht_contactlist_blob_parse,
- * dna_decrypt_message_raw with the own round-3 key, sender fingerprint 64
- * bytes + dna_verify_seal_authorship under the own ML-DSA key,
- * dht_contactlist_deserialize_from_json. A value that passes R0 but fails
- * any of these is UNREADABLE(BAD_RECORD). `seq` and `end` are the record's
- * (FOUND only).
+ * dna_decrypt_message_raw_alg with the own ML-KEM-1024 key (method 3 only),
+ * sender fingerprint 64 bytes + dna_verify_seal_authorship under the own
+ * ML-DSA key, dht_contactlist_deserialize_from_json. A value that passes R0
+ * but fails any of these is UNREADABLE(BAD_RECORD). A record whose blob
+ * parses and whose Seal header says method 2 is FOUND with `old_format` set,
+ * no items, and is never opened (the rule nc_salt.c applies to its old
+ * packet). `seq` and `end` are the record's (FOUND only).
  */
 void nc_contactlist_read(const nc_ctx_t *ctx, nc_contactlist_t *out);
 
 /**
  * The value the app publishes for `items` (dht_contactlist_publish):
  * dht_contactlist_serialize_to_json(own fp, ...), ML-DSA-87 over the JSON,
- * dna_encrypt_message_raw to the own round-3 key (self-seal, Seal
- * timestamp = `timestamp`), dht_contactlist_blob_encode with expiry =
+ * dna_encrypt_message_raw_alg, method 3, to the own ML-KEM-1024 key
+ * (self-seal, Seal timestamp = `timestamp`), dht_contactlist_blob_encode with expiry =
  * timestamp + DHT_CONTACTLIST_DEFAULT_TTL (the app passes ttl 0). The bytes
  * are decoded back with the read path before they are returned. *out
  * malloc'd.
@@ -1012,6 +1021,10 @@ typedef struct {
  * be 128 lowercase hex, no duplicates within `add`; n_add >= 1, or 0 with
  * ctx->renew_list (a device without contacts renews the list as it is).
  * ctx->store_again: stored also when nothing is new.
+ * A list read with `old_format` counts as a change: the union (the contacts
+ * given; the old list is not opened) is written in the new format, numbered
+ * above the record read, even when nothing else changed. n_add == 0 without
+ * ctx->renew_list still writes nothing.
  */
 int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
                        size_t n_add, nc_list_result_t *res);
@@ -1031,10 +1044,11 @@ typedef struct {
  * The whole day blob for one recipient, as messenger_flush_recipient_outbox
  * (messages.c:334-570) builds it: each message re-sealed with the
  * 2-recipient Seal (sender entry first, recipient second) and its original
- * timestamp; algorithm all-or-nothing — ML-KEM-1024 only when BOTH this
- * identity and the peer's record carry an ML-KEM key, else round-3 Kyber
- * (:411-446); seq = local id, expiry = timestamp + DNA_DM_OUTBOX_TTL;
- * dht_serialize_messages. `alg_out` (nullable) = 2 or 3.
+ * timestamp; ML-KEM-1024 (method 3) only. A peer whose verified record has no
+ * ML-KEM key (peer->has_mlkem false): NC_ERR_NO_KEY, nothing is built (there
+ * is no round-3 path; decision 2026-12-31-connect-mlkem-only.md);
+ * seq = local id, expiry = timestamp + DNA_DM_OUTBOX_TTL;
+ * dht_serialize_messages. `alg_out` (nullable) = 3.
  */
 int nc_outbox_build(const nc_keys_t *keys, const nc_peer_t *peer,
                     const nc_outmsg_t *msgs, size_t n,
@@ -1121,8 +1135,8 @@ int nc_plaintext_kind(const uint8_t *pt, size_t len);
  * (out->unchanged, no items) — the app's blob hash cache,
  * dht_dm_outbox.c:30-80, except that the CALLER keeps the hash and passes
  * it only after storing that bucket's messages. Otherwise codec
- * deserialize, then per message dna_decrypt_message_raw_alg (own round-3 +
- * ML-KEM secret) and the authorship gate of messenger_transport.c:645-716:
+ * deserialize, then per message dna_decrypt_message_raw_alg (own ML-KEM
+ * secret only: a message of method 2 does not open and is dropped) and the authorship gate of messenger_transport.c:645-716:
  * the Seal's claimed sender must be the peer and dna_verify_seal_authorship
  * must pass under the peer's verified ML-DSA key; anything else is dropped.
  * An authentic message that is not chat text (nc_plaintext_is_chat) is

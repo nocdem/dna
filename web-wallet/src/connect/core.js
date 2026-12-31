@@ -102,9 +102,11 @@
 //     'wait' (nothing written; keep the local salt, retry later) | 'failed'.
 //     An EMPTY read publishes the local salt for every identity (W-04).
 //     Store `salt` unless status is 'wait'. Needs profileGet(fp) first.
-//   core.contactsGet() -> { outcome, why, invalid, timestamp,
+//   core.contactsGet() -> { outcome, why, invalid, timestamp, old_format,
 //     contacts: [{ fp, salt | null }] }   the own list; 'empty' is NOT proof
-//     of absence
+//     of absence. `old_format` true: the list is valid but was written with
+//     the old method (round-3 Kyber); it is never opened, `contacts` is empty,
+//     and the next contactsAdd writes the new format (connect/nc_core.h)
 //   core.contactsAdd([{ fp, salt? }], { firstOk }?) -> { status, outcome, why, created,
 //     countBefore, countAfter, saltKept, putRc, put, readSeq }   MERGE ONLY
 //     into the list read in the same call: status 'published' | 'unchanged'
@@ -121,7 +123,9 @@
 //   core.dayToday() -> '<unix day>'             synchronous
 //   core.outboxPublish(fp, saltHex, [{ seq, ts, text }]) -> { day, alg, count }
 //     one 1:1 message send: the WHOLE pending set for that contact for today
-//     (the blob replaces the previous one); needs profileGet(fp) first.
+//     (the blob replaces the previous one); needs profileGet(fp) first. alg is
+//     always 3 (ML-KEM-1024). A person whose profile has no ML-KEM key: the
+//     call fails with NO_KEY_SEND_TEXT (ui/text.js), nothing is built or sent.
 //   core.outboxFetchDay(fp, saltHex, day?, skipBlob?) -> { outcome, why, day,
 //     blob, unchanged, dropped, other, messages: [{ seq, senderTs, text, kind }] }
 //     kind (web 0.1.89): 'chat' | 'reaction' | 'delete' | 'transfer' (0.1.90) (nc_plaintext_kind)

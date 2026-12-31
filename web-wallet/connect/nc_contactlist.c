@@ -7,13 +7,19 @@
  *                                         the CLST blob (encode / parse,
  *                                         moved out of dht_contactlist.c
  *                                         by NC-1b)
- *   messenger/dna_api.c                  self-Seal (dna_encrypt_message_raw
- *                                         = round-3 Kyber), decode,
+ *   messenger/dna_api.c                  self-Seal (dna_encrypt_message_raw_alg,
+ *                                         method 3 = ML-KEM-1024), decode,
  *                                         authorship
  * What is new here is only the orchestration: read in the same call as the
  * write, merge-only (never fewer entries; the desktop defect of an empty
  * local list overwriting the DHT list, messenger/BUGS.md:38, is not
  * carried), and the Q1 gate for the first list.
+ *
+ * Nodus Connect has no round-3 Kyber path (decision
+ * 2026-12-31-connect-mlkem-only.md): the list is written with method 3 and
+ * opened with method 3 only. A valid record whose Seal header says method 2
+ * is recognised (nc_contactlist_t old_format) and never opened; the contacts
+ * of the device are written again in the new format by nc_contactlist_add.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -25,6 +31,7 @@
 #include "dht/client/dht_contactlist.h"
 #include "dna_api.h"
 #include "crypto/utils/qgp_log.h"
+#include "crypto/utils/qgp_types.h"
 #include "crypto/nodus_identity.h"
 
 #include <stdio.h>
@@ -32,6 +39,20 @@
 #include <string.h>
 
 #define LOG_TAG "NC_CLIST"
+
+/* The Seal header (dna_api.c dna_enc_header_t, packed): magic[8], version,
+ * enc_key_type, recipient_count, message_type, encrypted_size[4],
+ * signature_size[4] = 20 bytes. Byte 9 is the method of the Seal: 2 = round-3
+ * Kyber1024, 3 = ML-KEM-1024. Only the magic and that byte are read here. */
+#define SEAL_HEADER_LEN 20
+#define SEAL_METHOD_AT   9
+
+/* true: `enc` is a Seal whose header says method 2. It is only recognised,
+ * never opened. */
+static bool seal_is_old_method(const uint8_t *enc, size_t len) {
+    return len >= SEAL_HEADER_LEN && memcmp(enc, "PQSIGENC", 8) == 0 &&
+           enc[SEAL_METHOD_AT] == (uint8_t)QGP_KEY_TYPE_KEM1024;
+}
 
 /* The list is the OWNED record of the table K2 label "contactlist"
  * (nc_addr_contactlist, plan 7.3). */
@@ -47,6 +68,7 @@ void nc_contactlist_clear(nc_contactlist_t *l) {
     l->count = 0;
     l->invalid = 0;
     l->timestamp = 0;
+    l->old_format = false;
 }
 
 static void free_parsed(char **contacts, uint8_t **salts, size_t count) {
@@ -59,22 +81,30 @@ static void free_parsed(char **contacts, uint8_t **salts, size_t count) {
 }
 
 /* dht_contactlist_fetch steps 3-6 on `blob`, keys = the own identity.
- * 0 and `out` filled (items, count, invalid, timestamp), or -1. */
+ * 0 and `out` filled (items, count, invalid, timestamp); 1 when the blob
+ * parses and its Seal says method 2 (out->old_format set, nothing opened);
+ * or -1. */
 static int decode_blob(const nc_keys_t *keys, const uint8_t *blob, size_t len,
                        nc_contactlist_t *out) {
     const uint8_t *enc = NULL;
     uint32_t enc_len = 0;
     if (dht_contactlist_blob_parse(blob, len, NULL, NULL, &enc, &enc_len) != 0)
         return -1;
+    if (seal_is_old_method(enc, enc_len)) {
+        out->old_format = true;
+        return 1;
+    }
 
     dna_context_t *dctx = dna_context_new();
     if (!dctx) return -1;
     uint8_t *pt = NULL, *sender = NULL, *sig = NULL;
     size_t pt_len = 0, sender_len = 0, sig_len = 0;
     uint64_t seal_ts = 0;
-    dna_error_t drc = dna_decrypt_message_raw(dctx, enc, enc_len, keys->kyber_sk,
-                                              &pt, &pt_len, &sender, &sender_len,
-                                              &sig, &sig_len, &seal_ts);
+    /* method 3 only: no round-3 key is passed (a method 2 Seal is refused) */
+    dna_error_t drc = dna_decrypt_message_raw_alg(dctx, enc, enc_len, NULL,
+                                                  keys->mlkem_sk,
+                                                  &pt, &pt_len, &sender, &sender_len,
+                                                  &sig, &sig_len, &seal_ts);
     dna_context_free(dctx);
     int rc = -1;
     char *json = NULL;
@@ -140,6 +170,12 @@ void nc_contactlist_read(const nc_ctx_t *ctx, nc_contactlist_t *out) {
     out->end = v->end;
     int rc = decode_blob(ctx->keys, v->data, v->data_len, out);
     nc_read_clear(&out->read);
+    if (rc == 1) {
+        /* old method: recognised, not opened. FOUND with no items, seq and
+         * end of the record filled; the caller writes the new format. */
+        out->read.outcome = NC_FOUND;
+        return;
+    }
     if (rc != 0) {
         free(out->items);
         out->items = NULL;
@@ -186,9 +222,11 @@ int nc_contactlist_build(const nc_keys_t *keys, const nc_contact_t *items,
         goto done;
     dctx = dna_context_new();
     if (!dctx) goto done;
-    erc = dna_encrypt_message_raw(dctx, (const uint8_t *)json, json_len,
-                                  keys->kyber_pk, keys->id.pk.bytes,
-                                  keys->id.sk.bytes, timestamp, &enc, &enc_len);
+    erc = dna_encrypt_message_raw_alg(dctx, (const uint8_t *)json, json_len,
+                                      keys->mlkem_pk, keys->id.pk.bytes,
+                                      keys->id.sk.bytes, timestamp,
+                                      (uint8_t)QGP_KEY_TYPE_MLKEM1024,
+                                      &enc, &enc_len);
     dna_context_free(dctx);
     if (erc != DNA_OK) goto done;
     if (dht_contactlist_blob_encode(timestamp, timestamp + DHT_CONTACTLIST_DEFAULT_TTL,
@@ -273,7 +311,9 @@ static int add_once(const nc_ctx_t *ctx, const nc_contact_t *add, size_t n_add,
     nc_contact_t *merged = calloc(cap ? cap : 1, sizeof(*merged));
     if (!merged) { nc_contactlist_clear(&cur); return NC_ERR_INTERNAL; }
     size_t n = 0;
-    bool changed = res->created || ctx->store_again ||
+    /* an old-format list is never opened: writing the new format is a change
+     * whatever else there is */
+    bool changed = res->created || ctx->store_again || cur.old_format ||
                    (ctx->renew_list && cur.end != 0);
     for (size_t i = 0; i < cur.count; i++) merged[n++] = cur.items[i];
     for (size_t i = 0; i < n_add; i++) {

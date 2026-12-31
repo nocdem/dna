@@ -129,7 +129,9 @@ int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
         memset(peer_out, 0, sizeof(*peer_out));
         memcpy(peer_out->fp, fp, NC_FP_HEX_LEN);
         memcpy(peer_out->dsa_pk, id->dilithium_pubkey, sizeof(peer_out->dsa_pk));
-        memcpy(peer_out->kyber_pk, id->kyber_pubkey, sizeof(peer_out->kyber_pk));
+        /* id->kyber_pubkey (a record written by an older version may carry a
+         * round-3 key there) is checked as part of the signed record and never
+         * used: Nodus Connect has no round-3 path. */
         if (id->has_mlkem_pubkey) {
             memcpy(peer_out->mlkem_pk, id->mlkem_pubkey,
                    sizeof(peer_out->mlkem_pk));
@@ -265,7 +267,6 @@ int nc_profile_publish(const nc_ctx_t *ctx, const char *patch_json,
             memcpy(id->fingerprint, keys->fp, NC_FP_HEX_LEN);
             memcpy(id->dilithium_pubkey, keys->id.pk.bytes,
                    sizeof(id->dilithium_pubkey));
-            memcpy(id->kyber_pubkey, keys->kyber_pk, sizeof(id->kyber_pubkey));
             res->created = true;
         } else if (res->read.outcome != NC_FOUND) {
             /* EMPTY for a restored identity, or UNREADABLE: no write (Q1, S3). */
@@ -301,6 +302,13 @@ int nc_profile_publish(const nc_ctx_t *ctx, const char *patch_json,
         nc_read_clear(&res->read);
         res->read.outcome = res->created ? NC_EMPTY : NC_FOUND;
 
+        /* kyber_pubkey is written as zero bytes, first record and later ones
+         * alike: no round-3 key is published. The field stays in the JSON
+         * (identity_to_json_internal always writes it), inside the signed
+         * part, so 0.1.184 to 0.1.186 and the older apps, which verify by
+         * writing the JSON again, still verify the record. A real old key
+         * read from the record being replaced is dropped here. */
+        memset(id->kyber_pubkey, 0, sizeof(id->kyber_pubkey));
         /* mlkem_pubkey sits outside the signed part (dna_profile.c
          * identity_to_json_internal; keyserver_profiles.c:121-124). */
         memcpy(id->mlkem_pubkey, keys->mlkem_pk, sizeof(id->mlkem_pubkey));

@@ -175,8 +175,10 @@ sources=(
   $root/shared/crypto/sign/dsa/reduce.c
   $root/shared/crypto/sign/dsa/fips202.c
   $root/shared/crypto/sign/dsa/symmetric-shake.c
-  $root/shared/crypto/enc/qgp_kyber.c
-  $root/shared/crypto/enc/kyber_r3_legacy.c
+  # no qgp_kyber.c / kyber_r3_legacy.c: no round-3 Kyber code in a wallet
+  # module (decision 2026-12-31-connect-mlkem-only.md); nodus_client.c and
+  # nodus_identity.c are compiled with -DQGP_NO_KYBER_R3 and no_round3_symbols
+  # checks the objects.
   $root/shared/crypto/enc/qgp_mlkem.c
   $root/shared/crypto/enc/kem/cbd.c
   $root/shared/crypto/enc/kem/fips202.c
@@ -247,6 +249,19 @@ no_test_entries() {
   fi
 }
 
+# The shipped objects define or reference no round-3 Kyber symbol
+# (qgp_kem1024_* or kyber_r3_*). Reads the table no_test_entries wrote
+# ($work/symbols; nl_step must be in it, or the table was not read).
+no_round3_symbols() {
+  local syms="$work/symbols" found
+  grep -qE ' T nl_step$' "$syms" || {
+    echo "build-nodus-light-wasm: the symbols of the shipped objects could not be read" >&2; exit 1; }
+  if found="$(grep -E ' (qgp_kem1024_|kyber_r3_)[A-Za-z0-9_]*$' "$syms")"; then
+    echo "build-nodus-light-wasm: a round-3 Kyber symbol is in the shipped objects:" >&2
+    echo "$found" >&2; exit 1
+  fi
+}
+
 echo "sources compiled (${#sources[@]}):"
 for src in "${sources[@]}"; do echo "  $src"; done
 
@@ -266,7 +281,7 @@ compile_all() {
     # headers) requires the build to name the software; this module writes no
     # state file, the name is the module's.
     "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
-      "${extra[@]}" -D"$define" -DCMT_SOFTWARE_VERSION='"nodus-light-wasm"' \
+      "${extra[@]}" -D"$define" -DQGP_NO_KYBER_R3 -DCMT_SOFTWARE_VERSION='"nodus-light-wasm"' \
       -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include \
       -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" \
       "$src" -o "$obj"
@@ -307,6 +322,7 @@ for (const f of process.argv.slice(1)) {
 if [ "$mode" = release ]; then
   compile_all NODUS_LIGHT_RELEASE
   no_test_entries "${objects[@]}"
+  no_round3_symbols
   # emcc names the .wasm after the output's base name and the glue loads it by
   # that name: link as light.js (glue + light.wasm) in the work folder, then
   # install the glue as light-module.js, which src/nodus/light.js imports.

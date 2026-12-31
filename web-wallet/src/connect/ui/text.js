@@ -764,6 +764,17 @@ export function putFailureText(put) {
   }
   return 'Could not store this on the network right now. Nothing was lost; it stays on this device and will be tried again.';
 }
+// A 1:1 message to a person whose account has no ML-KEM-1024 key: the module
+// builds and sends nothing (there is no round-3 Kyber path, decision
+// 2026-12-31-connect-mlkem-only.md) and says so in these words, the ones of
+// connect/nc_wasm.c NC_NO_KEY_SEND_TEXT (test/connect-ui.test.js compares the
+// two). The message stays on this device and is tried again by the check.
+export const NO_KEY_SEND_TEXT = 'This person has to open Nodus Connect once with a current version before they can get your messages. Nothing was sent. The message stays on this device.';
+export const isNoKeyError = error => String(error?.message || '') === NO_KEY_SEND_TEXT;
+// What the composer says when a message could not be published right now.
+export function sendFailureText(error) {
+  return isNoKeyError(error) ? NO_KEY_SEND_TEXT : 'Not sent yet. It is tried again automatically.';
+}
 // Remembers that the own record of `kind` exists on the network (read
 // found, or written). True when the state changed (the caller saves it).
 export function markOwnRecordSeen(state, kind, nowSec) {

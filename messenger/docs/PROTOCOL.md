@@ -97,6 +97,15 @@ All protocols use NIST Category 5 post-quantum cryptography.
 > ENCAPSULATION removed; Faz 3 = round-3 DECAPSULATION removed). Faz 2/3 have not
 > shipped — round-3 remains fully readable and remains the fallback for any peer
 > who has not migrated.
+>
+> **Nodus Connect (the browser wallet, the extension and the Connect site) has no
+> round-3 path** (`docs/plans/decisions/2026-12-31-connect-mlkem-only.md`): it
+> seals with method 3 only, builds nothing for a person without an ML-KEM key,
+> opens method 3 only (a Seal of method 2 is recognised and never opened), and
+> its modules are compiled with `QGP_NO_KYBER_R3`, so `dna_api.c`,
+> `seal_multi_codec.c` and the nodus client carry no round-3 call. The sender
+> rule above stays as written for the messenger library and the app; nothing in
+> this document about the old library changes.
 
 ---
 

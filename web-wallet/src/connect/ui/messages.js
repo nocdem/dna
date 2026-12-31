@@ -55,7 +55,7 @@ import {
   updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
   contactLine, roundDoneLine,
   acceptedSalt, responseAnswers, oldFormatShown, OLD_FORMAT_REQUESTS_TEXT, OLD_FORMAT_OWN_TEXT,
-  UNSAVED_SUMMARY_TEXT, unsavedNoteText
+  UNSAVED_SUMMARY_TEXT, unsavedNoteText, sendFailureText, isNoKeyError
 } from './text.js';
 import { el, untrusted, untrustedLinked, button, website, fillAvatar } from './dom.js';
 import {
@@ -881,7 +881,12 @@ async function mergeContactList(gen) {
   const ended = rememberOwnEnd(state, 'list', list.end);
   const merged = mergeListedContacts(state, list.contacts, ownFp);
   // Contacts of this device that the list read lacks go to publishContacts.
+  // A list written with the old method (round-3 Kyber) comes back valid but
+  // with no contacts (`old_format`, connect/nc_core.h nc_contactlist_t): the
+  // module never opens it, so every contact of this device lacks on it and is
+  // offered, and the store writes the new format.
   const offered = offerMissingContacts(state, list.contacts);
+  if (list.old_format === true && offered) logCheck('Contact list: the list on the network is in the old format and is not opened; the contacts of this device are stored again in the new format');
   if (merged || offered || seen || ended) contactListNeedsSave = true;
   if (contactListNeedsSave) { await persist(); if (gen !== generation) return; contactListNeedsSave = false; }
   contactListReadNote = '';
@@ -1594,7 +1599,13 @@ async function finishContactCheck({ contact, id, salt, days, publishedBefore, re
     }
   }
 
-  if (unpublished.has(fp)) { step('publish'); await publishOutbox(contact, gen); }
+  if (unpublished.has(fp)) {
+    step('publish');
+    // A person without an ML-KEM key gets nothing, on every round: that must
+    // not hold back what they wrote, which was read already.
+    try { await publishOutbox(contact, gen); }
+    catch (error) { if (!isNoKeyError(error)) throw error; logFailure(`Messages to ${shortId(fp)} were not sent`, error); }
+  }
   if (gen !== generation) return;
 
   // An unchanged bucket (the skip hash passed by sync) was not decoded
@@ -1690,11 +1701,12 @@ function showUnsavedNote(shown, viewOnly) {
 // ensureProfile does not load it again and the call answers "Load this
 // contact's profile first." — then the profile is read again (its keys go
 // back into the module) and the call is tried once more, as the groups do
-// (groups/engine.js withPeers).
+// (groups/engine.js withPeers). The same when the profile held here has no
+// ML-KEM key: the person may have published one since it was read.
 async function withPeer(fp, run) {
   try { return await run(); }
   catch (error) {
-    if (!needsProfile(error) || !await reloadProfile(fp)) throw error;
+    if (!(needsProfile(error) || isNoKeyError(error)) || !await reloadProfile(fp)) throw error;
     return run();
   }
 }
@@ -2784,6 +2796,7 @@ async function copyMessage(m) {
 // published with the contact's pending set like any message (the group
 // control messages' path, prepareControl), applied here at once.
 // `stored` is called once the record is in `messages` (before the publish).
+// Answers '' or why this person cannot get it now, as sendPayload does.
 async function sendAction(fp, text, kind, stored) {
   if (!isOpen()) throw new Error('Messages is not open.');
   if (!online) throw new Error(OFFLINE_SEND_TEXT);
@@ -2798,8 +2811,10 @@ async function sendAction(fp, text, kind, stored) {
   catch (error) { if (gen === generation) { unshow(message); render(); } throw error; }
   if (gen !== generation) throw new Error('Messages is not open.');
   unpublished.add(fp);
-  try { await publishOutbox(contact, gen); } catch { /* retried by sync */ }
-  if (gen === generation) render();
+  let why = '';
+  try { await publishOutbox(contact, gen); } catch (error) { if (isNoKeyError(error)) why = sendFailureText(error); /* retried by sync */ }
+  if (gen === generation) { if (why) feedback.sendStatus = why; render(); }
+  return why;
 }
 
 // A second tap on the same reaction before the first one is stored would
@@ -3080,8 +3095,8 @@ async function deleteMessage(m, everyone) {
   try {
     if (everyone) {
       if (m.dir !== 'out') return;
-      await sendAction(m.fp, buildDelete([hash]), 'delete');
-      feedback.sendStatus = 'Deleted. Their app hides it too; a copy they already made cannot be taken back.';
+      const why = await sendAction(m.fp, buildDelete([hash]), 'delete');
+      feedback.sendStatus = why || 'Deleted. Their app hides it too; a copy they already made cannot be taken back.';
     } else {
       const gen = generation;
       const mark = { seq: takeSeq(), fp: m.fp, dir: 'local', kind: 'hide', target: hash, at: Date.now() };
@@ -3483,7 +3498,7 @@ async function send(event) {
   if (gen !== generation) return;
   unpublished.add(contact.fp);
   try { await publishOutbox(contact, gen); if (gen === generation) feedback.sendStatus = ''; }
-  catch (error) { if (gen === generation) { feedback.sendStatus = 'Not sent yet. It is tried again automatically.'; logFailure('A message was not sent yet; it is tried again automatically', error); } }
+  catch (error) { if (gen === generation) { feedback.sendStatus = sendFailureText(error); logFailure('A message was not sent yet; it is tried again automatically', error); } }
   if (gen === generation) render();
   return true;
 }
@@ -3606,6 +3621,8 @@ function notifyVaultHost() {
 }
 const VAULT_ADDRESS = /^[0-9a-f]{128}$/;
 
+// Answers '' when the item is on its way (published, or published by a later
+// check), or why this person cannot get it now; it is kept here either way.
 async function sendPayload(fp, text) {
   if (remote) return remote('vaultSend', { fp, text });
   if (!isOpen()) throw new Error('Messages is not open.');
@@ -3621,8 +3638,10 @@ async function sendPayload(fp, text) {
   render();
   notifyVaultHost();
   // Not published now: the 30-second check publishes it (unpublished).
-  try { await publishOutbox(contact, gen); } catch { /* retried by sync */ }
+  let why = '';
+  try { await publishOutbox(contact, gen); } catch (error) { if (isNoKeyError(error)) why = sendFailureText(error); /* retried by sync */ }
   if (gen === generation) render();
+  return why;
 }
 
 // ── the groups module's use of Messages (src/connect/groups/) ──────────
@@ -3653,7 +3672,8 @@ function prepareControl(fp, text) {
 async function controlKept(message, contact, gen) {
   if (gen !== generation) return;
   messages.push(message); unpublished.add(message.fp);
-  try { await publishOutbox(contact, gen); } catch { /* retried by sync */ }
+  try { await publishOutbox(contact, gen); }
+  catch (error) { if (isNoKeyError(error)) logFailure(`A group message to ${shortId(message.fp)} was not sent`, error); /* retried by sync */ }
 }
 // A fresh owner-filtered read of a profile: its keys go back into the
 // module's verified cache (64 entries, connect/nc_wasm.c) before a group
@@ -3964,7 +3984,7 @@ async function action(name, input = {}) {
     case 'groupRemove': await groups.removeMember(input.gid, fp); break;
     case 'groupSend': return await groups.send(input.gid, input.text);
     case 'groupMarkRead': groups.markRead(input.gid); break;
-    case 'vaultSend': await sendPayload(fp, input.text); break;
+    case 'vaultSend': return await sendPayload(fp, input.text);
     case 'vaultKeep': await keepVault(input.address, input.value); break;
     case 'vaultDrop': await dropVault(input.address); break;
     default: throw new Error('Unsupported Connect action.');

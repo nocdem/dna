@@ -232,6 +232,13 @@ dna_error_t dna_encrypt_message_raw_alg(
         QGP_LOG_WARN(LOG_TAG, "dna_encrypt_message_raw_alg: unknown kem_alg %u", (unsigned)kem_alg);
         return DNA_ERROR_INVALID_ARG;
     }
+#ifdef QGP_NO_KYBER_R3
+    /* The wallet modules carry no round-3 Kyber code: method 2 is refused. */
+    if (kem_alg == (uint8_t)QGP_KEY_TYPE_KEM1024) {
+        QGP_LOG_WARN(LOG_TAG, "dna_encrypt_message_raw_alg: method 2 (round-3) is not built in");
+        return DNA_ERROR_INVALID_ARG;
+    }
+#endif
 
     dna_error_t result = DNA_ERROR_INTERNAL;
     qgp_signature_t *signature = NULL;
@@ -339,9 +346,13 @@ dna_error_t dna_encrypt_message_raw_alg(
     uint8_t kyber_ct[QGP_KEM1024_CIPHERTEXTBYTES];
     uint8_t kek[QGP_KEM1024_SHAREDSECRET_BYTES];
 
+#ifdef QGP_NO_KYBER_R3
+    int encaps_rc = qgp_mlkem1024_encapsulate(kyber_ct, kek, recipient_enc_pubkey);
+#else
     int encaps_rc = (kem_alg == (uint8_t)QGP_KEY_TYPE_MLKEM1024)
         ? qgp_mlkem1024_encapsulate(kyber_ct, kek, recipient_enc_pubkey)
         : qgp_kem1024_encapsulate(kyber_ct, kek, recipient_enc_pubkey);
+#endif
     if (encaps_rc != 0) {
         qgp_secure_memzero(kek, QGP_KEM1024_SHAREDSECRET_BYTES);
         result = DNA_ERROR_CRYPTO;
@@ -489,6 +500,7 @@ dna_error_t dna_decrypt_message_raw_alg(
     qgp_signature_t *signature = NULL;
     uint8_t *dek = NULL;
     uint8_t *decrypted = NULL;
+    size_t decrypted_cap = 0;
     dna_recipient_entry_t *recipient_entries = NULL;
     size_t offset = 0;
 
@@ -526,6 +538,13 @@ dna_error_t dna_decrypt_message_raw_alg(
                      (unsigned)header.enc_key_type);
         return DNA_ERROR_DECRYPT;
     }
+#ifdef QGP_NO_KYBER_R3
+    /* The wallet modules carry no round-3 Kyber code: method 2 is refused. */
+    if (header.enc_key_type == (uint8_t)QGP_KEY_TYPE_KEM1024) {
+        QGP_LOG_WARN(LOG_TAG, "Decrypt failed: method 2 (round-3) is not built in");
+        return DNA_ERROR_DECRYPT;
+    }
+#endif
     if (header.enc_key_type == (uint8_t)QGP_KEY_TYPE_KEM1024 && !recipient_enc_privkey) {
         QGP_LOG_WARN(LOG_TAG, "Decrypt failed: enc_key_type=round-3 but no legacy key available");
         return DNA_ERROR_DECRYPT;
@@ -579,9 +598,13 @@ dna_error_t dna_decrypt_message_raw_alg(
     for (int i = 0; i < recipient_count; i++) {
         uint8_t kek[QGP_KEM1024_SHAREDSECRET_BYTES];
 
+#ifdef QGP_NO_KYBER_R3
+        int decaps_rc = qgp_mlkem1024_decapsulate(kek, recipient_entries[i].kyber_ciphertext, decap_privkey);
+#else
         int decaps_rc = (header.enc_key_type == (uint8_t)QGP_KEY_TYPE_MLKEM1024)
             ? qgp_mlkem1024_decapsulate(kek, recipient_entries[i].kyber_ciphertext, decap_privkey)
             : qgp_kem1024_decapsulate(kek, recipient_entries[i].kyber_ciphertext, decap_privkey);
+#endif
 
         if (decaps_rc == 0) {
             if (aes256_unwrap_key(recipient_entries[i].wrapped_dek, 40, kek, dek) == 0) {
@@ -647,6 +670,7 @@ dna_error_t dna_decrypt_message_raw_alg(
         result = DNA_ERROR_MEMORY;
         goto cleanup;
     }
+    decrypted_cap = encrypted_size;
 
     size_t decrypted_size = 0;
     if (qgp_aes256_decrypt(dek, encrypted_data, encrypted_size,
@@ -699,6 +723,7 @@ dna_error_t dna_decrypt_message_raw_alg(
         *signature_len_out = sig_bytes_len;
         *signature_out = malloc(sig_bytes_len);
         if (!*signature_out) {
+            qgp_secure_memzero(*plaintext_out, actual_plaintext_len);
             free(*plaintext_out);
             free(*sender_sign_pubkey_out);
             *plaintext_out = NULL;
@@ -723,7 +748,10 @@ cleanup:
         qgp_secure_memzero(dek, 32);
         free(dek);
     }
-    if (decrypted) free(decrypted);
+    if (decrypted) {
+        qgp_secure_memzero(decrypted, decrypted_cap);   /* it holds the plaintext */
+        free(decrypted);
+    }
 
     return result;
 }
@@ -953,6 +981,7 @@ dna_error_t dna_encrypt_message_gek(
     // === ENCRYPT WITH AES-256-GCM ===
     uint8_t *encrypted_payload = (uint8_t *)malloc(payload_len);
     if (!encrypted_payload) {
+        qgp_secure_memzero(payload, payload_len);
         free(payload);
         return DNA_ERROR_MEMORY;
     }
@@ -970,6 +999,7 @@ dna_error_t dna_encrypt_message_gek(
         tag                     // Tag output
     );
 
+    qgp_secure_memzero(payload, payload_len);
     free(payload);
 
     if (enc_ret != 0) {
@@ -1240,12 +1270,14 @@ dna_error_t dna_decrypt_message_gek(
     );
 
     if (dec_ret != 0) {
+        qgp_secure_memzero(decrypted_payload, encrypted_payload_len);
         free(decrypted_payload);
         return DNA_ERROR_DECRYPT;
     }
 
     // === EXTRACT PAYLOAD FIELDS ===
     if (encrypted_payload_len < 72) {
+        qgp_secure_memzero(decrypted_payload, encrypted_payload_len);
         free(decrypted_payload);
         return DNA_ERROR_DECRYPT;
     }
@@ -1267,11 +1299,13 @@ dna_error_t dna_decrypt_message_gek(
     size_t plaintext_len = encrypted_payload_len - 72;
     uint8_t *plaintext = (uint8_t *)malloc(plaintext_len);
     if (!plaintext) {
+        qgp_secure_memzero(decrypted_payload, encrypted_payload_len);
         free(decrypted_payload);
         return DNA_ERROR_MEMORY;
     }
 
     memcpy(plaintext, decrypted_payload + 72, plaintext_len);
+    qgp_secure_memzero(decrypted_payload, encrypted_payload_len);
     free(decrypted_payload);
 
 

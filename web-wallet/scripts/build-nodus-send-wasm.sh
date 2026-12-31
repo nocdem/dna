@@ -323,8 +323,10 @@ sources=(
   $root/shared/crypto/sign/dsa/reduce.c
   $root/shared/crypto/sign/dsa/fips202.c
   $root/shared/crypto/sign/dsa/symmetric-shake.c
-  $root/shared/crypto/enc/qgp_kyber.c
-  $root/shared/crypto/enc/kyber_r3_legacy.c
+  # no qgp_kyber.c / kyber_r3_legacy.c: Nodus Connect has no round-3 Kyber
+  # path (decision 2026-12-31-connect-mlkem-only.md). The files that reach for
+  # it (dna_api.c, seal_multi_codec.c, nodus_client.c, nodus_identity.c) are
+  # compiled with -DQGP_NO_KYBER_R3; no_round3_symbols below checks the result.
   $root/shared/crypto/enc/qgp_mlkem.c
   $root/shared/crypto/enc/kem/cbd.c
   $root/shared/crypto/enc/kem/fips202.c
@@ -614,6 +616,21 @@ no_test_entries() {
   fi
 }
 
+# The shipped objects define or reference no round-3 Kyber symbol
+# (qgp_kem1024_* or kyber_r3_*): the switch -DQGP_NO_KYBER_R3 removed every
+# call and qgp_kyber.c / kyber_r3_legacy.c are not linked. Same way as
+# no_test_entries: the symbol table is read from the file it wrote
+# (symbols-<environment>); nc_hpke_open must be in it, or the table was not read.
+no_round3_symbols() {
+  local syms="$work/symbols-$1" found
+  grep -qE ' T nc_hpke_open$' "$syms" || {
+    echo "build-nodus-send-wasm: the symbols of the shipped objects could not be read" >&2; exit 1; }
+  if found="$(grep -E ' (qgp_kem1024_|kyber_r3_)[A-Za-z0-9_]*$' "$syms")"; then
+    echo "build-nodus-send-wasm: a round-3 Kyber symbol is in the shipped objects:" >&2
+    echo "$found" >&2; exit 1
+  fi
+}
+
 # build <define> <environment> <output .js/.mjs> <exports...>
 build() {
   local define="$1" env="$2" output="$3"; shift 3
@@ -630,7 +647,7 @@ build() {
     # file only — shared/ is outside this package.
     case "$src" in */qgp_fingerprint.c) extra=(-Wno-unterminated-string-initialization) ;; esac
     "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
-      "${extra[@]}" -D"$define" \
+      "${extra[@]}" -D"$define" -DQGP_NO_KYBER_R3 \
       -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include \
       -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" \
       -I$root/messenger -I$root/messenger/include -Iconnect \
@@ -638,7 +655,10 @@ build() {
       "$src" -o "$obj"
     objects+=("$obj")
   done
-  if [ "$define" = NODUS_SEND_RELEASE ]; then no_test_entries "$env" "${objects[@]}"; fi
+  if [ "$define" = NODUS_SEND_RELEASE ]; then
+    no_test_entries "$env" "${objects[@]}"
+    no_round3_symbols "$env"
+  fi
   "$EMCC_BIN" -O2 -Werror "${objects[@]}" \
     "$JSONC_WASM_PREFIX/lib/libjson-c.a" "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
     --no-entry \
@@ -693,11 +713,17 @@ else
     -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include
     -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" -I$root/messenger -I$root/messenger/include
     -Iconnect -I"$JSONC_WASM_PREFIX/include")
+  # The old codecs call round-3 Kyber and the test makes a real round-3 key
+  # pair (T-4): qgp_kyber.c and kyber_r3_legacy.c are linked into this one
+  # program only, compiled without -DQGP_NO_KYBER_R3, never into a shipped
+  # object (no_round3_symbols above checks those).
   seal_objs=()
   for src in connect/nc_hpke.c connect/nc_requests.c connect/nc_salt.c \
              $root/messenger/codec/contact_request_codec.c \
              $root/messenger/codec/salt_agreement_codec.c \
-             $root/messenger/codec/gek_wrap_codec.c; do
+             $root/messenger/codec/gek_wrap_codec.c \
+             $root/shared/crypto/enc/qgp_kyber.c \
+             $root/shared/crypto/enc/kyber_r3_legacy.c; do
     obj="$work/seal-$(basename "$src" .c).o"
     "$EMCC_BIN" "${seal_flags[@]}" "$src" -o "$obj"
     seal_objs+=("$obj")

@@ -82,7 +82,6 @@ static dna_unified_identity_t *full_profile(const nc_keys_t *keys) {
     if (!id) return NULL;
     memcpy(id->fingerprint, keys->fp, NC_FP_HEX_LEN);
     memcpy(id->dilithium_pubkey, keys->id.pk.bytes, sizeof(id->dilithium_pubkey));
-    memcpy(id->kyber_pubkey, keys->kyber_pk, sizeof(id->kyber_pubkey));
     memcpy(id->mlkem_pubkey, keys->mlkem_pk, sizeof(id->mlkem_pubkey));
     id->has_mlkem_pubkey = true;
     id->has_registered_name = true;
@@ -165,7 +164,6 @@ static void builders(const nc_keys_t *a, const nc_keys_t *b) {
     memset(&peer, 0, sizeof(peer));
     memcpy(peer.fp, b->fp, NC_FP_HEX_LEN);
     memcpy(peer.dsa_pk, b->id.pk.bytes, sizeof(peer.dsa_pk));
-    memcpy(peer.kyber_pk, b->kyber_pk, sizeof(peer.kyber_pk));
     memcpy(peer.mlkem_pk, b->mlkem_pk, sizeof(peer.mlkem_pk));
     peer.has_mlkem = true;
     uint8_t salt[NC_SALT_LEN];

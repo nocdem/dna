@@ -10,8 +10,8 @@
  * §1.1); the module that built them no longer exists.
  *
  * Keys: the session identity is the send module's (nodus_identity_from_seed
- * of the signing seed). The Messages KEM keys (round-3 Kyber from the
- * encryption seed, ML-KEM-1024 from the master seed, nc_keys_from_words)
+ * of the signing seed). The Messages KEM key (ML-KEM-1024 from the master
+ * seed, nc_keys_from_words; there is no round-3 Kyber key)
  * cannot be derived from that seed, so nc_unlock takes the words once,
  * derives nc_keys_t, and refuses unless its ML-DSA-87 public key IS the
  * session's. nc_keys_t carries its own copy of the ML-DSA key (the
@@ -191,6 +191,15 @@ static int fail_rc(int rc, const char *fmt, ...) {
     QGP_LOG_WARN(LOG_TAG, "%s", g_error);
     return -1;
 }
+
+/* nc_outbox_send for a person whose verified profile has no ML-KEM-1024 key
+ * (NC_ERR_NO_KEY): the same words as NO_KEY_SEND_TEXT in
+ * src/connect/ui/text.js, which the page compares the error against
+ * (test/connect-ui.test.js reads both). */
+#define NC_NO_KEY_SEND_TEXT \
+    "This person has to open Nodus Connect once with a current version before " \
+    "they can get your messages. Nothing was sent. The message stays on this " \
+    "device."
 
 /* A write that did not end STORED, in plain words (plan 7.5, item 8): this
  * node refused the record as too long-lived, or the nodes asked did ("not
@@ -1042,6 +1051,10 @@ int nc_contacts_get(void) {
     add_read(o, l.read.outcome, l.read.why);
     obj_add(o, "invalid", jstr_u64(l.invalid));
     obj_add(o, "timestamp", jstr_u64(l.timestamp));
+    /* true: the list on the network is valid but in the old method (round-3
+     * Kyber), recognised and never opened: no contacts in it. The page offers
+     * the contacts of this device again (offerMissingContacts). */
+    obj_add(o, "old_format", json_object_new_boolean(l.old_format));
     /* sequence number and end time of the record read (end 0 = no end): the
      * page keeps the end to renew the list before it ends (plan 7.3, L10) */
     obj_add(o, "seq", jstr_u64(l.seq));
@@ -1166,6 +1179,7 @@ int nc_outbox_send(const char *fp, const char *salt_hex, const char *msgs_json) 
     free(m);
     json_object_put(arr);
     nc_wipe(salt, sizeof(salt));
+    if (rc == NC_ERR_NO_KEY) return nc_end(fail("%s", NC_NO_KEY_SEND_TEXT));
     if (rc != 0) return nc_end(fail_put(rc, &put));
     json_object *o = json_object_new_object();
     add_put(o, &put);

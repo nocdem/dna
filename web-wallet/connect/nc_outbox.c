@@ -43,18 +43,15 @@ int nc_outbox_build(const nc_keys_t *keys, const nc_peer_t *peer,
     *blob_len = 0;
     if (n == 0 || n > NC_OUTBOX_MAX_MESSAGES) return NC_ERR_ARG;
 
-    /* All-or-nothing algorithm (messages.c:411-446): this identity always
-     * has an ML-KEM key; ML-KEM is used only if the peer's record has one. */
-    uint8_t alg = peer->has_mlkem ? (uint8_t)QGP_KEY_TYPE_MLKEM1024
-                                  : (uint8_t)QGP_KEY_TYPE_KEM1024;
+    /* ML-KEM-1024 only. This identity always has an ML-KEM key; a person
+     * whose verified record has none gets nothing: there is no round-3 path
+     * (decision 2026-12-31-connect-mlkem-only.md). Checked before anything is
+     * built, so no blob exists for such a person. */
+    if (!peer->has_mlkem) return NC_ERR_NO_KEY;
+    const uint8_t alg = (uint8_t)QGP_KEY_TYPE_MLKEM1024;
     uint8_t *pubkeys[2];
-    if (alg == QGP_KEY_TYPE_MLKEM1024) {
-        pubkeys[0] = (uint8_t *)keys->mlkem_pk;      /* sender first */
-        pubkeys[1] = (uint8_t *)peer->mlkem_pk;
-    } else {
-        pubkeys[0] = (uint8_t *)keys->kyber_pk;
-        pubkeys[1] = (uint8_t *)peer->kyber_pk;
-    }
+    pubkeys[0] = (uint8_t *)keys->mlkem_pk;      /* sender first */
+    pubkeys[1] = (uint8_t *)peer->mlkem_pk;
     if (alg_out) *alg_out = alg;
 
     /* The encoder takes a qgp_key_t; it reads public_key and private_key
@@ -322,7 +319,7 @@ static int outbox_day_finish(const nc_ctx_t *ctx, const nc_peer_t *peer,
         uint64_t ts = 0;
         int ok = dna_decrypt_message_raw_alg(dctx, msgs[i].ciphertext,
                                              msgs[i].ciphertext_len,
-                                             ctx->keys->kyber_sk,
+                                             NULL,      /* no round-3 key: method 2 is dropped */
                                              ctx->keys->mlkem_sk,
                                              &pt, &pt_len, &claimed,
                                              &claimed_len, &sig, &sig_len,

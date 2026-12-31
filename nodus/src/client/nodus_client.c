@@ -646,15 +646,25 @@ static void client_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
          * e2e_alg=1 to a client that has no ML-KEM identity yet. */
         bool e2e_refuse = false;
         if (tmp.has_e2e_ct) {
+#ifdef QGP_NO_KYBER_R3
+            /* No round-3 Kyber code is built in: a circuit with e2e_alg 0 is
+             * refused here, never accepted without the inner encryption. */
+            bool e2e_have_key = (tmp.e2e_alg == 1) && client->identity.has_mlkem;
+#else
             bool e2e_have_key = (tmp.e2e_alg == 1) ? client->identity.has_mlkem
                                                      : client->identity.has_kyber;
+#endif
             if (!e2e_have_key) {
                 e2e_refuse = true;
             } else {
                 uint8_t e2e_ss[NODUS_KYBER_SS_BYTES];
+#ifdef QGP_NO_KYBER_R3
+                int dec_rc = qgp_mlkem1024_decapsulate(e2e_ss, tmp.e2e_ct, client->identity.mlkem_sk);
+#else
                 int dec_rc = (tmp.e2e_alg == 1)
                     ? qgp_mlkem1024_decapsulate(e2e_ss, tmp.e2e_ct, client->identity.mlkem_sk)
                     : qgp_kem1024_decapsulate(e2e_ss, tmp.e2e_ct, client->identity.kyber_sk);
+#endif
                 if (dec_rc == 0) {
                     uint8_t nc[32], ns[32];
                     memcpy(nc, tmp.circ_peer_fp.bytes, 32);  /* src = peer */
@@ -9869,9 +9879,17 @@ int nodus_circuit_open_e2e_alg(nodus_client_t *client, const nodus_key_t *peer_f
      * both (Faz 1 KEM migration). */
     uint8_t e2e_ct[NODUS_KYBER_CT_BYTES];
     uint8_t e2e_ss[NODUS_KYBER_SS_BYTES];
+#ifdef QGP_NO_KYBER_R3
+    /* No round-3 Kyber code is built in: a circuit with alg 0 is refused,
+     * never opened without the inner encryption. */
+    if (peer_alg != 1)
+        return -1;
+    int enc_rc = qgp_mlkem1024_encapsulate(e2e_ct, e2e_ss, peer_pk);
+#else
     int enc_rc = (peer_alg == 1)
         ? qgp_mlkem1024_encapsulate(e2e_ct, e2e_ss, peer_pk)
         : qgp_kem1024_encapsulate(e2e_ct, e2e_ss, peer_pk);
+#endif
     if (enc_rc != 0)
         return -1;
 

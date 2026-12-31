@@ -188,8 +188,8 @@ set(NC_SOURCES
   ${ROOT}/shared/crypto/sign/dsa/symmetric-shake.c
   ${ROOT}/shared/crypto/enc/qgp_aes.c
   ${ROOT}/shared/crypto/enc/aes_keywrap.c
-  ${ROOT}/shared/crypto/enc/qgp_kyber.c
-  ${ROOT}/shared/crypto/enc/kyber_r3_legacy.c
+  # no qgp_kyber.c / kyber_r3_legacy.c: Nodus Connect has no round-3 Kyber
+  # code (decision 2026-12-31-connect-mlkem-only.md); see nc_legacy_kyber below
   ${ROOT}/shared/crypto/enc/qgp_mlkem.c
   ${ROOT}/shared/crypto/enc/kem/cbd.c
   ${ROOT}/shared/crypto/enc/kem/fips202.c
@@ -204,6 +204,13 @@ set(NC_SOURCES
 )
 
 add_library(nc_core STATIC ${NC_SOURCES})
+# The switch of the wallet modules (the same -D as scripts/build-nodus-send-
+# wasm.sh and build-nodus-light-wasm.sh): dna_api.c, seal_multi_codec.c,
+# nodus_client.c and nodus_identity.c carry no reference to round-3 Kyber, a
+# method 2 Seal and a circuit with alg 0 are refused. PRIVATE: only nc_core's
+# own objects; the tests below that need round-3 code get it from
+# nc_legacy_kyber, which is not part of nc_core.
+target_compile_definitions(nc_core PRIVATE QGP_NO_KYBER_R3)
 # wasm-ld drops unreferenced functions by default (--gc-sections); dna_api.c
 # carries key-file helpers (qgp_key_load, ...) nothing here calls. The same
 # section GC is applied natively so both builds link the same live code.
@@ -224,6 +231,17 @@ set_source_files_properties(${ROOT}/shared/crypto/utils/qgp_fingerprint.c
 target_link_libraries(nc_core PUBLIC OpenSSL::Crypto ${NC_JSONC_LIBS}
   Threads::Threads m)
 target_link_directories(nc_core PUBLIC ${NC_JSONC_LIBDIRS})
+
+# Round-3 Kyber, for the tests that must make a REAL old-format value or use
+# the three old codecs (test_nc_seal T-4, T-5): the legacy implementation as
+# its own library, linked into those test programs only. Never linked into
+# nc_core or any program that stands for the shipped code.
+add_library(nc_legacy_kyber STATIC
+  ${ROOT}/shared/crypto/enc/qgp_kyber.c
+  ${ROOT}/shared/crypto/enc/kyber_r3_legacy.c)
+target_include_directories(nc_legacy_kyber PUBLIC ${ROOT}/shared)
+target_compile_options(nc_legacy_kyber PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
+target_link_libraries(nc_legacy_kyber PUBLIC nc_core)
 
 enable_testing()
 foreach(t test_nc_classify test_nc_wire test_nc_fault_matrix test_nc_memory)
@@ -312,7 +330,7 @@ set(NC_SEAL_FIXTURES
   SEAL_KAT="${ROOT}/web-wallet/test/fixtures/connect_seal_kat.json"
   SEAL_A2="${ROOT}/web-wallet/test/fixtures/hpke_mlkem1024_a2.json")
 add_executable(test_nc_seal test_nc_seal.c ${NC_SEAL_SOURCES} ${NC_OLD_CODEC_SOURCES})
-target_link_libraries(test_nc_seal nc_core)
+target_link_libraries(test_nc_seal nc_legacy_kyber nc_core)
 target_compile_options(test_nc_seal PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror
   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
 target_link_options(test_nc_seal PRIVATE -fsanitize=address,undefined)
@@ -325,7 +343,7 @@ add_test(NAME test_nc_seal_t1 COMMAND test_nc_seal t1)
 # copied bodies now OPEN, which shows the tests of T-3 and T-12 really check
 # the binding. A build target of its own; never linked into a shipped object.
 add_executable(test_nc_seal_nobind test_nc_seal.c ${NC_SEAL_SOURCES} ${NC_OLD_CODEC_SOURCES})
-target_link_libraries(test_nc_seal_nobind nc_core)
+target_link_libraries(test_nc_seal_nobind nc_legacy_kyber nc_core)
 target_compile_options(test_nc_seal_nobind PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
 target_compile_definitions(test_nc_seal_nobind PRIVATE NC_HPKE_TEST NC_HPKE_TEST_NO_BIND ${NC_SEAL_FIXTURES})
 add_test(NAME test_nc_seal_nobind COMMAND test_nc_seal_nobind)

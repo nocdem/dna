@@ -73,6 +73,19 @@
  *   L9  renewal (plan L10): with the page's renewal flag and nothing new the
  *       union is stored again with a new end; without it, nothing is stored;
  *       L9c: the same with no contact on the device
+ *   L10-L13  (decision 2026-12-31-connect-mlkem-only.md) a list on the network
+ *       whose Seal says method 2: FOUND with no items and old_format, seq and
+ *       end of the record; add with one contact stores method 3 above its
+ *       number and reads back with exactly that contact; the same contact the
+ *       old list held is still written (not UNCHANGED); nothing given and no
+ *       renewal: refused, zero stores; renewal with nothing given: an empty
+ *       list in the new format; a list with method 7 or 0, or a method 3 list
+ *       with a damaged byte: UNREADABLE(bad_record), add waits, zero stores
+ *   W10 kyber_pubkey is written as zero bytes (first record, and a later one
+ *       over a record that carried a real old key) and the record verifies
+ *   O4  a person with no ML-KEM key: NC_ERR_NO_KEY, zero stores
+ *   O5  a received bucket entry whose Seal says method 2 is dropped and
+ *       counted (the unchanged bucket gives its message)
  *   R1  request: one OPEN store under the box label "<recipient>:requests",
  *       end = now + 7 days
  *   R2  the request box is read from the cursor until "more" is false: three
@@ -203,6 +216,9 @@
 #include "nc_hpke.h"
 #include "nc_group_net.h"
 #include "codec/salt_agreement_codec.h"
+#include "codec/contactlist_codec.h"
+#include "codec/offline_queue_codec.h"
+#include "dht/shared/dht_offline_queue.h"
 #include "transport/nodus_tcp.h"
 #include "protocol/nodus_cbor.h"
 #include "kad/kad_record.h"
@@ -588,13 +604,22 @@ static void fake_stop(void) {
 
 /* ── helpers ─────────────────────────────────────────────────────────── */
 
-/* A valid own profile record, bio `bio`, version `version`. */
-static char *profile_json(const char *bio, uint32_t version) {
+/* A fixed byte pattern standing in for the round-3 key an older version wrote
+ * into a profile's kyber_pubkey field. It is only bytes: no round-3 code is
+ * linked here, and the field is signed as bytes whatever they are. */
+static void old_key_pattern(uint8_t *out, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(i * 31 + 7);
+}
+
+/* A valid own profile record, bio `bio`, version `version`. `old_key`: the
+ * kyber_pubkey field carries the fixed pattern (a record of an older version);
+ * else it is zero, as the module writes it. */
+static char *profile_json_k(const char *bio, uint32_t version, bool old_key) {
     dna_unified_identity_t *id = dna_identity_create();
     if (!id) return NULL;
     memcpy(id->fingerprint, g_keys->fp, NC_FP_HEX_LEN);
     memcpy(id->dilithium_pubkey, g_keys->id.pk.bytes, sizeof(id->dilithium_pubkey));
-    memcpy(id->kyber_pubkey, g_keys->kyber_pk, sizeof(id->kyber_pubkey));
+    if (old_key) old_key_pattern(id->kyber_pubkey, sizeof(id->kyber_pubkey));
     snprintf(id->bio, sizeof(id->bio), "%s", bio);
     id->version = version;
     id->timestamp = 1700000000ULL;
@@ -609,8 +634,19 @@ static char *profile_json(const char *bio, uint32_t version) {
     return json;
 }
 
+static char *profile_json(const char *bio, uint32_t version) {
+    return profile_json_k(bio, version, false);
+}
+
 static void table_profile(const char *bio, uint32_t version, uint64_t seq, uint64_t end) {
     char *j = profile_json(bio, version);
+    table_add(&g_keys->id, KAD_KIND_OWNED, "profile", (const uint8_t *)j, strlen(j), seq, end);
+    free(j);
+}
+
+/* The same, the record of an older version (the old key in kyber_pubkey). */
+static void table_profile_old_key(const char *bio, uint32_t version, uint64_t seq, uint64_t end) {
+    char *j = profile_json_k(bio, version, true);
     table_add(&g_keys->id, KAD_KIND_OWNED, "profile", (const uint8_t *)j, strlen(j), seq, end);
     free(j);
 }
@@ -618,6 +654,22 @@ static void table_profile(const char *bio, uint32_t version, uint64_t seq, uint6
 /* the i-th record the fake received, or NULL */
 static const kad_record_t *got(int i) {
     return i >= 0 && i < g_fake.nhist ? &g_fake.hist[i].r : NULL;
+}
+
+static bool bytes_zero(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) if (p[i]) return false;
+    return true;
+}
+
+/* The profile body of record `r` parses and its kyber_pubkey is all zero. */
+static bool kyber_field_zero(const kad_record_t *r) {
+    char *body = r ? strndup((const char *)r->body, r->body_len) : NULL;
+    dna_unified_identity_t *id = NULL;
+    bool ok = body && dna_identity_from_json(body, &id) == 0 && id &&
+              bytes_zero(id->kyber_pubkey, sizeof(id->kyber_pubkey));
+    dna_identity_free(id);
+    free(body);
+    return ok;
 }
 
 static bool label_is(const kad_record_t *r, const char *s) {
@@ -972,6 +1024,42 @@ static void test_profile_writes(nc_ctx_t *ctx) {
               "W9b with the chain name the replacement is written, again with no end");
         ctx->named = false;
     }
+    /* W10 no round-3 key is published: kyber_pubkey is written as zero bytes,
+     * in the first record and in a later one, and the record still verifies
+     * (nc_profile_check is the check 0.1.184 to 0.1.186 and the older apps make:
+     * the JSON is written again, always with that field, and the signature is
+     * checked over it).
+     * How it could pass falsely: a zero field is also what a record without a
+     * key looks like, so W10c first shows that the record the later write
+     * replaces really carries bytes there. */
+    {
+        begin(G_TABLE);
+        ctx->fresh = true;
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"first\"}", &r);
+        const kad_record_t *s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && s && kyber_field_zero(s) &&
+              nc_profile_check(g_keys->fp, s->body, s->body_len, NULL, NULL) == 0,
+              "W10a the first record has zero kyber_pubkey bytes and verifies");
+
+        char *carries = profile_json_k("x", 1, true);
+        dna_unified_identity_t *old = NULL;
+        CHECK(carries && dna_identity_from_json(carries, &old) == 0 && old &&
+              !bytes_zero(old->kyber_pubkey, sizeof(old->kyber_pubkey)) &&
+              nc_profile_check(g_keys->fp, (const uint8_t *)carries, strlen(carries), NULL, NULL) == 0,
+              "W10c a record of an older version carries real bytes there and verifies (the control for W10b)");
+        dna_identity_free(old);
+        free(carries);
+
+        begin(G_TABLE);
+        table_profile_old_key("older-version", 5, NOW + 500, NOW + 10 * DAY);
+        ctx->fresh = false;
+        rc = nc_profile_publish(ctx, "{\"location\":\"Izmir\"}", &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && !r.created && s && kyber_field_zero(s) &&
+              nc_profile_check(g_keys->fp, s->body, s->body_len, NULL, NULL) == 0,
+              "W10b a later write over a record that carried a real old key writes zero bytes and verifies");
+    }
 }
 
 /* ── the contact list (L) ────────────────────────────────────────────── */
@@ -996,6 +1084,43 @@ static void table_list(const nc_keys_t *keys, const nc_contact_t *items, size_t 
     }
     table_add(&keys->id, KAD_KIND_OWNED, "contactlist", blob, len, seq, end);
     free(blob);
+}
+
+/* A list as it stands on the network, with the Seal changed after it was
+ * built: byte 9 of the Seal (its method) set to `method`, and with `damage`
+ * one byte of the encrypted part flipped. The record around it is signed by the
+ * owner as usual, so it passes every check of the read primitive.
+ * method 2 stands for a list an older version wrote with round-3 Kyber: the
+ * module never opens it, so only the header byte matters and no round-3 code
+ * is needed here. */
+static void table_list_variant(const nc_keys_t *keys, const nc_contact_t *items, size_t n,
+                               uint64_t seq, uint64_t end, uint8_t method, bool damage) {
+    uint8_t *blob = NULL;
+    size_t len = 0;
+    const uint8_t *enc = NULL;
+    uint32_t enc_len = 0;
+    if (nc_contactlist_build(keys, items, n, NOW, &blob, &len) != NC_OK ||
+        dht_contactlist_blob_parse(blob, len, NULL, NULL, &enc, &enc_len) != 0 || enc_len < 1700) {
+        printf("FATAL: list variant build\n");
+        exit(1);
+    }
+    ((uint8_t *)enc)[9] = method;
+    /* header 20 + one recipient entry 1608 + nonce 12: the next byte is the
+     * first of the AES-GCM ciphertext, so the tag no longer matches */
+    if (damage) ((uint8_t *)enc)[20 + 1608 + 12 + 1] ^= 0x01;
+    table_add(&keys->id, KAD_KIND_OWNED, "contactlist", blob, len, seq, end);
+    free(blob);
+}
+
+/* The method byte (byte 9) of the Seal inside a stored list body, 0 if the
+ * body is not a list blob. */
+static uint8_t list_body_method(const kad_record_t *r) {
+    const uint8_t *enc = NULL;
+    uint32_t enc_len = 0;
+    if (!r || dht_contactlist_blob_parse(r->body, r->body_len, NULL, NULL, &enc, &enc_len) != 0 ||
+        enc_len < 20)
+        return 0;
+    return enc[9];
 }
 
 static nc_contact_t contact(const char *fp, int salt_byte) {
@@ -1173,6 +1298,99 @@ static void test_contact_list(nc_ctx_t *ctx) {
               "L8b with the name the list is written again with no end");
         ctx->named = false;
     }
+
+    /* L10 to L13: the list on the network was written with method 2 (round-3
+     * Kyber) by an older version (decision 2026-12-31-connect-mlkem-only.md).
+     * It is recognised and never opened; the contacts of the device are written
+     * again in the new format (method 3), numbered above the record read.
+     * How these could pass falsely: the old list here is a method 3 list whose
+     * Seal byte 9 was set to 2 (no round-3 code is linked, so a real method 2
+     * Seal cannot be made); the module never opens a method 2 Seal, so the
+     * other bytes do not matter, but a test that only looked at "FOUND, no
+     * items" would also pass for an empty list: L10 therefore holds an entry in
+     * it (FP_X) and checks that it does not come out, and L12 shows that a
+     * damaged list WITH a valid method byte is not taken for an old one. */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list_variant(g_keys, held, 1, NOW + 700, NOW + 10 * DAY, 2, false);
+        ctx->fresh = false;
+        nc_contactlist_t l;
+        nc_contactlist_read(ctx, &l);
+        CHECK(l.read.outcome == NC_FOUND && l.old_format && l.count == 0 && l.invalid == 0 &&
+              l.seq == NOW + 700 && l.end == NOW + 10 * DAY,
+              "L10 a list whose Seal says method 2 is FOUND with no items and old_format set; seq and end are the record's");
+        nc_contactlist_clear(&l);
+
+        /* L10b one contact on the device: the list is written in the new format */
+        nc_contact_t dev[1] = { contact(FP_Z, 0x33) };
+        rc = nc_contactlist_add(ctx, dev, 1, &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && puts_now() == 1 && s && authentic(s) &&
+              label_is(s, "contactlist") && s->seq == NOW + 701 && list_body_method(s) == 3 &&
+              r.count_before == 0 && r.count_after == 1,
+              "L10b add with one contact over an old list: one store, method 3, numbered above the record read");
+        nc_contactlist_read(ctx, &l);
+        CHECK(l.read.outcome == NC_FOUND && !l.old_format && l.count == 1 &&
+              strcmp(l.items[0].fp, FP_Z) == 0 && l.items[0].has_salt && l.items[0].salt[0] == 0x33,
+              "L10c the list now held opens with the own ML-KEM key and holds exactly the contact given (the old list was not opened)");
+        nc_contactlist_clear(&l);
+    }
+    /* L10d the same list, the contact already known on the device is the only
+     * one given: written all the same (the old list counts as a change) */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list_variant(g_keys, held, 1, 50, NOW + 10 * DAY, 2, false);
+        nc_contact_t dev[1] = { contact(FP_X, 0x11) };
+        rc = nc_contactlist_add(ctx, dev, 1, &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && puts_now() == 1 && s &&
+              list_body_method(s) == 3 && s->seq == NOW,
+              "L10d the contact given is the one the old list held: still written (not UNCHANGED), method 3");
+    }
+    /* L11 nothing given and no renewal: nothing is written */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list_variant(g_keys, held, 1, 50, NOW + 10 * DAY, 2, false);
+        CHECK(nc_contactlist_add(ctx, NULL, 0, &r) == NC_OK && r.status == NC_LIST_REFUSED && puts_now() == 0,
+              "L11 an old list and no contact given, no renewal: refused, zero stores");
+    }
+    /* L12 a list that is NOT recognised as old stays unreadable and is never
+     * overwritten: another method byte, and a damaged list with method 3 */
+    {
+        const struct { uint8_t method; bool damage; const char *name; } cases[] = {
+            { 7, false, "L12a a Seal with method 7 -> UNREADABLE(bad_record), add waits, zero stores" },
+            { 3, true,  "L12b a method 3 list with one damaged byte -> UNREADABLE(bad_record), add waits, zero stores" },
+            { 0, false, "L12c a Seal with method 0 -> UNREADABLE(bad_record), add waits, zero stores" },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            begin(G_TABLE);
+            nc_contact_t held[1] = { contact(FP_X, 0x11) };
+            table_list_variant(g_keys, held, 1, 50, NOW + 10 * DAY, cases[i].method, cases[i].damage);
+            nc_contactlist_t l;
+            nc_contactlist_read(ctx, &l);
+            bool unreadable = l.read.outcome == NC_UNREADABLE && l.read.why == NC_WHY_BAD_RECORD && !l.old_format;
+            nc_contactlist_clear(&l);
+            nc_contact_t dev[1] = { contact(FP_Z, 0) };
+            CHECK(unreadable && nc_contactlist_add(ctx, dev, 1, &r) == NC_OK &&
+                  r.status == NC_LIST_WAIT && puts_now() == 0, cases[i].name);
+        }
+    }
+    /* L13 renewal with an old list and nothing given: the empty list is written
+     * in the new format (the device has no contact to offer) */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list_variant(g_keys, held, 1, 50, NOW + 5 * DAY, 2, false);
+        nc_ctx_t renew = *ctx;
+        renew.renew_list = true;
+        rc = nc_contactlist_add(&renew, NULL, 0, &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && s && list_body_method(s) == 3 && r.count_after == 0,
+              "L13 renewal over an old list with no contact on the device: a new-format list with no entries is written");
+    }
 }
 
 /* ── requests (R) ────────────────────────────────────────────────────── */
@@ -1303,7 +1521,6 @@ static nc_peer_t *peer_with_key(const nc_keys_t *k, bool with_mlkem) {
     if (!p) { printf("FATAL: peer\n"); exit(1); }
     memcpy(p->fp, k->fp, NC_FP_HEX_LEN + 1);
     memcpy(p->dsa_pk, k->id.pk.bytes, sizeof(p->dsa_pk));
-    memcpy(p->kyber_pk, k->kyber_pk, sizeof(p->kyber_pk));
     if (with_mlkem) {
         memcpy(p->mlkem_pk, k->mlkem_pk, sizeof(p->mlkem_pk));
         p->has_mlkem = true;
@@ -1318,7 +1535,6 @@ static void table_peer_profile(const nc_keys_t *k, int mlkem_mode) {
     if (!id) { printf("FATAL: identity\n"); exit(1); }
     memcpy(id->fingerprint, k->fp, NC_FP_HEX_LEN);
     memcpy(id->dilithium_pubkey, k->id.pk.bytes, sizeof(id->dilithium_pubkey));
-    memcpy(id->kyber_pubkey, k->kyber_pk, sizeof(id->kyber_pubkey));
     snprintf(id->bio, sizeof(id->bio), "peer");
     id->version = 1;
     id->timestamp = 1700000000ULL;
@@ -1783,11 +1999,7 @@ static void test_requests(nc_ctx_t *ctx) {
 /* ── salt, outbox, acknowledgement (S, O) ────────────────────────────── */
 
 static void test_salt_outbox(nc_ctx_t *ctx) {
-    nc_peer_t *peer = calloc(1, sizeof(*peer));
-    memcpy(peer->fp, g_peer_keys->fp, NC_FP_HEX_LEN + 1);
-    memcpy(peer->kyber_pk, g_peer_keys->kyber_pk, sizeof(peer->kyber_pk));
-    memcpy(peer->mlkem_pk, g_peer_keys->mlkem_pk, sizeof(peer->mlkem_pk));
-    peer->has_mlkem = true;
+    nc_peer_t *peer = peer_with_key(g_peer_keys, true);   /* with the signing key: O5 checks authorship */
     uint8_t local[NC_SALT_LEN];
     memset(local, 0x77, sizeof(local));
     nc_salt_sync_t s;
@@ -1872,6 +2084,63 @@ static void test_salt_outbox(nc_ctx_t *ctx) {
     CHECK(rc == 0 && puts_now() == 2 && put.retried && r && r->seq == NOW + 3601 && r->end == NOW + 3600 + 7 * DAY &&
           put.end == r->end,
           "O3 the repeated store ends no earlier than the version it replaces");
+
+    /* O4 a person whose verified profile has no ML-KEM key: nothing is built,
+     * nothing is sent (no round-3 path). Control: the same call with the key
+     * stores (O1a), so the refusal is the missing key and not the set-up. */
+    {
+        begin(G_TABLE);
+        nc_peer_t *nokey = peer_with_key(g_peer_keys, false);
+        nc_put_t p4;
+        memset(&p4, 0, sizeof(p4));
+        rc = nc_outbox_publish(ctx, nokey, local, 20809, &m, 1, NULL, &p4);
+        CHECK(rc == NC_ERR_NO_KEY && puts_now() == 0 && got(0) == NULL,
+              "O4 a person without an ML-KEM key: NC_ERR_NO_KEY, zero stores");
+        free(nokey);
+    }
+
+    /* O5 a received entry whose Seal says method 2 is dropped and counted.
+     * The bucket is the peer's own and valid in every other way: built by the
+     * peer for this identity with method 3, then byte 9 of the Seal set to 2
+     * (no round-3 code is linked, so a real method 2 Seal cannot be made; it is
+     * refused before any key is tried, so the other bytes do not matter).
+     * Control: the unchanged bucket gives one message, so "dropped" is the
+     * method byte and not the set-up. */
+    {
+        nc_peer_t *me = peer_with_key(g_keys, true);
+        nc_outmsg_t pm = { .seq = 3, .timestamp = NOW - 60, .text = "from the peer" };
+        uint8_t *ob_blob = NULL, *ob_blob2 = NULL;
+        size_t ob_len = 0, ob_len2 = 0;
+        dht_offline_message_t *om = NULL;
+        size_t on = 0;
+        char s5[NC_FP_HEX_LEN + 128];
+        snprintf(s5, sizeof(s5), "outbox:%s:20809:%s", g_keys->fp, sh);
+        bool built = nc_outbox_build(g_peer_keys, me, &pm, 1, &ob_blob, &ob_len, NULL) == NC_OK &&
+                     dht_deserialize_messages(ob_blob, ob_len, &om, &on) == 0 && on == 1 &&
+                     om[0].ciphertext_len > 20;
+        nc_inbox_t i5;
+        memset(&i5, 0, sizeof(i5));
+        begin(G_TABLE);
+        if (built) table_add(&g_peer_keys->id, KAD_KIND_OWNED, s5, ob_blob, ob_len, 1, NOW + DAY);
+        CHECK(built && nc_outbox_fetch_day(ctx, peer, local, 20809, NULL, &i5) == NC_OK &&
+              i5.read.outcome == NC_FOUND && i5.count == 1 && i5.dropped == 0,
+              "O5a control: the unchanged bucket gives its message");
+        nc_inbox_clear(&i5);
+        begin(G_TABLE);
+        if (built) {
+            om[0].ciphertext[9] = 2;
+            if (dht_serialize_messages(om, on, &ob_blob2, &ob_len2) == 0)
+                table_add(&g_peer_keys->id, KAD_KIND_OWNED, s5, ob_blob2, ob_len2, 1, NOW + DAY);
+        }
+        CHECK(built && ob_blob2 && nc_outbox_fetch_day(ctx, peer, local, 20809, NULL, &i5) == NC_OK &&
+              i5.read.outcome == NC_FOUND && i5.count == 0 && i5.dropped == 1 && i5.other == 0,
+              "O5b a message whose Seal says method 2 is dropped and counted, like any entry that does not open");
+        nc_inbox_clear(&i5);
+        dht_offline_messages_free(om, on);
+        free(ob_blob);
+        free(ob_blob2);
+        free(me);
+    }
     free(peer);
 }
 
@@ -1917,7 +2186,6 @@ static nc_peer_t *peer_of(const nc_keys_t *k) {
     if (!p) { printf("FATAL: peer\n"); exit(1); }
     memcpy(p->fp, k->fp, NC_FP_HEX_LEN + 1);
     memcpy(p->dsa_pk, k->id.pk.bytes, sizeof(p->dsa_pk));
-    memcpy(p->kyber_pk, k->kyber_pk, sizeof(p->kyber_pk));
     memcpy(p->mlkem_pk, k->mlkem_pk, sizeof(p->mlkem_pk));
     p->has_mlkem = true;
     return p;

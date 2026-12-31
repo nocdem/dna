@@ -10,6 +10,8 @@ import { buildReaction, buildTransfer, messageHash } from '../src/connect/ui/act
 import { createCoinBook } from '../src/nodus/coin-proofs.js';
 import { requestsNote } from '../src/connect/ui/text.js';
 import { REQUEST_STATUS_TEXT } from '../src/connect/core.js';
+import { sessionLog } from '../src/session-log.js';
+import { NO_KEY_SEND_TEXT } from '../src/connect/ui/text.js';
 
 const OWN = '1a'.repeat(64), PEER = '2b'.repeat(64), REQUEST = '3c'.repeat(64);
 const SALT = 'd1'.repeat(32), GROUP_KEY = 'e2'.repeat(32), GROUP_ADDR = 'f3'.repeat(32), GROUP_ID = 'a4'.repeat(32);
@@ -18,9 +20,12 @@ const PHRASE = 'public fixture words only';
 const hex = text => Buffer.from(text).toString('hex');
 
 // `over`: other answers for some of the native calls; `nameOf`: another chain
-// name lookup. `log`: every native call with its arguments, in order.
-function fakeClient({ over = {}, nameOf } = {}) {
+// name lookup. `fail`: per native call, a function (the arguments) returning
+// the error text that call ends with (nc_error, return -1), or '' for none.
+// `log`: every native call with its arguments, in order.
+function fakeClient({ over = {}, nameOf, fail = {} } = {}) {
   const log = [], calls = [], published = [], unknown = [], heap = new Uint8Array(4096);
+  let errorText = '';
   const today = String(Math.floor(Date.now() / 86400000));
   const profile = fp => ({ outcome: 'found', why: 'none', record: '{}', profile: {
     fingerprint: fp, name: '', claimed_name: '', avatar_base64: '', bio: 'Public fixture profile',
@@ -43,7 +48,7 @@ function fakeClient({ over = {}, nameOf } = {}) {
     nc_requests_get: () => ({ requests: [{ sender: REQUEST, salt: SALT, timestamp: '1793400001', message: 'Hello', private_key: SECRET_FIELD }] }),
     nc_salt_reconcile: () => ({ status: 'nothing_to_write', outcome: 'found', choice: 'keep_local', salt: SALT }),
     nc_contact_reads: a => ({ contacts: JSON.parse(a[0]).map(c => ({ ack: { outcome: 'empty' }, days: c.days.map(d => day(d.day)) })) }),
-    nc_outbox_send: a => ({ day: today, alg: 1, count: String(JSON.parse(a[2]).length) }),
+    nc_outbox_send: a => ({ day: today, alg: 3, count: String(JSON.parse(a[2]).length) }),
     // The three request writes answer with a status (core.js requestResult); an
     // answer without one is an error. Each request gets its own salt.
     nc_request_new: () => ({ status: 'sent', salt: String(++requestSalts).padStart(2, '0').repeat(32) }),
@@ -75,10 +80,12 @@ function fakeClient({ over = {}, nameOf } = {}) {
       log.push({ name, args: values || [] });
       calls.push(name); last = name; args = values || [];
       if (!answers[name]) unknown.push(name);
+      errorText = fail[name]?.(args) || '';
+      if (errorText) return -1;
       if (name === 'nc_outbox_send') published.push(JSON.parse(args[2]));
       return 0;
     },
-    str(name) { return name === 'nc_day_today' ? today : name === 'nc_result' ? JSON.stringify(answers[last]?.(args) || {}) : ''; },
+    str(name) { return name === 'nc_day_today' ? today : name === 'nc_result' ? JSON.stringify(answers[last]?.(args) || {}) : name === 'nc_error' ? errorText : ''; },
     heap: () => heap,
   };
   const queued = run => { const job = serial.then(() => run(api)); serial = job.catch(() => {}); return job; };
@@ -311,6 +318,143 @@ test('contact list: a contact of this device that a fetched list lacks is stored
   await session.action('sync');
   assert.equal(added().length, 2, 'a removed contact is neither brought back nor stored');
   assert.equal(session.snapshot().contacts.some(c => c.fp === PEER), false);
+});
+
+// A list the module recognises as written with the old method (round-3 Kyber)
+// comes back valid with no contacts and old_format true (connect/nc_core.h
+// nc_contactlist_t); the module never opens it. The contacts of this device
+// must be stored again, with their salts, and stop being offered once the
+// answer is the new format.
+// What it proves: the page offers every contact of this device when the
+// answer carries old_format, and logs why. How it could pass falsely: the
+// offer also follows from an empty list without the flag (the test before this
+// one), so the flag's own effect is the log line; the stored arguments are what
+// the module needs.
+test('contact list: a list in the old format is not opened; the contacts of this device are stored again, with their salts', async t => {
+  let answer = { outcome: 'found', contacts: [{ fp: PEER, salt: SALT }], old_format: false, timestamp: '1', seq: '1793000000', end: '0' };
+  const { session, log } = await opened(t, { over: { nc_contacts_get: () => answer } });
+  const added = () => log.filter(c => c.name === 'nc_contacts_add').map(c => JSON.parse(c.args[0]));
+  assert.deepEqual(added(), [], 'a new-format list with the same contact: nothing is stored');
+
+  answer = { outcome: 'found', contacts: [], old_format: true, timestamp: '0', seq: '1793000001', end: '1795000000' };
+  await session.action('sync');
+  assert.deepEqual(added(), [[{ fp: PEER, salt: SALT }]], 'the contact and its salt are offered to the store, which writes the new format');
+  assert.ok(session.snapshot().contacts.some(c => c.fp === PEER), 'and the contact never leaves this device');
+  assert.ok(sessionLog.entries('all').some(line => /list on the network is in the old format/u.test(line.text)), 'the log says why');
+
+  answer = { outcome: 'found', contacts: [{ fp: PEER, salt: SALT }], old_format: false, timestamp: '2', seq: '1793000002', end: '1795000000' };
+  await session.action('sync');
+  assert.equal(added().length, 1, 'the new-format list has it: nothing more is stored');
+});
+
+// A person whose account has no ML-KEM-1024 key: there is no round-3 path, so
+// the module sends nothing (connect/nc_outbox.c NC_ERR_NO_KEY, the words of
+// connect/nc_wasm.c), the message stays on this device, unpublished, and the
+// composer says why in plain words.
+// What it proves: the page shows the module's words, keeps the message
+// unpublished and does not treat it as sent. How it could pass falsely: the
+// failure is the fake's (the module's own refusal is test_nc_wire O2 and
+// test_nc_fault_matrix O4); a failure with other words is shown as the usual
+// "Not sent yet" line, which the second half pins.
+test('message to a person without an ML-KEM key: the page says why, the message stays unsent on this device', async t => {
+  const { session, log } = await opened(t, { fail: { nc_outbox_send: () => NO_KEY_SEND_TEXT } });
+  const before = log.filter(c => c.name === 'nc_outbox_send').length;
+  await session.action('messageSend', { fp: PEER, text: 'Is anyone there?' });
+  assert.ok(log.filter(c => c.name === 'nc_outbox_send').length > before, 'the module was asked');
+  assert.equal(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT, 'the composer says why');
+  assert.match(NO_KEY_SEND_TEXT, /open Nodus Connect once with a current version/u);
+  const kept = session.snapshot().messages.find(m => m.dir === 'out' && m.text === 'Is anyone there?');
+  assert.ok(kept, 'the message stays on this device');
+  assert.notEqual(kept.published, true, 'and is not marked as sent');
+});
+
+test('message that failed for another reason: the usual "Not sent yet" line, not the no-key words', async t => {
+  const { session } = await opened(t, { fail: { nc_outbox_send: () => 'Could not store this on the network right now.' } });
+  await session.action('messageSend', { fp: PEER, text: 'Another failure' });
+  assert.equal(session.snapshot().feedback.sendStatus, 'Not sent yet. It is tried again automatically.');
+});
+
+// The same person, on the other paths that send (an independent check of this
+// change found them, 2026-12-31).
+// What it proves: a refusal does not stop what this person wrote from being
+// taken in in the same round (the acknowledgement is not covered: an unsaved
+// wallet, as here, never sends one); a vault item answers why (and
+// answers '' for any other failure, which the check repeats); a reaction says
+// it in the composer line. How it could pass falsely: the incoming message must
+// be NEW in the round that is refused, so it is added only after the refusal
+// was seen once.
+test('a person without an ML-KEM key: their own messages still arrive, a vault item and a reaction say why', async t => {
+  let extra = [], refuse = NO_KEY_SEND_TEXT;
+  const today = String(Math.floor(Date.now() / 86400000));
+  const reads = a => ({ contacts: JSON.parse(a[0]).map(c => ({ ack: { outcome: 'empty' }, days: c.days.map(d => ({
+    outcome: d.day === today && extra.length ? 'found' : 'empty', why: 'none', day: d.day, blob: d.day === today && extra.length ? 'b2'.repeat(32) : undefined,
+    unchanged: false, dropped: '0', other: '0', messages: d.day === today ? extra : [] })) })) });
+  const { session, calls } = await opened(t, { over: { nc_contact_reads: reads }, fail: { nc_outbox_send: () => refuse } });
+  await session.action('messageSend', { fp: PEER, text: 'You cannot get this' });
+  assert.equal(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT);
+
+  extra = [{ seq: '21', sender_ts: '1793400021', text_hex: hex('But I can write to you'), kind: 'chat' }];
+  const sends = calls.filter(name => name === 'nc_outbox_send').length;
+  await session.action('sync');
+  assert.ok(calls.filter(name => name === 'nc_outbox_send').length > sends, 'the round tried to send and was refused');
+  assert.ok(session.snapshot().messages.some(m => m.dir === 'in' && m.text === 'But I can write to you'), 'what they wrote is there');
+
+  assert.equal(await session.action('vaultSend', { fp: PEER, text: 'an item for a vault' }), NO_KEY_SEND_TEXT, 'the vault screen gets the reason');
+  await session.action('messageSend', { fp: PEER, text: 'x' });
+  const theirs = session.snapshot().messages.find(m => m.dir === 'in' && m.text === 'But I can write to you');
+  refuse = 'Could not store this on the network right now.';
+  assert.equal(await session.action('vaultSend', { fp: PEER, text: 'another item' }), '', 'any other failure is repeated by the check');
+  await session.action('messageSend', { fp: PEER, text: 'y' });
+  assert.notEqual(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT);
+  refuse = NO_KEY_SEND_TEXT;
+  await session.action('messageReact', { fp: PEER, seq: theirs.seq, dir: 'in', emoji: '👍' });
+  assert.equal(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT, 'a reaction says it too');
+  refuse = 'Could not store this on the network right now.';
+  await session.action('messageSend', { fp: PEER, text: 'z' });
+  assert.notEqual(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT);
+  refuse = NO_KEY_SEND_TEXT;
+  const mine = session.snapshot().messages.find(m => m.dir === 'out' && m.text === 'z');
+  await session.action('messageDelete', { fp: PEER, seq: mine.seq, everyone: true });
+  assert.equal(session.snapshot().feedback.sendStatus, NO_KEY_SEND_TEXT, 'a deletion for everyone does not claim that their app hides it');
+});
+
+// What it proves: the profile held here is read again when it has no ML-KEM
+// key, so a person who publishes one gets the waiting messages from the next
+// round on, with nothing to press. How it could pass falsely: the module's
+// refusal is the fake's, tied to whether the profile was read again since the
+// key was published, as the module's own cache is.
+test('a person who publishes an ML-KEM key later gets the waiting message on the next round', async t => {
+  let published = false, loaded = false;
+  const { session, published: sent } = await opened(t, { over: {
+    nc_profile_get: a => { if (a[0] === PEER && published) loaded = true; return { outcome: 'found', why: 'none', record: '{}', profile: { fingerprint: a[0], name: '', claimed_name: '', avatar_base64: '', bio: '', location: '', website: '', has_mlkem: a[0] !== PEER || published, seq: '1793000000', end: '0' } }; },
+  }, fail: { nc_outbox_send: () => loaded ? '' : NO_KEY_SEND_TEXT } });
+  await session.action('messageSend', { fp: PEER, text: 'Waiting for you' });
+  assert.equal(sent.length, 0, 'nothing went out');
+  await session.action('sync');
+  assert.equal(sent.length, 0, 'and nothing goes out while there is no key');
+  published = true;
+  await session.action('sync');
+  assert.equal(sent.length, 1, 'the next round sends it');
+  assert.ok(session.snapshot().messages.some(m => m.dir === 'out' && m.text === 'Waiting for you'));
+});
+
+// What it proves: a store that failed over an old-format list is tried again on
+// the next round, and only until it worked. How it could pass falsely: every
+// round reads the list again, so the repeat follows from the list that still
+// lacks the contact, whatever this device noted about it.
+test('contact list: over a list in the old format a store that fails is tried again', async t => {
+  let answer = { outcome: 'found', contacts: [{ fp: PEER, salt: SALT }], old_format: false, timestamp: '1', seq: '1793000000', end: '0' }, failures = 1;
+  const { session, calls } = await opened(t, { over: { nc_contacts_get: () => answer },
+    fail: { nc_contacts_add: () => failures-- > 0 ? 'The network did not answer.' : '' } });
+  const adds = () => calls.filter(name => name === 'nc_contacts_add').length;
+  answer = { outcome: 'found', contacts: [], old_format: true, timestamp: '0', seq: '1793000001', end: '1795000000' };
+  await session.action('sync');
+  assert.equal(adds(), 1);
+  await session.action('sync');
+  assert.equal(adds(), 2, 'tried again after the failure');
+  answer = { outcome: 'found', contacts: [{ fp: PEER, salt: SALT }], old_format: false, timestamp: '2', seq: '1793000002', end: '1795000000' };
+  await session.action('sync');
+  assert.equal(adds(), 2, 'and not once more when the list has it');
 });
 
 test('contact list: an unreadable list causes no store', async t => {

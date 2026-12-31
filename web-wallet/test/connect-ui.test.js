@@ -30,7 +30,8 @@ import {
   saltShortText, daysRead, contactLine, roundDoneLine, removeContact,
   ownRecordSeen, firstRecordAllowed, markOwnRecordSeen,
   NETWORK_GENERATION, applyNetworkGeneration, ownProfileFloor, rememberOwnProfileSeq, rememberOwnEnd,
-  ownRecordEnded, ownRecordRenewalDue, putFailureText, contactListStatusText, offerMissingContacts, profileAgainPatch
+  ownRecordEnded, ownRecordRenewalDue, putFailureText, contactListStatusText, offerMissingContacts, profileAgainPatch,
+  NO_KEY_SEND_TEXT, sendFailureText
 } from '../src/connect/ui/text.js';
 import { scrubLogText } from '../src/session-log.js';
 import {
@@ -1320,4 +1321,27 @@ test('a names round runs beside the sync: a lookup that never answers does not k
   let ran = false;
   await rounds.start(async () => { ran = true; throw new Error('the round failed'); });
   assert.equal(ran, true); assert.equal(rounds.busy, false, 'a failed round ends and frees the place');
+});
+
+// A message to a person without an ML-KEM-1024 key (decision
+// 2026-12-31-connect-mlkem-only.md): the module's words and the page's words
+// are one text, and only that error gets them.
+// What it proves: the literal of connect/nc_wasm.c NC_NO_KEY_SEND_TEXT (its
+// string pieces joined) equals NO_KEY_SEND_TEXT, and sendFailureText gives the
+// no-key words for that error only. How it could pass falsely: the C text is
+// read as source, not from a built module; the module's own refusal is
+// test_nc_wire O2 and test_nc_fault_matrix O4, and that nc_outbox_send puts
+// these words into nc_error is read from the same source below.
+test('no ML-KEM key: the text of the module and of the page are the same words', () => {
+  const source = readFileSync(new URL('../connect/nc_wasm.c', import.meta.url), 'utf8');
+  const start = source.indexOf('#define NC_NO_KEY_SEND_TEXT');
+  assert.ok(start >= 0, 'the module defines the text');
+  const block = source.slice(start, source.indexOf('\n\n', start));
+  const joined = [...block.matchAll(/"([^"]*)"/gu)].map(m => m[1]).join('');
+  assert.equal(joined, NO_KEY_SEND_TEXT);
+  assert.match(source, /if \(rc == NC_ERR_NO_KEY\) return nc_end\(fail\("%s", NC_NO_KEY_SEND_TEXT\)\);/u,
+    'nc_outbox_send answers NC_ERR_NO_KEY with that text');
+  assert.equal(sendFailureText(new Error(NO_KEY_SEND_TEXT)), NO_KEY_SEND_TEXT);
+  assert.equal(sendFailureText(new Error('Could not store this on the network right now.')), 'Not sent yet. It is tried again automatically.');
+  assert.equal(sendFailureText(undefined), 'Not sent yet. It is tried again automatically.');
 });

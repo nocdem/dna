@@ -85,6 +85,7 @@ int messenger_encrypt_multi_recipient(
     uint8_t *dek = NULL;
     uint8_t *encrypted_data = NULL;
     uint8_t *payload = NULL;
+    const size_t payload_len = 64 + 8 + plaintext_len;   /* fingerprint, timestamp, plaintext */
     messenger_recipient_entry_t *recipient_entries = NULL;
     uint8_t *signature_data = NULL;
     uint8_t *output_buffer = NULL;
@@ -93,6 +94,14 @@ int messenger_encrypt_multi_recipient(
     size_t encrypted_size = 0;
     size_t signature_size = 0;
     int ret = -1;
+
+#ifdef QGP_NO_KYBER_R3
+    /* The wallet modules carry no round-3 Kyber code: only method 3. */
+    if (alg != (uint8_t)QGP_KEY_TYPE_MLKEM1024) {
+        QGP_LOG_ERROR(LOG_TAG, "Method %u (round-3) is not built in", (unsigned)alg);
+        return -1;
+    }
+#endif
 
     // Step 1: Generate random 32-byte DEK
     dek = malloc(32);
@@ -161,7 +170,6 @@ int messenger_encrypt_multi_recipient(
     }
 
     // Step 3b: Build v0.08 payload = fingerprint(64) || timestamp(8) || plaintext
-    size_t payload_len = 64 + 8 + plaintext_len;
     payload = malloc(payload_len);
     if (!payload) {
         QGP_LOG_ERROR(LOG_TAG, "Memory allocation failed for payload");
@@ -202,7 +210,8 @@ int messenger_encrypt_multi_recipient(
         goto cleanup;
     }
 
-    // Payload encrypted, can free now
+    // Payload encrypted, can free now (it holds the plaintext)
+    qgp_secure_memzero(payload, payload_len);
     free(payload);
     payload = NULL;
 
@@ -218,9 +227,13 @@ int messenger_encrypt_multi_recipient(
         uint8_t kek[32];  // KEK = shared secret from the KEM
 
         // KEM encapsulation — round-3 (alg 2) or ML-KEM-1024 (alg 3, KEM Faz 1)
+#ifdef QGP_NO_KYBER_R3
+        int encaps_rc = qgp_mlkem1024_encapsulate(kyber_ciphertext, kek, recipient_enc_pubkeys[i]);
+#else
         int encaps_rc = (alg == (uint8_t)QGP_KEY_TYPE_MLKEM1024)
             ? qgp_mlkem1024_encapsulate(kyber_ciphertext, kek, recipient_enc_pubkeys[i])
             : qgp_kem1024_encapsulate(kyber_ciphertext, kek, recipient_enc_pubkeys[i]);
+#endif
         if (encaps_rc != 0) {
             QGP_LOG_ERROR(LOG_TAG, "KEM encapsulation failed for recipient %zu (alg=%u)", i+1, (unsigned)alg);
             qgp_secure_memzero(kek, 32);
@@ -300,7 +313,10 @@ cleanup:
         qgp_secure_memzero(dek, 32);
         free(dek);
     }
-    if (payload) free(payload);
+    if (payload) {
+        qgp_secure_memzero(payload, payload_len);
+        free(payload);
+    }
     if (encrypted_data) free(encrypted_data);
     if (recipient_entries) free(recipient_entries);
     if (signature_data) free(signature_data);

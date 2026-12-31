@@ -514,7 +514,6 @@ static nc_peer_t *peer_of(const nc_keys_t *k) {
     nc_peer_t *p = calloc(1, sizeof(*p));
     memcpy(p->fp, k->fp, NC_FP_HEX_LEN + 1);
     memcpy(p->dsa_pk, k->id.pk.bytes, sizeof(p->dsa_pk));
-    memcpy(p->kyber_pk, k->kyber_pk, sizeof(p->kyber_pk));
     memcpy(p->mlkem_pk, k->mlkem_pk, sizeof(p->mlkem_pk));
     p->has_mlkem = true;
     return p;
@@ -692,8 +691,14 @@ static void test_real(void) {
               "A6 nothing is built for a contact without an ML-KEM key");
     }
     /* T-5b: a new agreement body at the old packet check */
+    /* The old check wants a round-3 secret key argument; Nodus Connect holds
+     * none. A zero buffer stands in: the new body is refused by its size and
+     * version before any key is read, which is what is checked (a refusal that
+     * came from the zero key would be a false pass, so the size function is
+     * checked first). */
+    static const uint8_t no_r3_sk[KYBER_R3_SECRETKEYBYTES];
     CHECK(salt_agreement_packet_data_size_for_version((uint16_t)(rec_ab[0] << 8 | rec_ab[1])) == 0 &&
-          salt_agreement_packet_decrypt_salt(rec_ab, l_ab, (const uint8_t *)ident("A")->fp, A->kyber_sk, A->mlkem_sk, got) != 0,
+          salt_agreement_packet_decrypt_salt(rec_ab, l_ab, (const uint8_t *)ident("A")->fp, no_r3_sk, A->mlkem_sk, got) != 0,
           "T-5b a new agreement body is BAD_SIZE for the old packet check (its first two bytes are no version)");
 
     free(rec_ab); free(rec_xb); free(body); free(acc);

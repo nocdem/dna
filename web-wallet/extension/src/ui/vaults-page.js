@@ -691,7 +691,7 @@ async function shareVault(record) {
   const results = [];
   for (const fp of record.members) {
     if (fp === ownFp) continue;
-    try { await host.send(fp, text); results.push(`${who(fp)}: sent`); }
+    try { const why = await host.send(fp, text); results.push(`${who(fp)}: ${why || 'sent'}`); }
     catch (error) { results.push(`${who(fp)}: ${error.message}`); }
   }
   status = results.join(' · ') || 'There is no other member to tell.';
@@ -829,7 +829,7 @@ async function sendToMembers(record, texts) {
   const out = [];
   for (const fp of record.members) {
     if (fp === ownFp) continue;
-    try { for (const text of texts) await host.send(fp, text); out.push(`${who(fp)}: sent`); }
+    try { let why = ''; for (const text of texts) why = await host.send(fp, text) || why; out.push(`${who(fp)}: ${why || 'sent'}`); }
     catch (error) { out.push(`${who(fp)}: ${error.message}`); }
   }
   return out.join(' · ');

@@ -22,7 +22,13 @@
  *       decrypts each message with dna_decrypt_message_raw_alg; the Seal's
  *       sender is A, the authorship check passes under A's key, and seq +
  *       the original timestamp are kept.
- *   O2  B's record without ML-KEM -> alg 2 (round-3), still decryptable.
+ *   O2  B's record without ML-KEM -> refused: NC_ERR_NO_KEY, no blob, no
+ *       algorithm reported (there is no round-3 path; decision
+ *       2026-12-31-connect-mlkem-only.md).
+ *   P1-P3  the kyber_pubkey field of a profile: a record with zero bytes
+ *       verifies (what the module writes); one that carries a real old key
+ *       (a fixed byte pattern here, no round-3 code is linked) still verifies;
+ *       the field is signed: zeroing it after signing is refused.
  *   O3  The same Seal checked against another identity's key fails the
  *       authorship gate (nc_outbox_fetch_day would drop it).
  *   Q5  The writer is part of what is sealed: the same body read under another
@@ -37,8 +43,11 @@
  *       (The byte-level cases are test_nc_seal.)
  *   L8  nc_contactlist_build, read the way dht_contactlist_fetch does with
  *       the codec + dna_api only: CLST v2 header, expiry = ts + 7 days,
- *       self-Seal opens with A's round-3 key, authorship A, entries and
- *       salts intact.
+ *       Seal header byte 9 is 3 (ML-KEM-1024), the self-Seal opens with A's
+ *       ML-KEM key only (dna_decrypt_message_raw_alg, no round-3 key),
+ *       authorship A, entries and salts intact. It could pass falsely only if
+ *       the header check and the decryption both read a stale buffer; the
+ *       byte is read from the same `enc` the decryption is given.
  *   L9  Its authorship under B's key fails.
  *   A1  The ACK value is the codec's 8-byte big-endian encoding.
  *
@@ -98,7 +107,6 @@ static void peer_from(const nc_keys_t *k, bool with_mlkem, nc_peer_t *p) {
     memset(p, 0, sizeof(*p));
     memcpy(p->fp, k->fp, NC_FP_HEX_LEN);
     memcpy(p->dsa_pk, k->id.pk.bytes, sizeof(p->dsa_pk));
-    memcpy(p->kyber_pk, k->kyber_pk, sizeof(p->kyber_pk));
     if (with_mlkem) {
         memcpy(p->mlkem_pk, k->mlkem_pk, sizeof(p->mlkem_pk));
         p->has_mlkem = true;
@@ -112,7 +120,6 @@ static void test_keys(void) {
     int rc = again ? nc_keys_from_words(WORDS_A, again) : -1;
     CHECK(strcmp(fp, A->fp) == 0 && rc == 0 &&
           memcmp(again->id.pk.bytes, A->id.pk.bytes, QGP_DSA87_PUBLICKEYBYTES) == 0 &&
-          memcmp(again->kyber_pk, A->kyber_pk, NC_KYBER_PK_LEN) == 0 &&
           memcmp(again->mlkem_pk, A->mlkem_pk, QGP_MLKEM1024_PUBLICKEYBYTES) == 0 &&
           strcmp(A->fp, B->fp) != 0,
           "K1 fingerprint = SHA3-512(pk); deterministic; words differ -> identity differs");
@@ -251,9 +258,11 @@ static void test_contactlist_blob(void) {
     uint8_t *pt = NULL, *cl = NULL, *sig = NULL;
     size_t pt_len = 0, cl_len = 0, sig_len = 0;
     uint64_t seal_ts = 0;
-    ok = ok && ctx &&
-         dna_decrypt_message_raw(ctx, enc, enc_len, A->kyber_sk, &pt, &pt_len,
-                                 &cl, &cl_len, &sig, &sig_len, &seal_ts) == DNA_OK &&
+    /* Seal header byte 9 is the method: 3 = ML-KEM-1024 (never 2, round-3) */
+    const bool method3 = ok && enc_len > 9 && enc[9] == QGP_KEY_TYPE_MLKEM1024;
+    ok = ok && ctx && method3 &&
+         dna_decrypt_message_raw_alg(ctx, enc, enc_len, NULL, A->mlkem_sk, &pt, &pt_len,
+                                     &cl, &cl_len, &sig, &sig_len, &seal_ts) == DNA_OK &&
          cl_len == 64 &&
          dna_verify_seal_authorship(pt, pt_len, sig, sig_len, A->id.pk.bytes,
                                     QGP_DSA87_PUBLICKEYBYTES, cl, NULL) == DNA_OK;
@@ -268,8 +277,8 @@ static void test_contactlist_blob(void) {
          n == 2 && json_ts == 1727700000ULL &&
          strcmp(fps[0], B->fp) == 0 && salts[0] && salts[0][0] == 0x3C &&
          strcmp(fps[1], items[1].fp) == 0 && !salts[1];
-    CHECK(ok, "L8 contact list: CLST v2 header, self-Seal decrypts with A's round-3 key, "
-              "authorship A, JSON entries and salts intact");
+    CHECK(ok, "L8 contact list: CLST v2 header, Seal header byte 9 is 3 (ML-KEM-1024), "
+              "self-Seal decrypts with A's ML-KEM key only, authorship A, JSON entries and salts intact");
     /* The same Seal is not authored by B. */
     CHECK(pt && cl && dna_verify_seal_authorship(pt, pt_len, sig, sig_len, B->id.pk.bytes,
                                                  QGP_DSA87_PUBLICKEYBYTES, cl, NULL) != DNA_OK,
@@ -294,7 +303,7 @@ static int open_seal(const nc_keys_t *rcpt, const uint8_t *ct, size_t ct_len,
     dna_context_t *ctx = dna_context_new();
     uint8_t *pt = NULL, *cl = NULL, *sig = NULL;
     size_t pt_len = 0, cl_len = 0, sig_len = 0;
-    int ok = ctx && dna_decrypt_message_raw_alg(ctx, ct, ct_len, rcpt->kyber_sk,
+    int ok = ctx && dna_decrypt_message_raw_alg(ctx, ct, ct_len, NULL,
                                                 rcpt->mlkem_sk, &pt, &pt_len,
                                                 &cl, &cl_len, &sig, &sig_len,
                                                 ts) == DNA_OK &&
@@ -358,22 +367,86 @@ static void test_outbox(void) {
     dht_offline_messages_free(om, n);
     free(blob); blob = NULL;
 
+    /* O2: no round-3 path. Control: the call above with the key built a blob
+     * (O1), so this refusal is the missing key, not the set-up. */
     peer_from(B, false, &pb);
+    blob = NULL; blob_len = 0; alg = 0xEE;
     rc = nc_outbox_build(A, &pb, msgs, 1, &blob, &blob_len, &alg);
-    om = NULL; n = 0;
-    ok = rc == 0 && alg == QGP_KEY_TYPE_KEM1024 &&
-         dht_deserialize_messages(blob, blob_len, &om, &n) == 0 && n == 1;
-    if (ok) {
-        char text[64];
-        uint64_t ts = 0;
-        uint8_t claimed[64];
-        ok = open_seal(B, om[0].ciphertext, om[0].ciphertext_len, A->id.pk.bytes,
-                       text, sizeof(text), &ts, claimed) == 0 &&
-             strcmp(text, "first") == 0;
-    }
-    CHECK(ok, "O2 peer without ML-KEM -> round-3 (alg 2), decryptable");
-    dht_offline_messages_free(om, n);
+    CHECK(rc == NC_ERR_NO_KEY && blob == NULL && blob_len == 0 && alg == 0xEE,
+          "O2 a peer without an ML-KEM key: refused (NC_ERR_NO_KEY), no blob, no algorithm reported");
     free(blob);
+}
+
+/* A signed profile record of `k` as a version 0.1.184 to 0.1.186 or an older
+ * app reads it: kyber_pubkey is in the signed part, ml-kem key outside it.
+ * `pattern`: the field carries a fixed byte pattern (a record of an older
+ * version, whose real key bytes the signature covers just the same); else it
+ * is zero. No round-3 code is linked: the pattern is only bytes. */
+static char *signed_profile(const nc_keys_t *k, bool pattern, uint8_t *kyber_out) {
+    dna_unified_identity_t *id = dna_identity_create();
+    if (!id) return NULL;
+    memcpy(id->fingerprint, k->fp, NC_FP_HEX_LEN);
+    memcpy(id->dilithium_pubkey, k->id.pk.bytes, sizeof(id->dilithium_pubkey));
+    if (pattern)
+        for (size_t i = 0; i < sizeof(id->kyber_pubkey); i++) id->kyber_pubkey[i] = (uint8_t)(i * 13 + 5);
+    if (kyber_out) memcpy(kyber_out, id->kyber_pubkey, sizeof(id->kyber_pubkey));
+    memcpy(id->mlkem_pubkey, k->mlkem_pk, sizeof(id->mlkem_pubkey));
+    id->has_mlkem_pubkey = true;
+    id->version = 1;
+    id->timestamp = 1700000000ULL;
+    char *u = dna_identity_to_json_unsigned(id);
+    size_t sl = sizeof(id->signature);
+    char *json = NULL;
+    if (u && qgp_dsa87_sign(id->signature, &sl, (const uint8_t *)u, strlen(u), k->id.sk.bytes) == 0)
+        json = dna_identity_to_json(id);
+    free(u);
+    dna_identity_free(id);
+    return json;
+}
+
+/* P1-P3 (decision 2026-12-31-connect-mlkem-only.md): the kyber_pubkey field of
+ * a profile. The module writes it as zero bytes (the record built by
+ * nc_profile_publish is checked in test_nc_fault_matrix W10); reading keeps
+ * verifying a record that carries a real old key there. The field is inside
+ * the signed part, which is why it cannot be left out or changed by a writer
+ * that wants older versions to verify the record.
+ * How it could pass falsely: nc_profile_check would also accept a record whose
+ * field the writer simply never set; P2 and P3 are the controls (the pattern is
+ * read back out of the verified record, and changing it breaks the signature). */
+static void test_profile_kyber_field(void) {
+    uint8_t pat[1568], zero[1568];
+    memset(zero, 0, sizeof(zero));
+    nc_peer_t peer;
+    dna_unified_identity_t *id = NULL;
+
+    char *z = signed_profile(A, false, NULL);
+    int rc = z ? nc_profile_check(A->fp, (const uint8_t *)z, strlen(z), &id, &peer) : -1;
+    CHECK(rc == 0 && id && memcmp(id->kyber_pubkey, zero, sizeof(zero)) == 0 && peer.has_mlkem &&
+          memcmp(peer.mlkem_pk, A->mlkem_pk, sizeof(peer.mlkem_pk)) == 0,
+          "P1 a profile with a zero kyber_pubkey verifies and gives the ML-KEM key");
+    dna_identity_free(id); id = NULL;
+
+    char *p = signed_profile(A, true, pat);
+    rc = p ? nc_profile_check(A->fp, (const uint8_t *)p, strlen(p), &id, &peer) : -1;
+    CHECK(rc == 0 && id && memcmp(pat, zero, sizeof(zero)) != 0 &&
+          memcmp(id->kyber_pubkey, pat, sizeof(pat)) == 0 && peer.has_mlkem,
+          "P2 a profile that carries a real old key there still verifies; the bytes are kept in the record, not used");
+    dna_identity_free(id); id = NULL;
+
+    /* P3: the field is signed: the record of P2 with that field zeroed after
+     * signing is refused */
+    char *swap = NULL;
+    if (p) {
+        dna_unified_identity_t *t = NULL;
+        if (dna_identity_from_json(p, &t) == 0 && t) {
+            memset(t->kyber_pubkey, 0, sizeof(t->kyber_pubkey));
+            swap = dna_identity_to_json(t);
+        }
+        dna_identity_free(t);
+    }
+    CHECK(swap && nc_profile_check(A->fp, (const uint8_t *)swap, strlen(swap), NULL, NULL) != 0,
+          "P3 the field is inside the signed part: the same record with it zeroed after signing is refused");
+    free(z); free(p); free(swap);
 }
 
 int main(void) {
@@ -389,6 +462,7 @@ int main(void) {
     test_keys();
     test_requests();
     test_outbox();
+    test_profile_kyber_field();
     test_salt_record();
     test_contactlist_blob();
     test_ack_value();
