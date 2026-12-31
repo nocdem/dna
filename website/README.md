@@ -1078,12 +1078,12 @@ now `81c3d3c069aed44c298fe3664807b329af157250df46b1a173436ab72a3edab5`; the page
 `test/install-node-checksum.test.mjs` fails when the script changes and the printed value does not. The script and the Wiki
 have to be uploaded together.
 
-**2026-12-31 — which method encrypts a message, on the developer page and in the Wiki.** Operator: "bu iki sayfayı
-güncellemek iyi olur". `docs.html` ("What the security protects.") and the Wiki page "Privacy & security" still said that
-private messages use Kyber1024 round-3 and that the move to ML-KEM-1024 is in progress. Both now say, in English and
-Turkish, what release 0.1.186 does: contact requests ML-KEM-1024 only (`web-wallet/connect/nc_requests.c`, `nc_hpke.c`);
-private messages ML-KEM-1024 when the other profile carries the key, else Kyber1024 round-3 (`nc_outbox.c`,
-`nc_outbox_build`); the key is added to a profile when the account is opened (`src/connect/ui/messages.js`,
-`republishWithMlkem`); group keys ML-KEM-1024 only (`nc_group.c`); the own contact list on the network still round-3
-(`nc_contactlist.c`, `nc_contactlist_build`). Not changed, still naming Kyber1024 alone: `privacy.html`. Not published:
-the site deploy needs the operator's word.
+**2026-12-31 — one encryption method on every page, and a privacy policy for the product of today.** Operator: "Hem kodu
+düzeltelim, hem web sitesini güncelleyelim. Doğru olduğu şekilde." (`docs/plans/decisions/2026-12-31-connect-mlkem-only.md`).
+`docs.html` and the Wiki page "Privacy & security": contact requests, private messages, group messages and the contact
+list use ML-KEM-1024 and AES-256-GCM, without a fallback; local data is what the browser version keeps (AES-256-GCM, only
+for a saved wallet), not SQLCipher of the old app. `privacy.html` described the DNA Connect app for Android and desktop, which is no
+longer distributed (files, permissions, debug log); it is written again for Nodus Connect, the web wallet and the websites, on
+the basis of the extension's policy (`web-wallet/connect-site/privacy.html`). New in it: the web server's access log (nginx,
+14 daily files) and Cloudflare. These texts are true only from the release without round-3 Kyber on: publish them together
+with it. The site deploy needs the operator's word.

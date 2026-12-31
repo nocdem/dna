@@ -113,8 +113,8 @@ validated cryptographic module.
 
 | Algorithm | Standard | Purpose |
 |-----------|----------|---------|
-| **ML-KEM-1024** | FIPS 203 (pq-crystals `standard` reference) — see `shared/crypto/enc/qgp_mlkem.h` | Key encapsulation for current encrypted node sessions; in Nodus Connect for contact requests, group keys, and private messages when the recipient's profile carries an ML-KEM key |
-| **Kyber1024 round-3** | pre-FIPS-203, *not* interoperable with ML-KEM — see `shared/crypto/enc/qgp_kyber.h` | Legacy. In Nodus Connect still used for private messages to a profile without an ML-KEM key and for the encrypted copy of the own contact list; not the fallback for current node sessions |
+| **ML-KEM-1024** | FIPS 203 (pq-crystals `standard` reference) — see `shared/crypto/enc/qgp_mlkem.h` | Key encapsulation for current encrypted node sessions; in Nodus Connect for contact requests, private messages, group keys and the own contact list |
+| **Kyber1024 round-3** | pre-FIPS-203, *not* interoperable with ML-KEM — see `shared/crypto/enc/qgp_kyber.h` | Legacy, retained in the tree for the discontinued DNA Connect app; not used by Nodus Connect or node sessions |
 | **Dilithium5** | ML-DSA-87 (FIPS 204) | Digital signatures, chain votes |
 | **AES-256-GCM** | NIST | Symmetric encryption |
 | **SHA3-512** | NIST | Hashing, chain hashes |
